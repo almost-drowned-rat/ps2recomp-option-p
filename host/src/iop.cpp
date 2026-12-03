@@ -249,10 +249,32 @@ void SifDma(u32 transfers, u32 count) {
             if (physical < kServerBase)
                 m.WriteBytes(kIopRamBase + physical, bytes.data(), size);
             static const bool sif_log = std::getenv("PS2HOST_SIF_LOG") != nullptr;
-            if (sif_log)
-                std::fprintf(stderr, "[sif] data %u bytes from 0x%08X to IOP 0x%08X: %08X %08X %08X %08X\n",
+            if (sif_log) {
+                // The names in it too (runs of 5+ printable bytes): which bank or stream a sound command asks for
+                // (God of War II's 989snd/SMPD batches carry "R_PermE", stream names; 2026-12-01).
+                std::string names;
+                for (std::size_t i = 0; i < bytes.size();) {
+                    std::size_t j = i;
+                    while (j < bytes.size() && bytes[j] >= 0x20 && bytes[j] < 0x7F) ++j;
+                    if (j - i >= 5) names += " \"" + std::string(bytes.begin() + i, bytes.begin() + j) + "\"";
+                    i = j + 1;
+                }
+                std::fprintf(stderr, "[sif] data %u bytes from 0x%08X to IOP 0x%08X: %08X %08X %08X %08X%s\n",
                              unsigned(size), unsigned(src), unsigned(dest), unsigned(Word(bytes, 0)),
-                             unsigned(Word(bytes, 4)), unsigned(Word(bytes, 8)), unsigned(Word(bytes, 12)));
+                             unsigned(Word(bytes, 4)), unsigned(Word(bytes, 8)), unsigned(Word(bytes, 12)),
+                             names.c_str());
+                // PS2HOST_SIF_LOG=2: all of it (to 512 bytes), a word at a time - a batch's every command.
+                static const bool whole = std::getenv("PS2HOST_SIF_LOG")[0] == '2';
+                if (whole && bytes.size() > 16) {
+                    std::string words;
+                    for (std::size_t i = 16; i + 4 <= bytes.size() && i < 512; i += 4) {
+                        char w[10];
+                        std::snprintf(w, sizeof w, " %08X", unsigned(Word(bytes, u32(i))));
+                        words += w;
+                    }
+                    std::fprintf(stderr, "[sif]   rest:%s\n", words.c_str());
+                }
+            }
             data = std::move(bytes);
         }
     }

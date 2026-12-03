@@ -6,6 +6,7 @@
 #include "spu2.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -598,6 +599,8 @@ void Spu2::SetInput(u32 core, const u8* data, u32 size) {
 namespace {
 // Samples in a core's input buffer (256 a 0x400-byte block).
 Spu2::u32 InputFrames(Spu2::u32 size) { return size / 0x400 * 256; }
+// PS2HOST_SPU_STATS: Advance's time, and the IOP's callbacks' in it (ns, this second).
+Spu2::u64 g_stats_ns = 0, g_stats_callback_ns = 0;
 }  // namespace
 
 Spu2::u32 Spu2::InputHalf(u32 core) const {
@@ -625,6 +628,30 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
     if (due - clock_ > u64(kRate)) clock_ = due - u64(kRate);
     u32 count = u32(due - clock_);
     const u64 first_sample = clock_;
+    // PS2HOST_SPU_STATS=1: once a second, how often the voices were run and over how many samples (how the batches
+    // are cut decides what a sample costs: each batch takes the 48 voices' state up afresh).
+    static const bool stats = std::getenv("PS2HOST_SPU_STATS") != nullptr;
+    const auto stats_began = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (stats) {
+        static u64 batches = 0, samples = 0, smallest = ~0ull, largest = 0, second = 0, under8 = 0;
+        ++batches;
+        samples += count;
+        under8 += count < 8;
+        smallest = std::min<u64>(smallest, count);
+        largest = std::max<u64>(largest, count);
+        if (clock_ / 48000 != second) {
+            second = clock_ / 48000;
+            std::fprintf(stderr, "[spu2 stats] %llu batches, %llu samples (%.1f a batch; %llu under 8, smallest %llu, "
+                         "largest %llu); in Advance %.1f ms, of it the IOP's callbacks %.1f ms\n",
+                         (unsigned long long)batches, (unsigned long long)samples,
+                         batches ? double(samples) / double(batches) : 0.0, (unsigned long long)under8,
+                         (unsigned long long)smallest, (unsigned long long)largest, double(g_stats_ns) / 1e6,
+                         double(g_stats_callback_ns) / 1e6);
+            batches = samples = under8 = largest = 0;
+            g_stats_ns = g_stats_callback_ns = 0;
+            smallest = ~0ull;
+        }
+    }
     // PS2HOST_SPU_LOG=1: once a second, the voices sounding and how their
     // volumes are set (fixed, or a sweep), and the cores' main volumes.
     static const bool log = std::getenv("PS2HOST_SPU_LOG") != nullptr;
@@ -679,7 +706,14 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
     // B3ROUTE refills core 1's input ring on each; mixed on past it, the
     // input played the ring's last lap until the batch's end - crackle.)
     const std::function<void(u32)> irq_stop = [&](u32 core) {
-        irq(core);
+        if (stats) {
+            const auto t = std::chrono::steady_clock::now();
+            irq(core);
+            g_stats_callback_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t).count());
+        } else {
+            irq(core);
+        }
         stop = true;
     };
     u32 n = 0;
@@ -714,7 +748,10 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
                     // sends nothing, exactly: its sample is not worked out.
                     // Voices 1 and 3 are, for the capture rings.
                     const bool heard = v.level != 0 && (v.left.now != 0 || v.right.now != 0 || log);
-                    if (heard || i == 1 || i == 3) {
+                    // PS2HOST_SPU_NO_MIX=1 (diagnosis only: silence): no voice worked out, no reverb - the
+                    // voices' blocks, envelopes, interrupts and the input go on - to weigh the mix's cost.
+                    static const bool no_mix = std::getenv("PS2HOST_SPU_NO_MIX") != nullptr;
+                    if (!no_mix && (heard || i == 1 || i == 3)) {
                         // new, old, older, oldest: the sample at the counter and
                         // the three before it (the window's first three are the
                         // last block's).
@@ -780,7 +817,11 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
                 if (frames >= 2 && c.input_sample % (frames / 2) == 0) {
                     InputHalfBegun(c);
                     if (input_half) {
+                        const auto t = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         input_half(core);
+                        if (stats)
+                            g_stats_callback_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - t).count());
                         stop = true;
                     }
                 }
@@ -819,7 +860,8 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
             // The reverb (SD_CORE_EFFECT_ENABLE, attr bit 2): a step every
             // other sample, on the pair's first input; its output held for
             // the pair.
-            static const bool no_reverb = std::getenv("PS2HOST_SPU_NO_REVERB") != nullptr;   // to hear without it
+            static const bool no_reverb = std::getenv("PS2HOST_SPU_NO_REVERB") != nullptr ||   // to hear without it
+                                          std::getenv("PS2HOST_SPU_NO_MIX") != nullptr;
             if ((c.attr & 4) && !no_reverb) {
                 // In at 48 kHz; every other sample a step of the reverb on the
                 // input filtered down; out its steps filtered up (a zero
@@ -860,6 +902,9 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
     count = n;
     clock_ += count;
     if (output_ && count) output_(mixed_.data(), count);
+    if (stats)
+        g_stats_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                                                stats_began).count());
 }
 
 // A half of a core's input buffer begun: counted, and whether it is as it

@@ -59,10 +59,15 @@ def main(argv):
     if version != 9:
         raise SystemExit('GS state version %d: only 9 is handled' % version)
     if shot_size:
-        from PIL import Image
-        base = 8 + shot_offset
-        Image.frombytes('RGBA', (shot_w, shot_h), d[base:base + shot_size]).convert('RGB').save(
-            os.path.join(out, 'pcsx2.png'))
+        try:
+            from PIL import Image
+        except ImportError:         # (the stream without it: PCSX2 writes its own .png beside the dump)
+            Image = None
+            print('no PIL: pcsx2.png not written')
+        if Image:
+            base = 8 + shot_offset
+            Image.frombytes('RGBA', (shot_w, shot_h), d[base:base + shot_size]).convert('RGB').save(
+                os.path.join(out, 'pcsx2.png'))
     state = 8 + header_size
     # Before memory: the version, 15 + 24 + 6 registers, the transfer's state.
     regs_at = state + 4

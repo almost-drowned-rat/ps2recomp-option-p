@@ -161,6 +161,10 @@ public:
         u32 count;
         u64 fogcol;
         bool pabe;
+        bool colclamp = true;           // COLCLAMP: blending's results clamped (0: taken modulo 256)
+        /* The registers' generation: the same as a draw before it, no register but the vertex ones (RGBAQ, ST,
+           UV, XYZ, FOG) was written in between - everything above but the vertices is that draw's. */
+        u64 generation = 0;
     };
     std::function<void(const DrawCall&)> on_draw;
     /* --gpu: the GS model draws nothing itself (rasterize false) and a second
@@ -183,6 +187,28 @@ public:
     /* A transfer into local memory that Touch announced is done: its last
        pixel written (the GPU bridge patches what it holds newer then). */
     std::function<void()> on_transfer_done;
+    /* Whatever an on_draw keeps back must be done now (the GPU bridge's buffered runs, PS2HOST_GPU_RUNS): before a
+       SIGNAL / FINISH / LABEL reaches the guest, before a privileged write or a frame's end is handled, and before the
+       GS thread hands its ring back empty (what SyncGs and GsDrain wait for). */
+    std::function<void(int why)> on_flush;
+    enum FlushWhy { kFlushEvent, kFlushPrivileged, kFlushFrame, kFlushRingEnd, kFlushWhys };
+    /* Draws handed over in batches (the GPU bridge's PS2HOST_GPU_RUNS, 2026-12-03; PCSX2 keeps a state's vertices
+       and draws on a change): with on_draw_batch set and batch_draws on (the GS on its own thread), Draw keeps each
+       primitive - its vertices copied, the rest of its DrawCall by value, the context by pointer - while nothing
+       changes, and hands the batch over (FlushDraws) before any register write that changes a value, before every
+       hook (on_memory, on_write, on_clut_load, on_transfer_done, on_event) and with every on_flush (Flush). The
+       same calls in the same order, only later; one call for many. */
+    std::function<void(const DrawCall* calls, std::size_t count)> on_draw_batch;
+    bool batch_draws = false;
+    /* PS2HOST_GS_STATS (the bridge sets `stats`): time-stamp counter ticks - the GS thread's ring entries handled
+       (gs_thread.cpp: the front end and everything it calls), and of it on_draw_batch's (the bridge's draws). */
+    bool stats = false;
+    u64 stats_ring_ticks = 0, stats_batch_ticks = 0, stats_batches = 0;
+    void FlushDraws();
+    void Flush(int why) {          // on_flush with the batch first
+        FlushDraws();
+        if (on_flush) on_flush(why);
+    }
     /* SIGNAL (0x60), FINISH (0x61) or LABEL (0x62) written, in the order the GS
        takes its data: the events CSR and SIGLBLID show, and the GS interrupt
        (devices.cpp). */
@@ -197,6 +223,9 @@ public:
     /* Changes whenever Clut() does (a load that makes the CLUT there already does not change it): what the GPU
        bridge hashes the CLUT again on. */
     u64 clut_changes() const { return clut_changes_; }
+    /* The blocks from CBP a CLUT load of `tex0` reads: a CSM1 load's 16x16 entries of CT32/24 blocks 0-3, of
+       CT16(S) blocks 0-1, a 4-bit load's 8x2 the start of block 0 - not all 8. CSM2: 8. */
+    static u32 ClutSourceBlocks(u64 tex0);
     /* The current CLUT's id: each CLUT made gets a new one, a CLUT made again from the same bytes (LoadClut's
        reuse) its old one - the same id, the same entries. */
     u64 clut_id() const { return clut_id_; }
@@ -244,6 +273,7 @@ private:
         MipLevels levels;
         u32 wms, wmt, minu, maxu, minv, maxv;       // CLAMP
         bool ate, date, zte, zmsk, abe, colclamp, fba, pabe, fge;
+        bool aa1;                                   // PRIM.AA1 on a triangle: coverage as alpha (DrawTriangle)
         u32 fcr, fcg, fcb;                          // FOGCOL
         u32 atst, aref, afail, datm;                // TEST
         u32 ztst, zbp, zpsm;                        // TEST, ZBUF
@@ -270,10 +300,10 @@ private:
     void Kick(bool draw);
     void Draw();
     void DrawSprite(const Job& job, int band, int bands);
-    void DrawTriangle(const Job& job, int band, int bands);
-    void DrawLine(const Job& job, int band, int bands);
+    void DrawTriangle(const Job& job, int band, int bands);    void DrawLine(const Job& job, int band, int bands);
+    /* `cov`: an AA1 edge pixel's coverage, 0-127 (its alpha; no depth written) - or -1, any other pixel. */
     void Plot(const Setup& st, int x, int y, u32 z, u8 r, u8 g, u8 b, u8 a, float u, float v, bool textured, u8 fog,
-              float q = 1.0f);
+              float q = 1.0f, int cov = -1);
     u32 Texel(const Setup& st, float u, float v, float q) const;     /* filtered as TEX1 says, by Q */
     u32 Texel(const Setup& st, float u, float v, int n, bool linear) const;    /* in level n */
     u32 TexelAt(const Setup& st, int u, int v, int n = 0) const;      /* one texel, wrapped or clamped */
@@ -291,6 +321,16 @@ private:
 
     std::FILE* record_ = nullptr;               // BeginRecord's stream
     Context ctx_[2];
+    u64 generation_ = 1;            // DrawCall::generation: a step with each write of another register than a vertex's
+    // ...for the draw-state registers only with a different value (WriteRegister): their last values written.
+    u64 reg_value_[0x80] = {};
+    bool reg_value_known_[0x80] = {};
+    // The draws kept for on_draw_batch: their calls (vertices pointing into batch_vertices_ once handed over, an
+    // offset until then), their vertices, and what they share.
+    std::vector<DrawCall> batch_calls_;
+    std::vector<Vertex> batch_vertices_;
+    u64 batch_generation_ = 0, batch_prim_ = 0;
+    const Context* batch_context_ = nullptr;
     u64 prim_ = 0, prmode_ = 0, prmodecont_ = 1, rgbaq_ = 0, st_ = 0, uv_ = 0;
     u8 fog_ = 0;                                // FOG: F for XYZ2/XYZ3 vertices
     u64 texclut_ = 0, texa_ = 0, fogcol_ = 0, dthe_ = 0, colclamp_ = 1, pabe_ = 0;
@@ -333,8 +373,12 @@ private:
     u64 clut_id_ = 0, clut_ids_ = 0;           // the current CLUT's id (0: the first, all zero), the last given
     u64 clut_loads_skipped_ = 0, clut_loads_reused_ = 0;
     void LoadClut(u64 tex0);
+    void PushVertex(u32 address, u64 value);        // XYZ(F)2/3: a vertex queued, kicked (WriteRegister, Packed)
+    void WriteOther(u32 address, u64 value);        // WriteRegister's other registers
     u64 Prim() const { return (prmodecont_ & 1) ? prim_ : ((prim_ & 7) | (prmode_ & ~7ull)); }
     const Context& Ctx() const { return ctx_[(Prim() >> 9) & 1]; }
+    // A draw into the buffer shown (a game that never flips: NoteBlankForPictures counts its pictures).
+    void NoteDisplayDraw() const;
 };
 
 /* The one GS. Inline, through a pointer set when it is made: it is asked
@@ -351,6 +395,9 @@ inline Gs& TheGs() {
 /* The pictures the game has finished so far: its display buffer (DISPFB's FBP) flipped. The game's own
    frame rate, which vertical blanks and presents are not when it falls behind. */
 u64 DisplayFlips();
+/* Each vertical blank (devices.cpp): a blank with a draw into the buffer shown and no flip counts as a picture too -
+   a game that never flips, drawing each picture into its one display buffer (God of War II). */
+void NoteBlankForPictures();
 
 }  // namespace gs
 }  // namespace ps2host

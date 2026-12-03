@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -16,11 +17,13 @@
 #include <thread>
 #include <vector>
 
+#include "ps2platform/platform.h"
 #include "ps2host/disc.h"
 #include "ps2host/dma.h"
 #include "ps2host/gs.h"
 #include "ps2host/host.h"
 #include "ps2host/input_bind.h"
+#include "ps2host/recomp_options.h"
 #include "ps2host/run.h"
 #include "ps2host/settings.h"
 #include "ps2host/ipu.h"
@@ -31,6 +34,7 @@
 #include "ps2host/memory.h"
 #include "ps2host/vif.h"
 #include "ps2host/path3.h"
+#include "ps2host/surround.h"
 #include "ps2host/texture_pack.h"
 #include "ps2host/vu.h"
 #include "ps2host/vu_core.h"
@@ -266,6 +270,18 @@ void DubLineOnlyWithASecondVoice() {
     ps2host::RunSetting("antialiasing", "smaa");
     if (aa >= 0) ps2host::ResetPcSetting(aa);
     Check(aa >= 0 && ps2host::Setting("antialiasing", "off") == "off", "ANTIALIASING back to off");
+    // CORE HINTS (the maintainer 2026-12-02: a switch, off by default): PERFORMANCE, at the next start; Windows only.
+    int hints = 0;
+    for (const auto& s : ps2host::PcSettings())
+        if (s.label == "CORE HINTS") {
+            ++hints;
+            Check(s.page == "PERFORMANCE" && s.restart && s.value == "OFF", "CORE HINTS: PERFORMANCE, restart, OFF");
+        }
+#if defined(_WIN32)
+    Check(hints == 1, "a CORE HINTS line on Windows");
+#else
+    Check(hints == 0, "no CORE HINTS line without a hint");
+#endif
     ps2host::SetDubs({}, nullptr);
     ps2host::RunSetting("disc_ja", "");
     ps2host::RunSetting("dub", "");
@@ -610,6 +626,12 @@ void VifUnpacksInRunsAsWordByWord() {
     unpack(1, 1, 0x8, 5, 0x200, 3);         // V3-32
     unpack(1, 1, 0xD, 9, 0x240, 2);         // V4-16
     unpack(1, 1, 0xE, 4, 0x260, 1);         // V4-8
+    // the widened block runs (WL = CL, 2026-11-26): V4-16 / V4-8 / V2-16 longer runs, one over data memory's end
+    unpack(4, 4, 0xD, 30, 0x0A0, 2);
+    unpack(4, 4, 0xE, 10, 0x3FA, 1);
+    unpack(4, 4, 0x5, 12, 0x0C0, 1);
+    unpack(4, 3, 0xD, 14, 0x0D0, 2);        // skipping (WL < CL): runs of WL
+    unpack(4, 1, 0xE, 9, 0x0F0, 1);
     // V3-16 (6 bytes an element, its own two-at-a-time path): even and odd counts (the odd one's last word half
     // padding - its w), skipping, USN (bit 14), and long enough to cross run boundaries mid-element below
     auto unpack_words = [&](u32 cl, u32 wl, u32 imm, u32 num, u32 count) {
@@ -622,6 +644,27 @@ void VifUnpacksInRunsAsWordByWord() {
     unpack_words(4, 2, 0x2D0, 10, 15);           // skipping
     unpack_words(1, 1, 0x4000 | 0x300, 21, 32);  // USN, odd
     unpack_words(1, 1, 0x340, 2, 3);             // one pair exactly
+    // V3-8 (3 bytes an element, four a time - 2026-11-26): whole groups, a remainder, skipping, USN
+    auto unpack_v38 = [&](u32 cl, u32 wl, u32 imm, u32 num) {
+        words.push_back(0x01000000u | wl << 8 | cl);
+        words.push_back((0x60u | 0xAu) << 24 | num << 16 | imm);
+        for (u32 i = 0; i < (num * 3 + 3) / 4; ++i) words.push_back(seed = seed * 1664525u + 1013904223u);
+    };
+    unpack_v38(1, 1, 0x350, 40);                 // ten groups exactly
+    unpack_v38(1, 1, 0x380, 13);                 // three groups and one
+    unpack_v38(4, 2, 0x3A0, 22);                 // skipping
+    unpack_v38(1, 1, 0x4000 | 0x3C0, 7);         // USN
+    // STMOD 1 (ROW added) on the formats of whole words, then STMOD 0 again
+    words.push_back(0x30000000u);                // STROW
+    for (int i = 0; i < 4; ++i) words.push_back(seed = seed * 1664525u + 1013904223u);
+    words.push_back(0x05000001u);                // STMOD 1
+    unpack(1, 1, 0xD, 9, 0x3D0, 2);              // V4-16
+    unpack(1, 1, 0x5, 5, 0x3E0, 1);              // V2-16
+    unpack(1, 1, 0x4, 3, 0x3E8, 2);              // V2-32
+    unpack(1, 1, 0xC, 3, 0x3F0, 4);              // V4-32
+    // (not V3-32: under STMOD 1 its w, read on from the next word, differs word by word - the byte way neither
+    //  waits for it nor adds ROW; an older difference, no game's seen)
+    words.push_back(0x05000000u);                // STMOD 0
     ps2host::Vu bulk(1), single(1);
     ps2host::VifStream a, b;
     a.vu = &bulk;
@@ -647,7 +690,7 @@ void VifUnpacksInRunsAsWordByWord() {
             return;
         }
     }
-    Check(true, "UNPACKs in random runs store what they do a word at a time (V3-16 included)");
+    Check(true, "UNPACKs in random runs store what they do a word at a time (V3-16, V3-8, STMOD 1 included)");
 }
 
 void Path3GoesOneGroupPerWindow() {
@@ -740,6 +783,231 @@ void GsKeepsAFlatDepthExact() {
     Check(missing == 0, "a flat depth passes GEQUAL against itself everywhere");
 }
 
+// RECOMP OPTIONS' pages (recomp_options.h): the top page's groups, LANGUAGE and BUTTON MAPPING; a group opened by
+// Confirm and left by Back onto its own row; a port line changed by Left / Right and reset by Default; Down wraps.
+void RecompOptionsPagesNavigate() {
+    namespace options = ps2host::options;
+    int value = 0, resets = 0;
+    options::AddPortLine({options::kLanguage, "TEST LINE", [&] { return std::to_string(value); }, {},
+                          [&](int step) { value += step; }, [&] { value = 0, ++resets; }});
+    // A start-only port line (God of War II's FRAME RATE): RESTART NEEDED while it differs from the pages' first open.
+    static int hz = 60;
+    options::PortLine rate{options::kRate, "TEST RATE", [] { return std::to_string(hz); }, {"60", "120"},
+                           [](int) { hz = hz == 60 ? 120 : 60; }, [] { hz = 60; }};
+    rate.restart = true;
+    options::AddPortLine(rate);
+    options::SetButtons(0x2000u, 0x4000u, 0x1000u);
+    // LANGUAGE's one line right on the top page, no page of its own (God of War II, the maintainer 2026-11-26).
+    if (options::Lines(options::kLanguage).size() == 1) {
+        const auto one = options::Lines(options::kTop);
+        bool group = false, line = false;
+        for (const auto& l : one) {
+            group = group || (l.kind == options::Kind::kGroup && l.arg == options::kLanguage);
+            line = line || (l.kind == options::Kind::kPort && l.label == "TEST LINE");
+        }
+        Check(line && !group, "LANGUAGE's one line on the top page, no LANGUAGE page");
+    }
+    // A second line there: LANGUAGE a page again (ZOE: DUB, LANGUAGE).
+    options::AddPortLine({options::kLanguage, "TEST LINE 2", [] { return std::string("X"); }, {}, nullptr, nullptr});
+    // The repeat in real time: a clock that moves a 60-Hz frame a look (as a port calling once a frame), or `step`.
+    static unsigned long long clock_ns = 0, step_ns = 16'683'334ull;
+    options::SetClockForTests([] { return clock_ns += step_ns; });
+    options::Open();
+    const auto top = options::Lines(options::kTop);
+    Check(!top.empty() && top.back().kind == options::Kind::kButtonMapping, "the top page ends with BUTTON MAPPING");
+    int language = -1;
+    for (int i = 0; i < int(top.size()); ++i)
+        if (top[std::size_t(i)].kind == options::Kind::kGroup && top[std::size_t(i)].arg == options::kLanguage) language = i;
+    Check(language >= 0, "the top page has LANGUAGE");
+    for (int i = 0; i < language; ++i) {
+        for (int f = 0; f < 12; ++f) options::Input(0, 0);         // the repeat's wait
+        options::Input(0x40u, 0);                                   // Down
+    }
+    Check(options::CurrentRow() == language, "Down moves to LANGUAGE");
+    for (int f = 0; f < 12; ++f) options::Input(0, 0);
+    options::Input(0, 0x2000u);                                     // Confirm
+    Check(options::CurrentPage() == options::kLanguage, "Confirm opens LANGUAGE");
+    const auto lines = options::Lines(options::kLanguage);
+    Check(!lines.empty() && lines[0].label == "TEST LINE", "a port's line first on its page");
+    for (int f = 0; f < 12; ++f) options::Input(0, 0);
+    options::Input(0x20u, 0);                                       // Right
+    Check(value == 1, "Right steps a port's line");
+    options::Input(0, 0x1000u);                                     // Default
+    Check(value == 0 && resets == 1, "Default resets a port's line");
+    options::Input(0, 0x4000u);                                     // Back
+    Check(options::CurrentPage() == options::kTop && options::CurrentRow() == language,
+          "Back goes to the top page, on the group's own row");
+    // Looked at far more often than once a frame (God of War II calls the pad from its timing core): Down held for
+    // 100 looks in 50 ms moves one row, not ten - and after 167 ms one more.
+    {
+        for (int f = 0; f < 12; ++f) options::Input(0, 0);
+        const int from = options::CurrentRow();
+        step_ns = 500'000ull;                                       // half a millisecond a look
+        for (int f = 0; f < 100; ++f) options::Input(0x40u, 0);
+        const int once = options::CurrentRow();
+        for (int f = 0; f < 300; ++f) options::Input(0x40u, 0);   // 150 ms more: 200 in all
+        Check(once == (from + 1) % int(top.size()) && options::CurrentRow() == (from + 2) % int(top.size()),
+              "a held direction repeats in real time, however often the pad is looked at");
+        step_ns = 16'683'334ull;
+        for (int f = 0; f < 12; ++f) options::Input(0, 0);
+        options::Input(0x10u, 0);                                   // Up, Up: back to the group's row
+        for (int f = 0; f < 12; ++f) options::Input(0, 0);
+        options::Input(0x10u, 0);
+    }
+    options::Close();
+    options::SetClockForTests(nullptr);
+    Check(!options::IsOpen(), "closed");
+    hz = 120;                                                       // the start-only port line changed
+    options::Open();
+    options::Input(0, 0x4000u);                                     // Back on the top page
+    Check(options::CurrentPage() == options::kRestart, "a start-only port line changed: RESTART NEEDED");
+    options::Input(0, 0x4000u);
+    Check(!options::IsOpen(), "Back on RESTART NEEDED closes");
+    hz = 60;                                                        // back to how the pages first opened
+    options::Open();
+    options::Input(0, 0x4000u);
+    Check(!options::IsOpen(), "the start-only port line as it began: no RESTART NEEDED");
+    // Reset on the face button the game's menus leave free (the maintainer 2026-11-26).
+    options::SetButtons(0x4000u, 0x1000u);
+    Check(options::ResetButton() == 0x8000u, "back on Triangle (God of War II): reset on Square");
+    options::SetButtons(0x2000u, 0x4000u);
+    Check(options::ResetButton() == 0x1000u, "back on Cross (ZOE): reset on Triangle");
+    options::SetButtons(0x4000u, 0x1000u, 0x8000u);
+    Check(options::ConfirmButton() == 0x4000u && options::BackButton() == 0x1000u && options::ResetButton() == 0x8000u,
+          "all three given: as given");
+    options::SetButtons(0x2000u, 0x4000u, 0x1000u);
+    // LANGUAGE and BUTTON MAPPING left to the game's menu (God of War II, the maintainer 2026-11-26).
+    options::SetTopLines(false, false);
+    bool left = true;
+    for (const auto& l : options::Lines(options::kTop))
+        left = left && l.kind != options::Kind::kButtonMapping &&
+               !(l.kind == options::Kind::kGroup && l.arg == options::kLanguage) &&
+               l.label.rfind("TEST LINE", 0) != 0;
+    Check(left, "SetTopLines(false, false): no LANGUAGE, no BUTTON MAPPING on the top page");
+    options::SetTopLines(true, true);
+    Check(options::Lines(options::kTop).back().kind == options::Kind::kButtonMapping, "SetTopLines(true, true): as before");
+}
+
+// The guest's blank rate (GuestHz): NTSC's virtual-clock grid exactly by default and for 59.94, a port's 120 Hz
+// half of it, nonsense refused (God of War II's 120 Hz mode, 2026-11-26).
+void GuestBlankRateIsTheSettings() {
+    using namespace ps2host;
+    Check(GuestBlankNs() == 16683333u, "the guest's blank: NTSC's 16683333 ns by default");
+    SetGuestHz(119.88);
+    Check(GuestBlankNs() == 8341675u, "the guest's blank at 119.88 Hz: 8341675 ns");
+    SetGuestHz(1000.0);
+    Check(GuestBlankNs() == 8341675u, "a guest rate past 240 Hz refused");
+    SetGuestHz(59.94);
+    Check(GuestBlankNs() == 16683333u, "59.94 Hz: NTSC's grid exactly again");
+}
+
+// The blocks a CLUT load reads (Gs::ClutSourceBlocks): CT32 8-bit 4, CT16 8-bit 2, 4-bit 1, CSM2 8.
+void ClutLoadReadsOnlyItsBlocks() {
+    using ps2host::gs::Gs;
+    const auto tex0 = [](u64 psm, u64 cpsm, u64 csm) { return psm << 20 | cpsm << 51 | csm << 55; };
+    Check(Gs::ClutSourceBlocks(tex0(0x13, 0x00, 0)) == 4, "CLUT: PSMT8 from CT32 reads blocks 0-3");
+    Check(Gs::ClutSourceBlocks(tex0(0x1B, 0x00, 0)) == 4, "CLUT: PSMT8H from CT32 reads blocks 0-3");
+    Check(Gs::ClutSourceBlocks(tex0(0x13, 0x02, 0)) == 2, "CLUT: PSMT8 from CT16 reads blocks 0-1");
+    Check(Gs::ClutSourceBlocks(tex0(0x14, 0x00, 0)) == 1, "CLUT: PSMT4 reads block 0");
+    Check(Gs::ClutSourceBlocks(tex0(0x13, 0x00, 1)) == 8, "CLUT: CSM2 as before (8)");
+}
+
+// ClampLanes (two minimums, 2026-11-26): the sign kept, the magnitude at most the largest finite - the same bits
+// as the masks it was, at every edge and for a spread of others.
+void VuClampLanesKeepsTheSign() {
+#if PS2RT_VU_SSE41
+    std::vector<u32> values = {0u, 0x80000000u, 1u, 0x80000001u, 0x007FFFFFu, 0x807FFFFFu, 0x3F800000u,
+                               0xBF800000u, 0x7F7FFFFEu, 0x7F7FFFFFu, 0x7F800000u, 0x7F800001u, 0x7FC00000u,
+                               0x7FFFFFFFu, 0xFF7FFFFFu, 0xFF800000u, 0xFFC00000u, 0xFFFFFFFFu};
+    u32 x = 0x12345678u;
+    for (int i = 0; i < 4000; ++i) values.push_back(x = x * 1664525u + 1013904223u);
+    u32 wrong = 0;
+    for (std::size_t i = 0; i + 4 <= values.size(); i += 4) {
+        const __m128i in = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&values[i]));
+        u32 out[4];
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), lifted::ClampLanes(in));
+        for (int lane = 0; lane < 4; ++lane) {
+            const u32 v = values[i + std::size_t(lane)];
+            const u32 want = (v & 0x80000000u) | std::min(v & 0x7FFFFFFFu, 0x7F7FFFFFu);
+            if (out[lane] != want) ++wrong;
+        }
+    }
+    Check(wrong == 0, "ClampLanes: the sign kept, the magnitude clamped to the largest finite");
+#endif
+}
+
+// The game's matrix surround out as 5.1 (surround.h): five sources encoded as a Pro Logic II encoder does (the
+// centre -3 dB in both, the surrounds a quarter period back, 0.8718 / 0.4899), each decoded onto its own speaker -
+// at least 10 dB above every other (2026-11-26).
+void SurroundDecodesEachSourceToItsSpeaker() {
+    using ps2host::surround::Decoder;
+    using ps2host::surround::QuarterPair;
+    const char* names[5] = {"left", "right", "centre", "left surround", "right surround"};
+    const int speaker[5] = {0, 1, 2, 4, 5};
+    for (int src = 0; src < 5; ++src) {
+        QuarterPair pl, pr, pc, p1, p2;
+        Decoder decoder;
+        u32 seed = 12345u;
+        double energy[6] = {};
+        std::vector<float> stereo(2), six(6);
+        for (int n = 0; n < 48000; ++n) {
+            seed = seed * 1664525u + 1013904223u;
+            const float noise = (float(seed >> 8) / 16777216.0f - 0.5f) * 0.6f;
+            const float l = src == 0 ? noise : 0.0f, r = src == 1 ? noise : 0.0f, c = src == 2 ? noise : 0.0f;
+            const float ls = src == 3 ? noise : 0.0f, rs = src == 4 ? noise : 0.0f;
+            float il, ir, ic, q1, q2, unused;
+            pl.Step(l, &il, &unused);
+            pr.Step(r, &ir, &unused);
+            pc.Step(c, &ic, &unused);
+            p1.Step(0.8718f * ls + 0.4899f * rs, &unused, &q1);
+            p2.Step(0.4899f * ls + 0.8718f * rs, &unused, &q2);
+            stereo[0] = il + 0.70710678f * ic - q1;
+            stereo[1] = ir + 0.70710678f * ic + q2;
+            decoder.Process(stereo.data(), six.data(), 1);
+            if (n > 4800)
+                for (int ch = 0; ch < 6; ++ch) energy[ch] += double(six[std::size_t(ch)]) * six[std::size_t(ch)];
+        }
+        double worst = 0;
+        for (int ch = 0; ch < 6; ++ch)
+            if (ch != speaker[src]) worst = std::max(worst, energy[ch]);
+        const bool ok = energy[speaker[src]] > 10.0 * worst;
+        if (!ok) std::fprintf(stderr, "  surround: %s - own %.3g, worst other %.3g\n", names[src], energy[speaker[src]], worst);
+        Check(ok, "surround: each source on its own speaker, 10 dB above the others");
+    }
+}
+
+// AA1 (PRIM bit 7) on triangles: a sliver under a pixel wide, between two pixel centres, draws nothing
+// without it and its edge pixels with it, the coverage their alpha (God of War II's button icons: square and
+// ring outlines under a pixel wide, a red corner without AA1, 2026-11-26).
+void GsAntialiasesTriangleEdges() {
+    using namespace ps2host::gs;
+    const auto draw = [](bool aa1, u32* drawn, u32* max_alpha) {
+        Gs gs;
+        gs.WriteRegister(0x4C, (u64(0) << 0) | (u64(1) << 16) | (u64(PSMCT32) << 24));   // FRAME: fbp 0, 64 wide
+        gs.WriteRegister(0x40, u64(63) << 16 | u64(63) << 48);                          // SCISSOR 0..63
+        gs.WriteRegister(0x47, 1ull << 16 | 1ull << 17);                                // TEST: Z ALWAYS
+        gs.WriteRegister(0x00, 3 | (aa1 ? 1u << 7 : 0u));                               // PRIM: triangle (AA1)
+        gs.WriteRegister(0x01, 0x80283CCCull);
+        const auto xy = [&](u32 x16, u32 y) { gs.WriteRegister(0x05, u64(x16) | u64(y << 4) << 16); };
+        xy(164, 2), xy(172, 2), xy(164, 20);        // x 10.25 .. 10.75, y 2 .. 20
+        xy(172, 2), xy(172, 20), xy(164, 20);
+        gs.Finish();
+        *drawn = 0, *max_alpha = 0;
+        for (u32 y = 0; y < 24; ++y)
+            for (u32 x = 0; x < 24; ++x)
+                if (const u32 p = gs.memory.Read(0, 1, x, y, PSMCT32)) {
+                    ++*drawn;
+                    *max_alpha = std::max(*max_alpha, p >> 24);
+                }
+    };
+    u32 drawn = 0, alpha = 0;
+    draw(false, &drawn, &alpha);
+    Check(drawn == 0, "a sliver between pixel centres draws nothing without AA1");
+    draw(true, &drawn, &alpha);
+    Check(drawn >= 16, "AA1: a sliver's edge pixels drawn, its whole length");
+    Check(alpha > 0 && alpha < 0x80, "AA1: an edge pixel's alpha its coverage (under 1.0)");
+}
+
 // Triangles fill top-left: a pixel on an edge is drawn only when the edge is a
 // left or top one, so two triangles sharing an edge draw it once, and a right
 // or bottom edge on a pixel leaves it alone. Burnout 3's text-entry keys are
@@ -814,6 +1082,57 @@ void GsTakesImagesInBlocks() {
             ++wrong;
     }
     Check(wrong == 0, "GS image packets taken in blocks store as a word at a time");
+}
+
+// The console's clock is Japan's (UTC+9), the time zone the PC's: card times
+// and sceCdReadClock as a PS2's, local time the game's sum of the two.
+void ConsoleClockIsJapans() {
+    const std::tm epoch = ps2platform::ConsoleTime(0);
+    const int zone = ps2platform::UtcOffsetMinutes(std::time(nullptr));
+    Check(epoch.tm_year == 70 && epoch.tm_mday == 1 && epoch.tm_hour == 9 && epoch.tm_min == 0 && zone >= -720 &&
+              zone <= 840 && zone % 15 == 0,
+          "console clock: Japan's time, the PC's zone a whole quarter hour");
+}
+
+// Every block an image transfer writes is one Touch reports (the GPU bridge's
+// only word of it): PSMT8H 256x128 was told as half its blocks (God of War II's
+// HUD, 2026-11-25).
+void GsTouchCoversTheBlocksWritten() {
+    using namespace ps2host::gs;
+    const u32 psms[] = {PSMCT32, PSMCT24, PSMCT16, PSMCT16S, PSMT8, PSMT4, PSMT8H, PSMT4HL, PSMT4HH,
+                        PSMZ32, PSMZ24, PSMZ16, PSMZ16S};
+    u32 wrong = 0;
+    for (u32 psm : psms) {
+        auto gs = std::make_unique<Gs>();
+        std::vector<std::pair<u32, u32>> told;
+        gs->on_memory = [&](u32 begin, u32 end, bool) { told.emplace_back(begin, end); };
+        const u32 bp = 0xD1C, bw = 4, w = 256, h = 128;
+        // The transfer's registers through A+D, as a packet sets them; TRXDIR starts it (and tells on_memory).
+        std::vector<u32> stream;
+        auto qword = [&](u64 low, u64 high) {
+            stream.insert(stream.end(), {u32(low), u32(low >> 32), u32(high), u32(high >> 32)});
+        };
+        qword(4 | u64(1) << 15 | u64(1) << 60, 0xE);                             // A+D, four registers, EOP
+        qword(u64(bp) << 32 | u64(bw) << 48 | u64(psm) << 56, 0x50);             // BITBLTBUF
+        qword(0, 0x51);                                                          // TRXPOS 0, 0
+        qword(w | u64(h) << 32, 0x52);                                           // TRXREG
+        qword(0, 0x53);                                                          // TRXDIR: host to local
+        for (u32 word : stream) gs->Word(3, word);
+        for (u32 y = 0; y < h; ++y)
+            for (u32 x = 0; x < w; ++x) {
+                u32 nibble = 0;
+                const u32 block = Memory::Address(bp, bw, x, y, psm, &nibble) / 256;
+                bool in = false;
+                for (const auto& [b, e] : told) in = in || (block >= b && block < e);
+                if (!in) {
+                    ++wrong;
+                    std::fprintf(stderr, "  psm %02X: block %X at (%u,%u) not reported\n", psm, block, x, y);
+                    x = w;
+                    y = h;
+                }
+            }
+    }
+    Check(wrong == 0, "GS Touch reports every block an image transfer writes");
 }
 
 // cells whose right edge lies on a whole pixel, translucent: drawn on both
@@ -1345,6 +1664,18 @@ void MemoryCardKeepsSaves() {
     Check(call(mc2::GetDir) == 0 && generated::ReadU32(kCount) == 1 && generated::ReadU32(kEntries + 0x10) == 1500 &&
               (generated::ReadU32(kEntries + 0x14) & 0xFFFF) == 0x8497,
           "memory card: the listing gives the size and a written file's mode");
+    // A subdirectory's "*": "." and ".." first, counted (God of War II wants its save's 14 files as 16).
+    name("SAVE/*");
+    c.r[6] = 0; c.r[7] = 16; c.r[8] = kEntries; c.r[9] = kCount;
+    Check(call(mc2::GetDir) == 0 && generated::ReadU32(kCount) == 3 && generated::ReadU8(kEntries + 0x18) == '.' &&
+              generated::ReadU8(kEntries + 0x19) == 0 && (generated::ReadU32(kEntries + 0x14) & 0xFFFF) == 0x8427 &&
+              generated::ReadU8(kEntries + 0x38 + 0x19) == '.' &&
+              (generated::ReadU32(kEntries + 0x38 + 0x14) & 0xFFFF) == 0xA426 &&
+              generated::ReadU8(kEntries + 0x70 + 0x18) == 'd',
+          "memory card: a subdirectory lists . and .. first");
+    name("*");
+    Check(call(mc2::GetDir) == 0 && generated::ReadU32(kCount) == 1 && generated::ReadU8(kEntries + 0x18) == 'S',
+          "memory card: the root lists its directories alone");
     name("SAVE/missing");
     Check(call(mc2::GetDir) == 0 && generated::ReadU32(kCount) == 0, "memory card: listing nothing is no error");
     name("NONE/data");
@@ -1679,7 +2010,14 @@ void VuCompiledIsTheInterpreter() {
     }
     char what[128];
     std::snprintf(what, sizeof what, "VU programs compiled ahead run as interpreted (%u of %u runs differ)", wrong, runs);
+#if PS2_VU_RELAXED
+    // A RELAXED build (a test: the compiled FMACs in plain IEEE arithmetic, the interpreter still the PS2's) differs
+    // on purpose - said, not failed.
+    std::printf("RELAXED VU float: %s\n", what);
+    Check(runs > 0, what);
+#else
     Check(wrong == 0 && runs > 0, what);
+#endif
     // (A jump to a register's address mostly leaves for the NOPs around: the
     // interpreter goes on there.)
     std::snprintf(what, sizeof what, "VU compiled programs taken where they are (%u of %u runs)", entered, runs);
@@ -2654,8 +2992,52 @@ void SettingsReadPastAByteOrderMark() {
     std::filesystem::remove(path, e);
 }
 
+// SPR_FROM in destination chain mode: the tags in the scratchpad send their quadwords where each says, to the end
+// tag. Nothing was copied before (God of War II's skinning matrices: stale palettes, stretched objects).
+void ScratchpadDestinationChain() {
+    ps2host::InstallDevices();
+    ps2host::Memory& m = ps2host::GuestMemory();
+    const u32 spr = 0x70000000u;
+    auto tag = [&](u32 at, u32 qwc, u32 id, u32 address) {
+        m.Write(spr + at, u64(qwc | id << 28) | u64(address) << 32, 8);
+        m.Write(spr + at + 8, 0, 8);
+    };
+    tag(0x00, 2, 1, 0x00100000u);                                       // cnt: 2 quadwords
+    for (u32 k = 0; k < 8; ++k) m.Write(spr + 0x10 + 4 * k, 0xA0 + k, 4);
+    tag(0x30, 1, 7, 0x00100200u);                                       // end: 1 quadword elsewhere
+    for (u32 k = 0; k < 4; ++k) m.Write(spr + 0x40 + 4 * k, 0xB0 + k, 4);
+    for (u32 k = 0; k < 0x60; k += 4) m.Write(0x00100000u + k, 0, 4);
+    m.Write(0x1000D080u, 0, 4);                                         // SADR
+    m.Write(0x1000D020u, 0, 4);                                         // QWC
+    m.Write(0x1000D010u, 0, 4);                                         // MADR
+    m.Write(0x1000D000u, 0x104, 4);                                     // STR, chain
+    bool ok = true;
+    for (u32 k = 0; k < 8; ++k) ok = ok && u32(m.Read(0x00100000u + 4 * k, 4)) == 0xA0 + k;
+    for (u32 k = 0; k < 4; ++k) ok = ok && u32(m.Read(0x00100200u + 4 * k, 4)) == 0xB0 + k;
+    Check(ok, "SPR_FROM destination chain: each tag's quadwords reach its ADDR");
+    Check(u32(m.Read(0x1000D010u, 4)) == 0x00100210u && u32(m.Read(0x1000D080u, 4)) == 0x50u &&
+              (u32(m.Read(0x1000D000u, 4)) & 0x100u) == 0,
+          "SPR_FROM destination chain: MADR, SADR after the end tag, STR clear");
+}
+
 int main() {
+    // The tests check the host as it ships: diagnosis switches a run's environment may carry (port.py runs them in
+    // it) are cleared first - PS2HOST_SPU_NO_MIX made twelve SPU2 tests fail (P1's A/B, 2026-12-02).
+    for (const char* name : {"PS2HOST_SPU_NO_MIX", "PS2HOST_SPU_NO_REVERB", "PS2HOST_SPU_LOG", "PS2HOST_SPU_STATS",
+                             "PS2HOST_CORE_HINTS", "PS2HOST_SPU_INPUT_DUMP"}) {
+#if defined(_WIN32)
+        _putenv_s(name, "");
+#else
+        unsetenv(name);
+#endif
+    }
     SettingsReadPastAByteOrderMark();
+    GsAntialiasesTriangleEdges();
+    GuestBlankRateIsTheSettings();
+    VuClampLanesKeepsTheSign();
+    SurroundDecodesEachSourceToItsSpeaker();
+    ClutLoadReadsOnlyItsBlocks();
+    RecompOptionsPagesNavigate();
     ChdReadsAsTheImage();
     OverlaysRunWhatIsLoaded();
     RelocatablesRunWhereverLoaded();
@@ -2681,6 +3063,8 @@ int main() {
     GsKeepsAFlatDepthExact();
     GsFillsTopLeft();
     GsTakesImagesInBlocks();
+    GsTouchCoversTheBlocksWritten();
+    ConsoleClockIsJapans();
     GsTakesRegisterPacketsInBlocks();
     TexturePackNamesAsPcsx2();
 #if PS2HOST_VULKAN
@@ -2708,6 +3092,7 @@ int main() {
     VifV3WritesTheNextComponent();
     MmiLanesAreScalar();
     IpuDecodesAndRetriesCleanly();
+    ScratchpadDestinationChain();
     IopInstructionsMatchTheR5900();
     IopCompiledIsTheInterpreter();
     SpuDecodesAdpcmAndPlaysAVoice();

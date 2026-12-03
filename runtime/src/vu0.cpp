@@ -7,9 +7,15 @@
 #include "ps2rt/lifted.h"
 #include "ps2rt/vu_math.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <utility>
+#include <vector>
 
 #include "ps2rt/fp_mode.h"
 
@@ -212,10 +218,105 @@ void RunFmac(Context& c, const FmacOp& f) {
    (eefpu.cpp: what verification compares against). */
 extern const bool kMacroNearest = std::getenv("PS2RT_EE_ROUND_NEAREST") != nullptr;
 
+}  // namespace lifted
+
+namespace ps2rt {
+void CheckOwnFpMode(const ThreadFpModes& modes) {
+#if defined(PS2RT_FP_MODE_X86)
+    const FpMode kControl = 0x6000u | 0x8000u | 0x0040u;              // RC, FTZ, DAZ
+#else
+    const FpMode kControl = (FpMode(3) << 22) | (FpMode(1) << 24);    // RMode, FZ
+#endif
+    static std::atomic<bool> said{false};
+    const FpMode now = GetFpMode();
+    if ((now & kControl) != (modes.own & kControl) && !said.exchange(true))
+        std::fprintf(stderr, "[fp] the thread's mode changed under the macro-mode FMACs: %llX, taken as %llX - their"
+                     " switches back restore the old one (fp_mode.h OwnFpModes)\n",
+                     (unsigned long long)now, (unsigned long long)modes.own);
+}
+}  // namespace ps2rt
+namespace lifted {
+extern const bool kMacroFlagsAlways = [] {
+    const char* e = std::getenv("PS2RT_MACRO_FLAGS");
+    return e && std::strcmp(e, "always") == 0;
+}();
+}  // namespace lifted
+namespace ps2rt {
+extern const bool kMacroStats = [] {
+    const char* e = std::getenv("PS2RT_MACRO_STATS");
+    return e && *e && *e != '0';
+}();
+
+/* One in 256 macro-mode FMACs (SampleOwnFpMode) timed in ticks; once a wall second, on stderr: the FMACs run
+   (256 a timed one) and their time - the timed ones' mean, less what timing an empty span costs, times the calls -
+   with the ticks turned into nanoseconds against the steady clock over that second. The EE's thread only runs
+   them; a thread of its own counts for itself. */
+void MacroTimed(std::uint64_t ticks, std::uint32_t word, const void* site) {
+    using Clock = std::chrono::steady_clock;
+    struct Tally {
+        Clock::time_point since = Clock::now();
+        std::uint64_t ticks_since = Ticks();
+        std::uint64_t timed = 0, ticks = 0;
+        std::uint64_t empty = ~0ull;            // the least an empty timed span took
+        // PS2RT_MACRO_STATS=sites: the timed ones by (site, word), and when the list was last said.
+        std::map<std::pair<std::uintptr_t, std::uint32_t>, std::uint32_t> by_site;
+        Clock::time_point said = Clock::now();
+        std::uint64_t all_sites = 0;
+    };
+    static thread_local Tally t;
+    static const bool sites = [] {
+        const char* e = std::getenv("PS2RT_MACRO_STATS");
+        return e && std::strcmp(e, "sites") == 0;
+    }();
+    if (sites && site) {
+        ++t.by_site[{reinterpret_cast<std::uintptr_t>(site), word}];
+        ++t.all_sites;
+        if (Clock::now() - t.said >= std::chrono::seconds(10)) {
+            t.said = Clock::now();
+            std::vector<std::pair<std::uint32_t, std::pair<std::uintptr_t, std::uint32_t>>> top;
+            top.reserve(t.by_site.size());
+            for (const auto& [key, n] : t.by_site) top.push_back({n, key});
+            std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            // Addresses as they are, with one of this module's own (MacroTimed's) to place them against its image
+            // (llvm-symbolizer / the .pdb: rva = address - MacroTimed's address + MacroTimed's rva).
+            std::fprintf(stderr, "[macro sites] %zu (site, word) pairs, %llu timed since the start; MacroTimed at %p:",
+                         top.size(), (unsigned long long)t.all_sites,
+                         reinterpret_cast<const void*>(&MacroTimed));
+            for (std::size_t i = 0; i < top.size() && i < 40; ++i)
+                std::fprintf(stderr, " %llX/%08X=%u", (unsigned long long)top[i].second.first,
+                             unsigned(top[i].second.second), unsigned(top[i].first));
+            std::fprintf(stderr, "\n");
+        }
+    }
+    if (t.empty == ~0ull)
+        for (int i = 0; i < 64; ++i) {
+            const std::uint64_t a = Ticks();
+            t.empty = std::min(t.empty, Ticks() - a);
+        }
+    ++t.timed;
+    t.ticks += ticks;
+    const Clock::time_point now = Clock::now();
+    const double seconds = std::chrono::duration<double>(now - t.since).count();
+    if (seconds < 1.0) return;
+    const std::uint64_t ticks_now = Ticks();
+    const double ns_per_tick = seconds * 1e9 / double(ticks_now - t.ticks_since);
+    const double mean = double(t.ticks) / double(t.timed) - double(t.empty);
+    const double calls = double(t.timed) * 256.0 / seconds;
+    std::fprintf(stderr, "[macro stats] %.0f macro-mode FMACs a second, %.1f ns each: %.1f ms a second\n", calls,
+                 mean * ns_per_tick, calls * mean * ns_per_tick / 1e6);
+    t.since = now;
+    t.ticks_since = ticks_now;
+    t.timed = t.ticks = 0;
+}
+
+}  // namespace ps2rt
+
+namespace lifted {
+
 struct MacroRounding {
-    ps2rt::FpMode saved = ps2rt::GetFpMode();
-    MacroRounding() { if (!kMacroNearest) ps2rt::SetFpMode(ps2rt::VuFpMode(saved)); }
-    ~MacroRounding() { if (!kMacroNearest) ps2rt::SetFpMode(saved); }
+    const ps2rt::ThreadFpModes& modes = ps2rt::OwnFpModes();     // (fp_mode.h: not read each time)
+    MacroRounding() { if (!kMacroNearest) ps2rt::SetFpMode(modes.vu); }
+    ~MacroRounding() { if (!kMacroNearest) ps2rt::SetFpMode(modes.own); }
 };
 
 void Cop2Slow(Context& c, u32 word) {

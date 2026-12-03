@@ -81,18 +81,13 @@ std::vector<u8> SCommand(u32 procedure, const std::vector<u8>& /*data*/) {
             // With --virtual-time the clock starts at a fixed date and follows
             // the virtual clock: games seed their random choices from it
             // (Burnout 3 its EA Trax playlist), and a scripted run must repeat.
+            // The console's clock is Japan's time (ConsoleTime; the time zone is GetOsdConfigParam's).
             std::tm local{};
             if (VirtualClock()) {
                 const std::time_t start = 1094558400;   // 2004-09-07 12:00:00 UTC, Burnout 3's release
-                const std::time_t now = start + std::time_t(ClockNs() / 1000000000ull);
-#ifdef _WIN32
-                gmtime_s(&local, &now);
-#else
-                gmtime_r(&now, &local);
-#endif
+                local = ps2platform::ConsoleTime(start + std::time_t(ClockNs() / 1000000000ull));
             } else {
-                const std::time_t now = std::time(nullptr);
-                local = ps2platform::LocalTime(now);
+                local = ps2platform::ConsoleTime(std::time(nullptr));
             }
             std::vector<u8> reply = Word(1);
             // sceCdCLOCK { stat, second, minute, hour, pad, day, month, year }, BCD

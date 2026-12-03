@@ -388,7 +388,10 @@ def _clang_cl() -> str | None:
         pass
     for candidate in candidates:
         if candidate and os.path.isfile(candidate):
-            return os.path.abspath(candidate)
+            # As the disk spells it (realpath): shutil.which takes PATHEXT's ".EXE", LLVM's folder ".exe" - CMake
+            # compares the compiler's path as text, so a shell with LLVM on its PATH and one without changed it
+            # build by build and CMake wiped its cache (2026-11-26: God of War II's two sessions).
+            return os.path.realpath(candidate)
     return None
 
 
@@ -402,13 +405,21 @@ def _forget_other_compiler(binary: str, compiler: str | None) -> None:
     configured = re.search(r"^CMAKE_CXX_COMPILER:[A-Z]+=(.*)$", text, re.M)
     configured = configured.group(1).strip() if configured else ""
     clang = "clang-cl" in configured.lower()
-    if clang == (compiler is not None) and (compiler is None or
-                                             os.path.normcase(os.path.abspath(configured)) == os.path.normcase(compiler)):
+    # The same text CMake is given (build: forward slashes), not merely the same file: CMake that sees any other
+    # spelling deletes its cache itself and configures again without the -D values.
+    if clang == (compiler is not None) and (compiler is None or configured == compiler.replace("\\", "/")):
         return
     print("build: %s now (the folder had %s) - configuring again"
           % (compiler or "MSVC", configured or "another compiler"))
     os.remove(cache)
     shutil.rmtree(os.path.join(binary, "CMakeFiles"), ignore_errors=True)
+
+
+def _relaxed_defines() -> list:
+    """RELAXED VU float (host/CMakeLists.txt, a test; the maintainer 2026-12-02): PS2_VU_RELAXED=on - the VU programs'
+    FMACs in plain IEEE arithmetic; PS2_VU_RELAXED_MACRO=on - the EE's macro FMACs. OFF unless asked (bit-exact)."""
+    on = lambda name: "ON" if os.environ.get(name, "").lower() == "on" else "OFF"
+    return ["-DPS2_VU_RELAXED=" + on("PS2_VU_RELAXED"), "-DPS2_VU_RELAXED_MACRO=" + on("PS2_VU_RELAXED_MACRO")]
 
 
 def _build_jobs() -> int:
@@ -475,6 +486,7 @@ def _build_mingw(game, source, binary, cmake, ninja, generated, sse4) -> str:
                  "-DPS2HOST_TIER_E=" + ("OFF" if os.environ.get("PS2_TIER_E", "").lower() == "off" else "ON"),
                  # The F9 debug panel stays internal (the maintainer 2026-11-20): not in the player's build.
                  "-DPS2HOST_DEBUG_PANEL=" + ("ON" if os.environ.get("PS2_DEBUG_PANEL", "").lower() == "on" else "OFF"),
+                 *_relaxed_defines(),
                  "-DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang", "-DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-clang++",
                  "-DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres"]
     for command in (configure, [cmake, "--build", binary, "-j", str(_build_jobs())]):
@@ -532,13 +544,22 @@ def build(game, generated: str, sse4: bool = False, pgo: str = "") -> str:
     lto = "ON" if clang and pgo != "generate" and (wanted == "on" or (wanted != "off" and _game_json(game).get("lto"))) \
         else "OFF"
     script = os.path.join(binary, "build.bat")
+    configure = ('"%s" -S "%s" -B "%s" -G Ninja -DCMAKE_BUILD_TYPE=Release '
+                 '-DCMAKE_MAKE_PROGRAM="%s" -DPS2_GENERATED_DIR="%s" -DPS2HOST_AVX2=%s "-DPS2HOST_PGO=%s"'
+                 ' -DPS2HOST_LTO=%s -DPS2HOST_TIER_E=%s%s'
+                 % (cmake, source, binary, ninja, generated.replace("\\", "/"), "OFF" if sse4 else "ON",
+                    profile, lto, "ON" if tier_e else "OFF", compilers))
+    configure += "".join(" " + define for define in _relaxed_defines())
     with open(script, "w", encoding="utf-8") as handle:
         handle.write('@echo off\ncall "%s" >nul\n' % cppcheck.find_vcvars())
-        handle.write('"%s" -S "%s" -B "%s" -G Ninja -DCMAKE_BUILD_TYPE=Release '
-                     '-DCMAKE_MAKE_PROGRAM="%s" -DPS2_GENERATED_DIR="%s" -DPS2HOST_AVX2=%s "-DPS2HOST_PGO=%s"'
-                     ' -DPS2HOST_LTO=%s -DPS2HOST_TIER_E=%s%s > "%s" 2>&1 || exit /b 1\n'
-                     % (cmake, source, binary, ninja, generated.replace("\\", "/"), "OFF" if sse4 else "ON",
-                        profile, lto, "ON" if tier_e else "OFF", compilers, os.path.join(binary, "configure.log")))
+        # Configured twice where the first fails: CMake that finds "changed variables that require your cache to be
+        # deleted" (the compiler, as it sees it) wipes the cache and configures again within the same run without
+        # the -D values - PS2_GENERATED_DIR '' and ps2_add_port's stop (God of War II, the first build after
+        # another session's, 2026-11-26, twice). The second, on the fresh cache, has them all. The first's log
+        # kept as configure_first.log.
+        handle.write('%s > "%s" 2>&1 || (copy /y "%s" "%s" >nul & %s > "%s" 2>&1) || exit /b 1\n'
+                     % (configure, os.path.join(binary, "configure.log"), os.path.join(binary, "configure.log"),
+                        os.path.join(binary, "configure_first.log"), configure, os.path.join(binary, "configure.log")))
         handle.write('"%s" --build "%s" -j %d || exit /b 1\n' % (cmake, binary, _build_jobs()))
     result = subprocess.run(["cmd", "/c", script], capture_output=True, text=True)
     if result.returncode:

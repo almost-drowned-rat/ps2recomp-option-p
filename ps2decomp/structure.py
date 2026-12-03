@@ -1068,12 +1068,111 @@ def structure_function(image: bytes, base: int, start: int, end: int,
     lines.append("    (void)out; (void)in; (void)leave;")
     body = drop_empty_else(hoist_delay_slots(fold_links(fold_addresses(fold_constants(out_lines, strings),
                                                                        strings))))
-    lines += jump_safe_temporaries(tick_backward_gotos(loop_guards(loops_to_do_while(invert_empty_then(body)))))
+    lines += macro_chains(macro_flags_unread(jump_safe_temporaries(tick_backward_gotos(loop_guards(loops_to_do_while(
+        invert_empty_then(body)))))))
     lines.append("}")
     return "\n".join(lines) + "\n"
 
 
 _LABEL_LINE = re.compile(r"^\s*L_[0-9A-F]{8}:;")
+
+# VU0 macro FMACs whose MAC and STATUS no one reads (the lifter's MacroFmac work, step 2; the maintainer 2026-12-02,
+# results exact; gow2 docs/macro_fmac_lifter_2026-12-02.md): `Cop2(c, W);` becomes `Cop2NoFlags(c, W);` where, in
+# the same straight run of statements, the next thing to touch the flags is another FMAC writing them (MAC whole,
+# STATUS's Z and S) - not a read (cfc2), not ctc2 STATUS (which keeps Z and S), vcallms, a call, a branch, a label.
+# Only the sticky bits (STATUS 6-7, the OR of every Z and S) could still see it: Cop2NoFlags (lifted.h) writes the
+# flags as Cop2 does whenever they are not both set already - the same flags at every reader, by construction.
+_FMAC_FLAGS = re.compile(r"^v(?:add|sub|mul|madd|msub)a?[xyzwiq]?$")
+_SLOW_FLAGS = ("vopmula", "vopmsub")           # Cop2Slow's FMACs that write MAC and STATUS whole (MacroFlags)
+_COP2_LINE = re.compile(r"^Cop2\(c, 0x[0-9A-F]{8}u\);\s*/\* (\S+)")
+_MOVE_LINE = re.compile(r"^out\(\); Cop2Move\(c, 0x[0-9A-F]{8}u, \d+\);\s*/\* (qmtc2|qmfc2) \*/ in\(\);$")
+_CONTROL = re.compile(r"\b(?:goto|return|if|else|do|while|for|switch|case|break|continue|default)\b|:;|\(c[,)]|c\.vc\[")
+
+
+def _macro_event(text: str) -> str:
+    """What a statement line is to the macro flags: "write" (an FMAC writing them, Cop2 at the line), "slow_write"
+    (vopmula / vopmsub), "neutral" (touches neither them nor control flow), "barrier" (anything else)."""
+    head = text.strip()
+    m = _COP2_LINE.match(head)
+    if m:
+        name = m.group(1).split(".")[0]
+        if _FMAC_FLAGS.match(name):
+            return "write"
+        return "slow_write" if name in _SLOW_FLAGS else "neutral"
+    if _MOVE_LINE.match(head):
+        return "neutral"
+    if not head or _CONTROL.search(head) or head.count("{") != head.count("}"):
+        return "barrier"
+    if head.startswith("{") and not head.endswith("}"):
+        return "barrier"
+    return "neutral"
+
+
+_CHAIN_LINE = re.compile(r"^Cop2(NoFlags)?\(c, 0x([0-9A-F]{8})u\);\s*/\* (\S+)")
+_VU_STATE = re.compile(r"c\.v[fc]|c\.vacc|\(c[,)]|Cop2|Trap\(|\b(?:goto|return|if|else|do|while|for|switch|case|break|"
+                       r"continue|default)\b|:;")
+
+
+def _fmac_form(word: int) -> bool:
+    """Whether a COP2 word is a macro FMAC lifted.h's FmacFormOf knows (MacroFmac / MacroChain can run it)."""
+    funct = word & 0x3F
+    if funct < 0x3C:
+        return funct <= 0x2D or funct == 0x2F
+    index = (word & 3) | ((word >> 4) & 0x7C)
+    return index <= 0x0F or 0x18 <= index <= 0x1C or index == 0x1E or 0x20 <= index <= 0x2A or index in (0x2C, 0x2D)
+
+
+def macro_chains(lines):
+    """Consecutive macro FMACs as one MacroChain (lifted.h: their registers kept in host registers through it), the
+    statements between them - touching no VU state, no control flow - moved before it (the EE's and VU0's state are
+    apart, so the order between the two kinds is free). Two FMACs at least."""
+    out = []
+    k = 0
+    while k < len(lines):
+        m = _CHAIN_LINE.match(lines[k].strip())
+        if not m or not _fmac_form(int(m.group(2), 16)):
+            out.append(lines[k])
+            k += 1
+            continue
+        ops, between, last, j = [], [], k, k
+        while j < len(lines):
+            head = lines[j].strip()
+            mj = _CHAIN_LINE.match(head)
+            if mj and _fmac_form(int(mj.group(2), 16)):
+                ops.append((int(mj.group(2), 16) | ((1 << 32) if mj.group(1) else 0), mj.group(3)))
+                last = j
+            elif head and not _VU_STATE.search(head) and head.count("{") == head.count("}"):
+                between.append(j)
+            else:
+                break
+            j += 1
+        if len(ops) < 2:
+            out.append(lines[k])
+            k += 1
+            continue
+        indent = lines[k][:len(lines[k]) - len(lines[k].lstrip())]
+        out.extend(lines[i] for i in between if i < last)
+        out.append("%sMacroChain<%s>(c);  /* %s */" % (indent, ", ".join("0x%Xull" % op for op, _ in ops),
+                                                       "; ".join(name for _, name in ops)))
+        out.extend(lines[i] for i in between if i > last)
+        k = last + 1 if not any(i > last for i in between) else max(i for i in between if i > last) + 1
+    return out
+
+
+def macro_flags_unread(lines):
+    """Cop2 -> Cop2NoFlags where its flags are overwritten unread (see _FMAC_FLAGS above)."""
+    lines = list(lines)
+    events = [_macro_event(line) for line in lines]
+    for k, kind in enumerate(events):
+        if kind != "write":
+            continue
+        for j in range(k + 1, len(lines)):
+            if events[j] == "neutral":
+                continue
+            if events[j] in ("write", "slow_write"):
+                lines[k] = lines[k].replace("Cop2(c, ", "Cop2NoFlags(c, ", 1)
+            break
+    return lines
 
 
 def jump_safe_temporaries(lines):

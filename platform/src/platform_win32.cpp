@@ -12,6 +12,7 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <vector>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -146,6 +147,37 @@ int ProcessCores() {
 
 bool HoldToCores(std::uint64_t mask) {
     return mask && SetProcessAffinityMask(GetCurrentProcess(), DWORD_PTR(mask));
+}
+
+bool PreferPhysicalCore(int slot) {
+    // The physical cores (group 0) with a logical one the process may use: the first such logical one of each.
+    DWORD_PTR process = 0, system = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || !process) return false;
+    DWORD bytes = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
+    if (!bytes) return false;
+    std::vector<unsigned char> buffer(bytes);
+    auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data());
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, info, &bytes)) return false;
+    std::vector<BYTE> firsts;
+    for (DWORD at = 0; at < bytes;) {
+        auto* entry = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + at);
+        if (entry->Relationship == RelationProcessorCore && entry->Processor.GroupCount >= 1 &&
+            entry->Processor.GroupMask[0].Group == 0) {
+            const DWORD_PTR usable = entry->Processor.GroupMask[0].Mask & process;
+            if (usable) {
+                BYTE first = 0;
+                while (!((usable >> first) & 1)) ++first;
+                firsts.push_back(first);
+            }
+        }
+        at += entry->Size;
+    }
+    if (firsts.empty()) return false;
+    PROCESSOR_NUMBER ideal{};
+    ideal.Group = 0;
+    ideal.Number = firsts[std::size_t(slot) % firsts.size()];
+    return SetThreadIdealProcessorEx(GetCurrentThread(), &ideal, nullptr) != 0;
 }
 
 // ---- Files and the process.
@@ -355,6 +387,12 @@ std::tm LocalTime(std::time_t when) {
     std::tm local{};
     localtime_s(&local, &when);
     return local;
+}
+
+std::tm UtcTime(std::time_t when) {
+    std::tm utc{};
+    gmtime_s(&utc, &when);
+    return utc;
 }
 
 // ---- Dialogs.

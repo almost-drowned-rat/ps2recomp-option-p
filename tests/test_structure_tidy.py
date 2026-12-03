@@ -240,6 +240,52 @@ class TestJumpSafeTemporaries(unittest.TestCase):
         self.assertEqual(structure.jump_safe_temporaries(lines), lines)
 
 
+class TestMacroFlagsUnread(unittest.TestCase):
+    """Cop2NoFlags where the next FMAC overwrites MAC and STATUS unread (GoW II's F_00179A48, 2026-12-02)."""
+    MUL = "    Cop2(c, 0x4BE2306Au);  /* vmul.xyzw $vf1, $vf6, $vf2 */"
+    ADDA = "    Cop2(c, 0x4B01083Du);  /* vadday.x $vf1, $vf1 */"
+    MAX = "    Cop2(c, 0x4BE00213u);  /* vmaxw.xyzw $vf8, $vf0, $vf0 */"
+    STORE = "    { u32 q = ((u32)sp + 0x10u) & ~0xFu; Write32(q + 0, c.vf[2][0]); }"
+    QMFC2 = "    out(); Cop2Move(c, 0x48230800u, 3);  /* qmfc2 */ in();"
+    CFC2 = "    out(); Cop2Move(c, 0x48418800u, 1);  /* cfc2 */ in();"
+
+    def test_overwritten_through_neutral_statements(self):
+        out = structure.macro_flags_unread([self.MUL, self.STORE, self.MAX, self.QMFC2, "    f1 = (u32)0ull;", self.ADDA])
+        self.assertTrue(out[0].strip().startswith("Cop2NoFlags(c, 0x4BE2306Au);"))
+        self.assertEqual(out[2], self.MAX)          # MAX writes no flags: left
+        self.assertEqual(out[5], self.ADDA)         # the last one's flags reach the end: kept
+
+    def test_a_reader_or_control_flow_keeps_them(self):
+        for between in (self.CFC2, "    out(); Call(c, 0x00100000u); in();", "    if (v0 != 0ull) {", "L_00100000:;",
+                        "    out(); Vcallms(c, 0x0000u);  /* vcallms */ in();"):
+            out = structure.macro_flags_unread([self.MUL, between, self.ADDA])
+            self.assertEqual(out[0], self.MUL, between)
+
+    def test_vopmula_overwrites_too(self):
+        out = structure.macro_flags_unread([self.MUL, "    Cop2(c, 0x4A2112BEu);  /* vopmula.xyz $ACC, $vf2, $vf1 */"])
+        self.assertTrue(out[0].strip().startswith("Cop2NoFlags("))
+
+
+class TestMacroChains(unittest.TestCase):
+    """Consecutive macro FMACs as one MacroChain, the EE statements between them first (2026-12-02)."""
+    MUL = "    Cop2NoFlags(c, 0x4BE2306Au);  /* vmul.xyzw $vf1, $vf6, $vf2 */"
+    ADDA = "    Cop2(c, 0x4B01083Du);  /* vadday.x $vf1, $vf1 */"
+    MOVE = "    Cop2(c, 0x4BE7433Cu);  /* vmove.xyzw $vf8, $vf7 */"
+    EE = "    f1 = (u32)0ull;"
+    LQC2 = "    { u32 q = ((u32)a3) & ~0xFu; u32 l0 = (u32)ReadU32(q + 0); c.vf[2][0] = l0; }"
+
+    def test_a_chain_with_ee_statements_moved_before(self):
+        out = structure.macro_chains([self.MUL, self.EE, self.ADDA, "    v0 = 0x18ull;"])
+        self.assertEqual(out, [self.EE, "    MacroChain<0x14BE2306Aull, 0x4B01083Dull>(c);  /* vmul.xyzw; vadday.x */",
+                               "    v0 = 0x18ull;"])
+
+    def test_vu_state_or_a_slow_op_ends_it(self):
+        for between in (self.LQC2, self.MOVE, "    out(); Cop2Move(c, 0x48230800u, 3);  /* qmfc2 */ in();",
+                        "    if (v0 != 0ull) {"):
+            out = structure.macro_chains([self.MUL, between, self.ADDA])
+            self.assertEqual(out, [self.MUL, between, self.ADDA], between)
+
+
 class TestSaveSlots(unittest.TestCase):
     PROLOGUE = [0x27BDFFE0, 0x7FB00000]          # addiu $sp, -0x20; sq $s0, 0($sp)
     EPILOGUE = [0x7BB00000, 0x03E00008, 0x27BD0020]  # lq $s0, 0($sp); jr $ra; addiu $sp, 0x20

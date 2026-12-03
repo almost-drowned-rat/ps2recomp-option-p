@@ -38,8 +38,11 @@
 #include "ps2host/timeline.h"
 #include "ps2host/profile.h"
 #include "ps2host/run.h"
+#include "ps2rt/fp_mode.h"          // (ps2rt::Ticks: Gs::stats)
 
 namespace ps2host {
+
+std::uint64_t SteadyNowNs();
 
 namespace {
 
@@ -57,6 +60,9 @@ constexpr u32 kMaxRun = kRing / 8;              // the longest run of words one 
 enum : u32 { kQword = 1, kWord = 2, kWords = 3, kPrivileged = 4, kWrap = 5, kFrame = 6 };
 
 std::atomic<u64> g_gs_busy_us{0};       // the GS thread at work, not waiting for more (--frame-times)
+// ...of it in the frame handler (the GPU bridge's frame end: its picture presented, paced - waits counted as work;
+// PS2HOST_GS_STATS, 2026-12-03).
+std::atomic<u64> g_gs_frame_us{0};
 
 // GsFrame's work, on the GS thread at the frame's place in the stream.
 std::function<void(u64)> g_frame_handler;
@@ -71,6 +77,12 @@ std::atomic<u64> g_frame_ended[256];
 struct FrameWay { std::atomic<u64> ee{0}, worker{0}, idle{0}, worker_us{0}; };
 FrameWay g_way[256];
 const bool g_hitch = std::getenv("PS2HOST_HITCH") != nullptr;
+// PS2HOST_HITCH=all: every frame's line, not only the late ones - where in a frame each stage ends, for a frame
+// rate held at 2.5 blanks a picture with no thread full (God of War II at 120 Hz, 2026-11-27).
+const bool g_hitch_all = [] {
+    const char* e = std::getenv("PS2HOST_HITCH");
+    return e && std::strcmp(e, "all") == 0;
+}();
 
 void HitchFrame(u64 frame, u64 took, u64 done) {
     static u64 last_blank = 0, last_busy = 0;
@@ -83,7 +95,14 @@ void HitchFrame(u64 frame, u64 took, u64 done) {
     const u64 idle = w.idle.load(std::memory_order_relaxed), idle_before = before.idle.load(std::memory_order_relaxed);
     const u64 vu = w.worker_us.load(std::memory_order_relaxed), vu_before = before.worker_us.load(std::memory_order_relaxed);
     const u64 ee = w.ee.load(std::memory_order_relaxed), ee_before = before.ee.load(std::memory_order_relaxed);
-    if (ms(done) > 22.0 || gap > 20'000'000)
+    // Not under the virtual clock (a run's part before --real-time-from): its times against the real clock's are
+    // no hitches (P1, 2026-11-27: 6,500 lines of "EE -109572664.9 ms" before the real-time part).
+    if (VirtualClock()) {
+        last_blank = blank;
+        last_busy = busy;
+        return;
+    }
+    if (g_hitch_all || ms(done) > 22.0 || gap > 20'000'000)
         std::fprintf(stderr, "[hitch] frame %llu: blank %+.1f ms after the last; EE %.1f, VIF1 %.1f, GS took %.1f done %.1f ms after it; GS busy %.1f ms; EE frame %.1f ms, idle %.1f, VIF1 worker busy %.1f\n",
                      (unsigned long long)frame, last_blank ? gap / 1e6 : 0.0, ms(ee),
                      ms(w.worker.load(std::memory_order_relaxed)), ms(took), ms(done),
@@ -110,6 +129,9 @@ void Pause() {
     _mm_pause();
 #endif
 }
+
+// GsKeepsBack: an on_draw keeps primitives back (the GPU bridge's runs) - SyncGs then asks for them (Feed::Sync).
+std::atomic<bool> g_gs_keeps_back{false};
 
 struct Feed {
     std::vector<u32> ring = std::vector<u32>(kRing);
@@ -180,12 +202,26 @@ struct Feed {
         wake.notify_one();
     }
 
+    // SyncGs / GsDrain's request for what an on_draw keeps back (GsKeepsBack: the GPU bridge's runs): counted here,
+    // served by the GS thread at its ring's end or before it sleeps (ServeSync: Gs::on_flush) - not at every end of
+    // the ring as before, which handed runs over every few primitives (VIF1's packets empty it all the time).
+    std::atomic<u64> sync_req{0}, sync_done{0};
+    void ServeSync(gs::Gs& g) {
+        const u64 r = sync_req.load(std::memory_order_acquire);
+        if (r == sync_done.load(std::memory_order_relaxed)) return;
+        g.Flush(gs::Gs::kFlushRingEnd);             // (the GS's batch, then the bridge's run)
+        sync_done.store(r, std::memory_order_release);
+    }
     void Sync() {
         const u64 target = head.load(std::memory_order_relaxed);
-        if (tail.load(std::memory_order_acquire) >= target) return Rethrow();
+        const bool keeps_back = g_gs_keeps_back.load(std::memory_order_relaxed);
+        if (!keeps_back && tail.load(std::memory_order_acquire) >= target) return Rethrow();
+        const u64 req = keeps_back ? sync_req.fetch_add(1, std::memory_order_acq_rel) + 1 : 0;
         Wake();
         Timed timed(Section::GsWait);
-        for (int spins = 0; tail.load(std::memory_order_acquire) < target; ++spins) {
+        for (int spins = 0; tail.load(std::memory_order_acquire) < target ||
+                            (keeps_back && sync_done.load(std::memory_order_acquire) < req);
+             ++spins) {
             Rethrow();
             if (spins < 4096) Pause();
             else std::this_thread::yield();
@@ -199,6 +235,7 @@ struct Feed {
             u64 t = tail.load(std::memory_order_relaxed);
             u64 h = head.load(std::memory_order_acquire);
             if (t == h) {
+                ServeSync(g);                       // (a SyncGs waiting for what is kept back: before sleeping)
                 // Briefly busy, then asleep until there is more. Briefly: a
                 // pause is up to 140 cycles (Skylake on), and 200 of them each
                 // time the ring ran dry were a third of the thread's time in
@@ -215,8 +252,9 @@ struct Feed {
                 if (t == h) {
                     std::unique_lock<std::mutex> lock(mutex);
                     sleeping = true;
-                    wake.wait_for(lock, std::chrono::milliseconds(kLookMs),
-                                  [&] { return stop.load() || head.load() != tail.load(); });
+                    wake.wait_for(lock, std::chrono::milliseconds(kLookMs), [&] {
+                        return stop.load() || head.load() != tail.load() || sync_req.load() != sync_done.load();
+                    });
                     sleeping = false;
                     if (stop.load() && head.load() == tail.load()) return;
                     continue;
@@ -235,6 +273,12 @@ struct Feed {
                 }
             } busy{began};
             try {
+                const u64 ring_from = g.stats ? ps2rt::Ticks() : 0;     // (Gs::stats: the entries' ticks)
+                struct RingTicks {
+                    gs::Gs& g;
+                    u64 from;
+                    ~RingTicks() { if (g.stats) g.stats_ring_ticks += ps2rt::Ticks() - from; }
+                } ring_ticks{g, ring_from};
                 while (t < h) {
                     const u32 at = u32(t % kRing);
                     const u32* e = &ring[at];
@@ -255,15 +299,23 @@ struct Feed {
                             size = 2 + count;
                             break;
                         case kPrivileged:
+                            g.Flush(gs::Gs::kFlushPrivileged);      // (before the display registers change)
                             g.SetPrivileged(e[1], u64(e[2]) | u64(e[3]) << 32);
                             size = 4;
                             break;
                         case kFrame:
+                            g.Flush(gs::Gs::kFlushFrame);
                             if (g_frame_handler) {
                                 const u64 frame = u64(e[1]) | u64(e[2]) << 32;
-                                const u64 took = g_hitch ? ClockNs() : 0;
+                                // (The steady clock, as the blank's stamp: ClockNs goes on from a virtual clock's
+                                // time after --real-time-from, every offset off by its lead - P1's HITCH=all run.)
+                                const u64 took = g_hitch ? SteadyNowNs() : 0;
+                                const auto handler_from = std::chrono::steady_clock::now();
                                 g_frame_handler(frame);
-                                if (g_hitch) HitchFrame(frame, took, ClockNs());
+                                g_gs_frame_us.fetch_add(u64(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                            std::chrono::steady_clock::now() - handler_from).count()),
+                                                        std::memory_order_relaxed);
+                                if (g_hitch) HitchFrame(frame, took, SteadyNowNs());
                             }
                             size = 3;
                             break;
@@ -274,6 +326,9 @@ struct Feed {
                             break;
                     }
                     t += size;
+                    // The ring's last entry here: what an on_draw kept back done if a SyncGs / GsDrain waits for it
+                    // (ServeSync) - before the ring reads empty.
+                    if (t >= h) ServeSync(g);
                     tail.store(t, std::memory_order_release);
                 }
             } catch (...) {
@@ -298,13 +353,18 @@ Feed& TheFeed() {
 void StartGsThread() {
     if (g_feed) return;
     g_feed = &TheFeed();
+    gs::TheGs().batch_draws = true;                 // (only with the GS on its own thread: Gs::on_draw_batch)
     g_feed->thread = std::thread([] {
         timeline::NameThread("GS");
         FastThread();
+        HintCore(1);
         if (SampleGsThread()) StartSampler();
         g_feed->Run();
     });
 }
+
+bool GsThreadRunning() { return g_feed != nullptr; }
+void GsKeepsBack(bool on) { g_gs_keeps_back.store(on, std::memory_order_relaxed); }
 
 void GsDrain() {
     if (Vif1Async() && !OnVif1Worker()) JoinVif1("drain");
@@ -328,6 +388,8 @@ void StopGsThread() {
     g_feed->Sync();
     g_feed->Stop();
     g_feed = nullptr;
+    gs::TheGs().FlushDraws();
+    gs::TheGs().batch_draws = false;
 }
 
 void SyncGs() {
@@ -412,6 +474,7 @@ u64 FrameDue(u64 frame) {
 }
 
 u64 GsBusyMicroseconds() { return g_gs_busy_us.load(std::memory_order_relaxed); }
+u64 GsFrameHandlerMicroseconds() { return g_gs_frame_us.load(std::memory_order_relaxed); }
 
 bool GsFrame(u64 frame) {
     if (!g_frame_handler) return false;
@@ -422,12 +485,12 @@ bool GsFrame(u64 frame) {
         const u64 blank = VirtualClock() ? 0 : LastVblankNs();
         g_frame_ended[frame & 255].store(blank ? blank : SteadyNowNs(), std::memory_order_relaxed);
         if (g_hitch) {
-            g_way[frame & 255].ee.store(ClockNs(), std::memory_order_relaxed);
+            g_way[frame & 255].ee.store(SteadyNowNs(), std::memory_order_relaxed);
             g_way[frame & 255].idle.store(IdleNanoseconds(), std::memory_order_relaxed);
             g_way[frame & 255].worker_us.store(Vif1BusyMicroseconds(), std::memory_order_relaxed);
         }
     } else if (g_hitch) {
-        g_way[frame & 255].worker.store(ClockNs(), std::memory_order_relaxed);
+        g_way[frame & 255].worker.store(SteadyNowNs(), std::memory_order_relaxed);
     }
     if (Vif1Async() && !OnVif1Worker()) {
         Vif1RunFrame([frame] { GsFrame(frame); });

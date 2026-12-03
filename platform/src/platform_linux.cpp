@@ -424,6 +424,9 @@ bool HoldToCores(std::uint64_t mask) {
     return any || sched_setaffinity(0, sizeof set, &set) == 0;
 }
 
+// No hint here yet: Linux has no ideal processor - only affinity, a hold (platform.h).
+bool PreferPhysicalCore(int) { return false; }
+
 // ---- Files and the process.
 std::filesystem::path ExePath() {
 #ifdef __ANDROID__
@@ -614,6 +617,12 @@ std::tm LocalTime(std::time_t when) {
     std::tm local{};
     localtime_r(&when, &local);
     return local;
+}
+
+std::tm UtcTime(std::time_t when) {
+    std::tm utc{};
+    gmtime_r(&when, &utc);
+    return utc;
 }
 
 // ---- Dialogs: SDL3's (the desktop's own dialog by its portal, zenity / kdialog where there is none).

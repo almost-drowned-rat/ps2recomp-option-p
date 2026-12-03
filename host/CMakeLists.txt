@@ -13,6 +13,19 @@ add_library(ps2rt STATIC
     ${PS2_ENGINE_DIR}/runtime/src/lifted_support.cpp)
 target_include_directories(ps2rt PUBLIC ${PS2_ENGINE_DIR}/runtime/include)
 target_compile_features(ps2rt PUBLIC cxx_std_17)
+# RELAXED VU float (a test, OFF by default - the default build stays bit-exact; the maintainer 2026-12-02: "anders
+# wird android nie realistisch"): the VU FMACs as the host's own IEEE arithmetic, without the PS2's operand clamps
+# and its alignment of far-apart exponents (vu_math.h LanesSse, vu_core.h Fmac); the rounding (toward zero) and
+# DAZ/FTZ stay. PS2_VU_RELAXED the VU programs (VU1, VU0 micro), PS2_VU_RELAXED_MACRO the EE's macro-mode FMACs -
+# each alone, to see each gain. port.py: PS2_VU_RELAXED=on / PS2_VU_RELAXED_MACRO=on.
+option(PS2_VU_RELAXED "VU programs' FMACs in plain IEEE arithmetic (not the PS2's; a test)" OFF)
+option(PS2_VU_RELAXED_MACRO "The EE's macro-mode FMACs in plain IEEE arithmetic (a test)" OFF)
+if(PS2_VU_RELAXED)
+    target_compile_definitions(ps2rt PUBLIC PS2_VU_RELAXED=1)
+endif()
+if(PS2_VU_RELAXED_MACRO)
+    target_compile_definitions(ps2rt PUBLIC PS2_VU_RELAXED_MACRO=1)
+endif()
 
 add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/host.cpp
@@ -42,10 +55,12 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/iopheap.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/spu2.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/audio.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/surround.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/music.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/vu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/timers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pc_menu.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/recomp_options.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/window.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/settings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/timeline.cpp

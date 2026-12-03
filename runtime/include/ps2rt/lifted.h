@@ -106,6 +106,14 @@ void BudgetSpent(Context& c, u32 address);
 extern bool (*cop0_condition_hook)();
 inline bool Cop0Condition() { return !cop0_condition_hook || cop0_condition_hook(); }
 
+/* COP0 Count (mfc0 $9): the EE's cycle counter, at its clock of 294.912 MHz - from the host's clock
+   (cop0_count_hook, devices.cpp), sign-extended as mfc0 leaves it; without one 0, as emu.py's model has it (a
+   verification run's busy-wait on it runs out of budget rather than finishing on a made-up time). It read 0 in
+   every port until 2026-12-01: God of War II times a per-frame work budget with it (0x18CDF4, 0x18D150), which
+   then never ran out (P). Every other COP0 register still reads 0. */
+extern u32 (*cop0_count_hook)();
+inline u64 Cop0Count() { return cop0_count_hook ? u64(std::int64_t(std::int32_t(cop0_count_hook()))) : 0; }
+
 /* At every loop head, so a loop that never ends cannot hang the host - and
    where another thread gets control of it (`attention`). Not by zeroing the
    budget from there: a loop stores its budget every few cycles, and the store
@@ -210,6 +218,10 @@ void StartVu1(Context& c, u32 address);
 #include "ps2rt/vu_math.h"
 #include "ps2rt/fp_mode.h"
 
+#include <cstddef>
+#include <initializer_list>
+#include <utility>
+
 namespace lifted {
 
 /* An FMAC's form from its word (vu0.cpp's Special1 and AccumulatorForm, the
@@ -303,13 +315,23 @@ PS2RT_VU_INLINE void MacroFlags(Context& c, const u32 values[4], u32 dest) {
 /* An FMAC as Cop2Slow runs it (RunFmac's Lanes: LanesSse<Op>, every lane
    read before any is written; dest's lanes stored), in the same rounding. */
 template <int Op>
-inline __m128i MacroLanes(__m128i a, __m128i b, __m128i acc) { return LanesSse<Op>(a, b, acc); }
+inline __m128i MacroLanes(__m128i a, __m128i b, __m128i acc) { return LanesSse<Op, 0, false, true>(a, b, acc); }
 
+/* Left to the compiler to place (P, 2026-12-02): always inlined, God of War II's ~8 M a second took ~7 % less time
+   (26 against 28 ns, PS2RT_MACRO_STATS) for 6.3 MB more executable - not worth it. */
+/* kFlags false (Cop2NoFlags): MAC and STATUS written only while STATUS's two sticky bits are not both set - the
+   next FMAC overwrites MAC and Z/S before anyone reads them (structure.py macro_flags_unread), so the sticky bits
+   are all a reader could still see of these, and set they stay set (only ctc2 clears them, a barrier there). */
+extern const bool kMacroFlagsAlways;    // PS2RT_MACRO_FLAGS=always: Cop2NoFlags as Cop2 (A/B, vu0.cpp)
+template <bool kFlags = true>
 inline void MacroFmac(Context& c, u32 word, FmacForm f) {
     const u32 fd = (word >> 6) & 0x1F, fs = (word >> 11) & 0x1F, ft = (word >> 16) & 0x1F;
     const u32 dest = (word >> 21) & 0xF;
-    const ps2rt::FpMode saved = ps2rt::GetFpMode();     // (x86: MXCSR; AArch64: FPCR - fp_mode.h)
-    if (!kMacroNearest) ps2rt::SetFpMode(ps2rt::VuFpMode(saved));
+    // (x86: MXCSR; AArch64: FPCR - fp_mode.h: the thread's own mode known, not read each time.)
+    const ps2rt::ThreadFpModes& modes = ps2rt::OwnFpModes();
+    const bool timed = ps2rt::SampleOwnFpMode(modes);       // (PS2RT_MACRO_STATS: one in 256 timed)
+    const std::uint64_t began = timed ? ps2rt::Ticks() : 0;
+    if (!kMacroNearest) ps2rt::SetFpMode(modes.vu);
     const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.vf[fs]));
     __m128i b;
     if (f.operand == 6) b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.vf[ft]));
@@ -325,14 +347,29 @@ inline void MacroFmac(Context& c, u32 word, FmacForm f) {
         case kMax_: r = MacroLanes<kMax_>(a, b, acc); break;
         default: r = MacroLanes<kMini>(a, b, acc); break;
     }
-    u32 out[4];
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), r);
+    // dest's fields stored, the others kept: one blend (x is dest's bit 3, lane 0).
+    const __m128i keep = _mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(int(dest)), _mm_setr_epi32(8, 4, 2, 1)),
+                                         _mm_setzero_si128());
     u32* to = f.to_acc ? c.vacc : fd ? c.vf[fd] : nullptr;
-    if (to)
-        for (int lane = 0; lane < 4; ++lane)
-            if (dest & (8u >> lane)) to[lane] = out[lane];
-    if (f.op != kMax_ && f.op != kMini) MacroFlags(c, out, dest);     // MAX and MINI leave the flags
-    if (!kMacroNearest) ps2rt::SetFpMode(saved);
+    if (to) {
+        const __m128i old = _mm_loadu_si128(reinterpret_cast<const __m128i*>(to));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(to), _mm_or_si128(_mm_and_si128(keep, old), _mm_andnot_si128(keep, r)));
+    }
+    // MAX and MINI leave the flags. The others' results are clean (LanesSse's CleanLanes): MacroFlags' Clean leaves
+    // them, so its zero and sign bits come straight from the lanes - four bits each, x highest.
+    if (f.op != kMax_ && f.op != kMini && (kFlags || (c.vc[16] & 0xC0u) != 0xC0u || kMacroFlagsAlways)) {
+        static constexpr u8 kReverse[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+        const u32 zero = kReverse[_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                             _mm_and_si128(r, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128())))];
+        const u32 sign = kReverse[_mm_movemask_ps(_mm_castsi128_ps(r))];
+        const u32 mac = ((zero | sign << 4) & (dest | dest << 4));
+        c.vc[17] = mac;
+        u32 status = (c.vc[16] & ~0x3u) | ((mac & 0xF) ? 1u : 0u) | ((mac & 0xF0) ? 2u : 0u);
+        status |= (status & 3u) << 6;
+        c.vc[16] = status;
+    }
+    if (!kMacroNearest) ps2rt::SetFpMode(modes.own);
+    if (timed) ps2rt::MacroTimed(ps2rt::Ticks() - began, word, PS2RT_CALL_SITE());
 }
 #endif
 
@@ -345,6 +382,119 @@ PS2RT_VU_INLINE void Cop2(Context& c, u32 word) {
     const FmacForm f = FmacFormOf(word);
     if (f.valid) {
         MacroFmac(c, word, f);
+        return;
+    }
+#endif
+    Cop2Slow(c, word);
+}
+
+#if PS2RT_VU_SSE
+/* A chain of macro FMACs (structure.py macro_chains: consecutive in a straight run, the EE statements between them -
+   which touch no VU state - moved before them): the registers it reads loaded once, kept in host registers through
+   it, those it writes stored once at its end; the rounding mode set once. Each op exactly as MacroFmac does it (the
+   same lanes, in order; dest's fields; MAC and STATUS - or, bit 32 of its op, as Cop2NoFlags). God of War II: ~8 M
+   macro FMACs a second, each loading and storing its registers and switching the mode twice (P, 2026-12-02). */
+namespace chain {
+constexpr u32 Fd(u32 w) { return (w >> 6) & 0x1F; }
+constexpr u32 Fs(u32 w) { return (w >> 11) & 0x1F; }
+constexpr u32 Ft(u32 w) { return (w >> 16) & 0x1F; }
+constexpr u32 Dest(u32 w) { return (w >> 21) & 0xF; }
+constexpr u64 kAcc = u64(1) << 32;
+// The registers an op reads (bit n VF n, bit 32 ACC) - its destination too where it keeps fields - and writes.
+constexpr u64 OpReads(u64 op) {
+    const u32 w = u32(op);
+    const FmacForm f = FmacFormOf(w);
+    u64 r = u64(1) << Fs(w);
+    if (f.operand < 4 || f.operand == 6) r |= u64(1) << Ft(w);
+    if (f.op == kMadd || f.op == kMsub) r |= kAcc;
+    if (Dest(w) != 15) r |= f.to_acc ? kAcc : Fd(w) ? u64(1) << Fd(w) : 0;
+    return r;
+}
+constexpr u64 OpWrites(u64 op) {
+    const u32 w = u32(op);
+    const FmacForm f = FmacFormOf(w);
+    return f.to_acc ? kAcc : Fd(w) ? u64(1) << Fd(w) : 0;
+}
+template <u64... Ops>
+constexpr u64 Reads() {
+    u64 reads = 0, written = 0;
+    for (u64 op : {Ops...}) {
+        reads |= OpReads(op) & ~written;
+        written |= OpWrites(op);
+    }
+    return reads;
+}
+template <u64... Ops>
+constexpr u64 Writes() { return (OpWrites(Ops) | ...); }
+template <u64 Mask, std::size_t... I>
+PS2RT_VU_INLINE void Load(const Context& c, __m128i* vf, std::index_sequence<I...>) {
+    ((((Mask >> I) & 1) ? (void)(vf[I] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.vf[I]))) : (void)0), ...);
+}
+template <u64 Mask, std::size_t... I>
+PS2RT_VU_INLINE void Store(Context& c, const __m128i* vf, std::index_sequence<I...>) {
+    ((((Mask >> I) & 1) ? (void)_mm_storeu_si128(reinterpret_cast<__m128i*>(c.vf[I]), vf[I]) : (void)0), ...);
+}
+template <u64 Op>
+PS2RT_VU_INLINE void Step(Context& c, __m128i* vf, __m128i& acc) {
+    constexpr u32 w = u32(Op);
+    constexpr FmacForm f = FmacFormOf(w);
+    static_assert(f.valid, "a chained COP2 word is an FMAC");
+    constexpr u32 fd = Fd(w), fs = Fs(w), ft = Ft(w), dest = Dest(w);
+    const __m128i a = vf[fs];
+    __m128i b;
+    if constexpr (f.operand == 6) b = vf[ft];
+    else if constexpr (f.operand < 4) b = _mm_shuffle_epi32(vf[ft], f.operand * 0x55);
+    else b = _mm_set1_epi32(int(f.operand == 4 ? c.vc[kRegQ] : c.vc[kRegI]));
+    const __m128i r = MacroLanes<f.op>(a, b, acc);
+    constexpr bool all = dest == 15;
+    const __m128i keep = _mm_setr_epi32((dest & 8) ? 0 : -1, (dest & 4) ? 0 : -1, (dest & 2) ? 0 : -1, (dest & 1) ? 0 : -1);
+    if constexpr (f.to_acc) acc = all ? r : _mm_or_si128(_mm_and_si128(keep, acc), _mm_andnot_si128(keep, r));
+    else if constexpr (fd != 0) vf[fd] = all ? r : _mm_or_si128(_mm_and_si128(keep, vf[fd]), _mm_andnot_si128(keep, r));
+    // MAC and STATUS as MacroFmac sets them (MAX and MINI leave them; bit 32: Cop2NoFlags's rule).
+    if constexpr (f.op != kMax_ && f.op != kMini) {
+        constexpr bool flags = ((Op >> 32) & 1) == 0;
+        if (flags || (c.vc[16] & 0xC0u) != 0xC0u || kMacroFlagsAlways) {
+            static constexpr u8 kReverse[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+            const u32 zero = kReverse[_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                                 _mm_and_si128(r, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128())))];
+            const u32 sign = kReverse[_mm_movemask_ps(_mm_castsi128_ps(r))];
+            const u32 mac = ((zero | sign << 4) & (dest | dest << 4));
+            c.vc[17] = mac;
+            u32 status = (c.vc[16] & ~0x3u) | ((mac & 0xF) ? 1u : 0u) | ((mac & 0xF0) ? 2u : 0u);
+            status |= (status & 3u) << 6;
+            c.vc[16] = status;
+        }
+    }
+}
+}  // namespace chain
+
+template <u64... Ops>
+PS2RT_VU_INLINE void MacroChain(Context& c) {
+    constexpr u64 reads = chain::Reads<Ops...>(), writes = chain::Writes<Ops...>();
+    const ps2rt::ThreadFpModes& modes = ps2rt::OwnFpModes();
+    if (!kMacroNearest) ps2rt::SetFpMode(modes.vu);
+    __m128i vf[32];
+    __m128i acc = (reads & chain::kAcc) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.vacc)) : _mm_setzero_si128();
+    chain::Load<reads & 0xFFFFFFFFu>(c, vf, std::make_index_sequence<32>());
+    (chain::Step<Ops>(c, vf, acc), ...);
+    chain::Store<writes & 0xFFFFFFFEu>(c, vf, std::make_index_sequence<32>());     // (VF0 never written)
+    if constexpr ((writes & chain::kAcc) != 0) _mm_storeu_si128(reinterpret_cast<__m128i*>(c.vacc), acc);
+    if (!kMacroNearest) ps2rt::SetFpMode(modes.own);
+}
+#else
+template <u64... Ops>
+inline void MacroChain(Context& c) {
+    ((((Ops >> 32) & 1) ? Cop2NoFlags(c, u32(Ops)) : Cop2(c, u32(Ops))), ...);
+}
+#endif
+
+/* An FMAC whose MAC and STATUS the next FMAC overwrites unread (structure.py macro_flags_unread): the same result,
+   the flags only while the sticky bits could still change (MacroFmac<false>). */
+PS2RT_VU_INLINE void Cop2NoFlags(Context& c, u32 word) {
+#if PS2RT_VU_SSE
+    const FmacForm f = FmacFormOf(word);
+    if (f.valid) {
+        MacroFmac<false>(c, word, f);
         return;
     }
 #endif

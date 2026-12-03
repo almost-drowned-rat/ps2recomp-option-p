@@ -39,7 +39,7 @@ public:
     std::function<void(const std::uint32_t* words, std::uint32_t count, std::uint32_t from)> on_direct_block;
     /* Commands worth seeing in a trace (FLUSHA), when set. */
     std::function<void(const char* what)> on_trace;
-    /* A VIFcode's interrupt bit (bit 31) took effect: the VIF's INTC cause raised (VIF0 13, VIF1 14). */
+    /* A VIFcode's interrupt bit (bit 31) took effect: the VIF's INTC cause raised (VIF0 4, VIF1 5). */
     std::function<void()> on_interrupt;
 
     /* The next 32-bit word of the stream, from the FIFO or a DMA transfer. */
@@ -80,6 +80,8 @@ public:
     void Continue();
     /* VIFn_MARK written by the EE: STAT.MRK cleared. */
     void MarkWritten() { stat_flags_ &= ~kStatMrk; Mirror(); }
+    /* VIFn_ERR written: MII (bit 0) set, a VIFcode's interrupt bit neither interrupts nor stalls. */
+    void SetErr(std::uint32_t err);
     /* Interrupt stalls so far (the report). */
     std::uint64_t stalls() const { return stalls_; }
 
@@ -119,6 +121,7 @@ private:
        still ends, as the test's three quadwords do) until FBRST.STC goes on with them or RST drops them.
        PS2HOST_VIF_NO_STALL=1: the bit ignored, as before 2026-11-17. */
     bool stalled_ = false, interrupt_after_ = false;
+    bool mask_interrupt_ = false;               // VIFn_ERR.MII
     std::vector<std::uint32_t> held_;
     std::uint32_t stat_flags_ = 0;
     std::uint64_t stalls_ = 0;

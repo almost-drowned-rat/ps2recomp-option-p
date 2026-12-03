@@ -26,6 +26,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002    // (Windows 10 1803; older SDKs and MinGW lack the name)
+#endif
 #include <dbghelp.h>
 #include <intrin.h>
 #include <timeapi.h>
@@ -280,9 +283,22 @@ void StartSampler() {
         QueryPerformanceFrequency(&frequency);
         QueryPerformanceCounter(&next);
         const long long step = frequency.QuadPart * every_us / 1000000;
+        // Each wait a random length around the interval (half to one and a half), on a high-resolution timer: a
+        // Sleep(1) woke on the scheduler's tick, the one the EE's timer-driven work wakes on too, and the samples
+        // fell in step with it - 20 % of the EE's samples in the SPU2 that took 2.5 % of its time (P1's
+        // PS2HOST_SPU_STATS against --sample, God of War II, 2026-12-02).
+        HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        std::uint64_t jitter = 0x9E3779B97F4A7C15ull ^ std::uint64_t(next.QuadPart);
         while (!s.stop.load()) {
             if (every_us >= 1000) {
-                Sleep(DWORD(every_us / 1000));
+                jitter ^= jitter << 13, jitter ^= jitter >> 7, jitter ^= jitter << 17;
+                const long long wait_us = every_us / 2 + (long long)(jitter % std::uint64_t(every_us));
+                LARGE_INTEGER due;
+                due.QuadPart = -wait_us * 10;           // relative, 100 ns units
+                if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+                    WaitForSingleObject(timer, INFINITE);
+                else
+                    Sleep(DWORD(every_us / 1000));
             } else {
                 next.QuadPart += step;
                 LARGE_INTEGER now;
@@ -321,6 +337,7 @@ void StartSampler() {
         s.stacks.insert(s.stacks.end(), local.begin(), local.end());
         s.times.insert(s.times.end(), local_times.begin(), local_times.end());
         s.guest.insert(s.guest.end(), local_guest.begin(), local_guest.end());
+        if (timer) CloseHandle(timer);
         CloseHandle(target);
     });
 }
@@ -391,6 +408,10 @@ std::string SampleReport(int top) {
         std::string text;
         if (SymFromAddr(process, address, &displacement, symbol)) {
             text = symbol->Name;
+            // Past the symbol's end: code with no symbol of its own after it - SymFromAddr gives the nearest one
+            // before an address, however far. Named so, not taken for the function (God of War II's EE: ~20 % of
+            // the samples on the SPU2's Advance, which took 2.5 % by its own clock, 2026-12-02).
+            if (symbol->Size && displacement >= symbol->Size) text = "? after " + text;
         } else {
             char hex[32];
             std::snprintf(hex, sizeof hex, "0x%llX", static_cast<unsigned long long>(address));

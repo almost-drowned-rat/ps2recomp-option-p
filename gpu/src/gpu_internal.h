@@ -90,14 +90,20 @@ inline std::atomic<std::uint64_t> g_gpu_ns{0};
    presents' command buffers: clear, AA / FSR, blit, overlay; and the paced copies). */
 inline std::atomic<std::uint64_t> g_display_present_ns{0}, g_display_copy_ns{0}, g_display_presents{0};
 /* PS2HOST_GPU_PROFILE: the GPU's time by what it did (GpuProfileReport). */
+/* (kProfSwizzle: a colour target to memory; from memory, depth out / in, the views' conversions and the channel
+   shuffle each apart - P 2026-12-01: GoW II's 16:9 1920x1080 "swizzle" was a fifth of its GPU time, by kind unknown.) */
 enum ProfileKind { kProfOther, kProfDraw, kProfSwizzle, kProfLinear, kProfMemory, kProfFeedback, kProfDecode,
-                   kProfUpload, kProfClear, kProfDate, kProfReadback, kProfKinds };
+                   kProfUpload, kProfClear, kProfDate, kProfReadback, kProfFromMemory, kProfDepthOut, kProfDepthIn,
+                   kProfConvert, kProfShuffle, kProfKinds };
 inline std::atomic<std::uint64_t> g_profile_ns[kProfKinds] = {};
 /* PS2HOST_GPU_PROFILE: the draws' time by their tag too (MarkDraw: the
    renderer's - its target and what kind of draw), for the report's list of
    the dearest. Only where the slots are retired, under the lock. */
 inline std::mutex g_draw_ns_lock;
 inline std::unordered_map<std::uint32_t, std::uint64_t> g_draw_ns;
+/* The same for the views' conversions (MarkTagged, kProfConvert: which way, the PSMs and widths - P, 2026-12-02:
+   13 % of God of War II's GPU at 1080p, by kind unknown), under the same lock. */
+inline std::unordered_map<std::uint32_t, std::uint64_t> g_convert_ns;
 struct WaitReason { const char* why; std::uint64_t count; double seconds; };
 inline WaitReason g_waits[16] = {};
 inline void CountWait(const char* why, double seconds) {
@@ -156,9 +162,11 @@ public:
         tags_[current_].push_back(0);
     }
     /* A draw's mark with its tag. */
-    void MarkDraw(VkCommandBuffer c, std::uint32_t tag) {
+    void MarkDraw(VkCommandBuffer c, std::uint32_t tag) { MarkTagged(c, kProfDraw, tag); }
+    /* Any kind's mark with a tag (draws, conversions: their maps in Retire). */
+    void MarkTagged(VkCommandBuffer c, int kind, std::uint32_t tag) {
         if (!profile_ || marks_[current_].size() >= kMarks) return;
-        Mark(c, kProfDraw);
+        Mark(c, kind);
         tags_[current_].back() = tag;
     }
     /* Counts command buffers begun: what was set in one is not in the next. */
@@ -287,6 +295,9 @@ inline bool VulkanGpu::Retire(int slot, const char* why) {
                     if (marks_[slot][i] == kProfDraw) {
                         std::lock_guard<std::mutex> hold(g_draw_ns_lock);
                         g_draw_ns[tags_[slot][i]] += ns;
+                    } else if (marks_[slot][i] == kProfConvert) {
+                        std::lock_guard<std::mutex> hold(g_draw_ns_lock);
+                        g_convert_ns[tags_[slot][i]] += ns;
                     }
                 }
         marks_[slot].clear();

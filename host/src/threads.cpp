@@ -47,6 +47,7 @@
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
 #include "ps2host/profile.h"
+#include "ps2host/settings.h"
 #include "ps2platform/platform.h"
 
 namespace ps2host {
@@ -145,6 +146,12 @@ struct HandlerList {
 
 // INTC causes the frame delivers: vertical blank start and end.
 constexpr u32 kVblankStart = 2, kVblankEnd = 3;
+// The stack interrupt handlers and alarm callbacks run on: the top of the kernel's own 512 KB (0x00000000-0x0007FFFF,
+// where no program is loaded), as the console's kernel keeps its interrupt stack there. It was 0x01F80000 - the
+// program's own RAM: God of War II builds a DMA packet across it at its title (0x01F7FE40, 0xCC3 quadwords) that
+// its catapult calls again; each blank's handlers wrote their frames into it and the VIF met vertex data where its
+// codes were (the hang on the way to the first save point; P, 2026-12-01).
+constexpr u32 kInterruptStack = 0x00080000u;
 // Frames that may pass with every thread waiting before the run is called stuck.
 constexpr u64 kIdleFrames = 600;
 
@@ -277,7 +284,7 @@ bool RunHandlers(const HandlerList& handlers, u32 cause) {
         lifted::Context& c = s.interrupt_context;
         c.r[4] = cause;
         c.r[5] = h.argument;
-        c.r[29] = 0x01F80000u;                  // an interrupt stack clear of the threads'
+        c.r[29] = kInterruptStack;              // an interrupt stack clear of the threads' (and the program's)
         c.r[31] = 0;
         // The kernel leaves $gp as the interrupted code had it: the program's.
         if (s.current) c.r[28] = s.current->context.r[28];
@@ -318,7 +325,7 @@ bool DeliverAlarms() {
         c.r[4] = u64(s64(id));
         c.r[5] = alarm.time;
         c.r[6] = alarm.common;
-        c.r[29] = 0x01F80000u;
+        c.r[29] = kInterruptStack;
         c.r[31] = 0;
         if (s.current) c.r[28] = s.current->context.r[28];
         else if (!s.threads.empty()) c.r[28] = s.threads.begin()->second->context.r[28];
@@ -360,22 +367,30 @@ bool g_paced = false;                   // SetPaced
 // read 0 forever: ZOE's Shows3d / SelectAllowed never true - SELECT's menu never opened, the HUD placed as a 2D
 // screen's (the maintainer 2026-11-24).
 std::atomic<u64> g_last_vblank_ns{0};
+std::atomic<u64> g_guest_frame{0};        // GuestFrame's
 
 // One frame's interrupts, delivered to the handlers registered for them.
 bool DeliverFrame() {
     Scheduler& s = S();
     ++s.frames;
+    g_guest_frame.store(s.frames, std::memory_order_relaxed);
     ++g_interrupts_delivered;                   // the blank, handlers or not
     if (g_paced && s.virtual_time) {
         // No sooner than the display's next blank (NTSC's 59.94 a second): the
         // run stays exact, only slowed to where it can be played.
         static auto next = std::chrono::steady_clock::now();
-        next += std::chrono::nanoseconds(16683350);
+        const u64 blank_ns = GuestBlankNs();
+        next += std::chrono::nanoseconds(blank_ns == 16683333u ? 16683350u : blank_ns);     // (NTSC's as ever)
         const auto now = std::chrono::steady_clock::now();
         if (next < now - std::chrono::milliseconds(100)) next = now;   // fell behind: no catching up
         SleepUntil(next);
     }
-    if (s.virtual_time) g_last_vblank_ns.store(u64(s.frames) * 16683334u, std::memory_order_relaxed);
+    // (A guest rate changed mid-run moves this grid; only the HUD's "recently" tests read it.)
+    if (s.virtual_time) {
+        const u64 blank_ns = GuestBlankNs();
+        g_last_vblank_ns.store(u64(s.frames) * (blank_ns == 16683333u ? 16683334u : blank_ns),   // (NTSC's as ever)
+                               std::memory_order_relaxed);
+    }
     g_intc_stat.fetch_or((1u << kVblankStart) | (1u << kVblankEnd), std::memory_order_relaxed);
     KernelVblank(s.frames);                    // SetVSyncFlag's words, with the blank's INTC bit
     if (s.virtual_time && g_real_time_from && s.frames >= g_real_time_from) StartRealTime();
@@ -600,9 +615,9 @@ bool DisplayBlankAfter(u64 prev_ns, u64* next_ns) {
         std::lock_guard<std::mutex> lock(g_display_clock.mutex);
         const DisplayClock& d = g_display_clock;
         if (d.samples >= 60 && d.period_ns > 0 && now < d.last_ns + u64(3 * d.period_ns)) {
-            const double hz = 1e9 / d.period_ns;
-            const long long k = std::llround(hz / 59.94);
-            if (k >= 1 && k <= 4 && std::abs(hz / double(k) - 59.94) < 59.94 * 0.01) n = int(k);
+            const double hz = 1e9 / d.period_ns, guest = GuestHz();     // (59.94, or the port's guest rate)
+            const long long k = std::llround(hz / guest);
+            if (k >= 1 && k <= 4 && std::abs(hz / double(k) - guest) < guest * 0.01) n = int(k);
         }
         last = d.last_ns;
         seq = d.seq;
@@ -628,7 +643,12 @@ bool DisplayBlankAfter(u64 prev_ns, u64* next_ns) {
 
 void VblankTimer() {
     using clock = std::chrono::steady_clock;
-    const auto period = std::chrono::microseconds(16683);      // NTSC, 59.94 Hz
+    // NTSC's 59.94 Hz, or the port's guest rate (GuestHz: God of War II's 120 Hz), read again each blank.
+    const auto timer_period = [] {      // (NTSC's 16683 us as ever)
+        const u64 ns = GuestBlankNs();
+        return std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds(ns == 16683333u ? 16683000u : ns));
+    };
+    auto period = timer_period();
     const auto margin = std::chrono::microseconds(700);    // the precise sleep's (SleepUntil), then a spin
     auto next = clock::now() + period;
     const bool display_source = FramePacingDisplaySource();
@@ -697,6 +717,7 @@ void VblankTimer() {
             unsigned factor = g_fast_forward.load(std::memory_order_relaxed);
             if (S().frames < g_fast_until.load(std::memory_order_relaxed)) factor = std::max(factor, g_fast_until_factor.load(std::memory_order_relaxed));
             const auto raised = next;
+            period = timer_period();
             next += factor > 1 ? period / factor : period;
             if (clock::now() >= next + period) next = clock::now() + period;   // a stall: start again from now
             // FRAME PACING DISPLAY: on the display's own blank instead (not while fast-forwarding).
@@ -727,15 +748,19 @@ void VblankTimer() {
 // instructions; the EE runs about 300 million a second).
 constexpr s64 kSliceIterations = 20000;
 constexpr u64 kNsPerIteration = 50;
-constexpr u64 kFrameNs = 16683333;          // NTSC, 59.94 Hz
-
-// Virtual time: whether the clock has reached the next vertical blank.
+// The slice under way (LoopHead): its context and the budget it began with - VirtualSliceNs's.
+const lifted::Context* g_slice_context = nullptr;
+s64 g_slice_budget = 0;
+bool g_slice_to_blank = false;          // the slice under way was cut to end on the vertical blank
+// Virtual time: whether the clock has reached the next vertical blank (GuestBlankNs apart: NTSC's, or the port's
+// guest rate).
 bool VblankReached() {
     Scheduler& s = S();
     const u64 now = ClockNs();
     if (now < s.next_vblank_ns) return false;
-    s.next_vblank_ns += kFrameNs;
-    if (s.next_vblank_ns <= now) s.next_vblank_ns = now + kFrameNs;
+    const u64 frame_ns = GuestBlankNs();
+    s.next_vblank_ns += frame_ns;
+    if (s.next_vblank_ns <= now) s.next_vblank_ns = now + frame_ns;
     return true;
 }
 
@@ -773,7 +798,10 @@ void LoopHead(lifted::Context& c, u32 address) {
         bool slept = false;
         for (;;) {
             u32 seen = g_timer_seq.load(std::memory_order_acquire);
-            const bool v = s.vblank_due, t = s.timer_due, d = s.delivery_requested, i = !v && !t && !d && IopReplyPending();
+            // (a posted interrupt - the GS thread's FINISH, PostIntc - counts as a delivery: delivered below)
+            const bool v = s.vblank_due, t = s.timer_due,
+                       d = s.delivery_requested || g_posted_intc.load(std::memory_order_acquire) != 0,
+                       i = !v && !t && !d && IopReplyPending();
             if (v || t || d || i || StopRequested()) {
                 if (idle_log) {
                     ++entered;
@@ -795,10 +823,20 @@ void LoopHead(lifted::Context& c, u32 address) {
                             std::memory_order_relaxed);
         IdleSpan(idle_from);
     }
+    // Virtual time: what the GS thread still has queued, done before the time passes and the posted interrupts
+    // are delivered - its SIGNAL / FINISH (devices.cpp: on_event, PostIntc(0)) come from that thread, in host time.
+    // A game that kicks its draw list and spins until its GS handler has seen FINISH (God of War II, 0x186C00 /
+    // the DMA wait at 0x2B5870) otherwise spun - in virtual time - as long as the GS thread was behind in host
+    // time: with VU1 compiled the EE got ahead, ~10 blanks a picture against 1 interpreted (P1's A/B, 2026-11-26).
+    // Each slice's events now land at its end, the same in every run.
+    if (s.virtual_time) SyncGs();
     if (s.virtual_time && !s.delivery_requested) {
         // A slice ran: its time passes; what that time brings is delivered. In
         // an idle loop, the time to the next event passes at once.
         u64 step = u64(g_short_slice ? kInterruptsOffIterations : kSliceIterations) * kNsPerIteration;
+        // A slice cut short to end on the vertical blank (below, VirtualTimerFine): its own length.
+        if (g_slice_to_blank && !g_short_slice) step = u64(g_slice_budget) * kNsPerIteration;
+        g_slice_to_blank = false;
         if (idle) {
             u64 wait = s.next_vblank_ns > ClockNs() ? s.next_vblank_ns - ClockNs() : 0;
             const s64 timer = NanosToNextTimerEvent(), alarm = NanosToNextAlarm();
@@ -837,6 +875,22 @@ void LoopHead(lifted::Context& c, u32 address) {
              : s.virtual_time ? (idle ? kIdleSliceIterations : kSliceIterations)
              : s.loop_budget;
     if (StopRequested()) c.budget = -1;         // the watchdog fired meanwhile
+    // The slice begun (virtual time): where VirtualSliceNs counts from. A requested delivery goes on with the
+    // slice it interrupted.
+    if (s.virtual_time && !requested) {
+        // VirtualTimerFine: a slice that would pass the next vertical blank ends on it - the blank delivered at its
+        // own time, not up to a slice (1 ms) late. God of War II times its pictures with Timer0 in its blank
+        // handler: in whole milliseconds, its blank clamp made game time 3.7 % fast at 120 Hz (P1, 2026-11-26).
+        if (VirtualTimerFine() && !idle && c.budget == kSliceIterations && s.next_vblank_ns > ClockNs()) {
+            const s64 to_blank = s64((s.next_vblank_ns - ClockNs()) / kNsPerIteration);
+            if (to_blank >= 1 && to_blank < c.budget) {
+                c.budget = to_blank;
+                g_slice_to_blank = true;
+            }
+        }
+        g_slice_context = &c;
+        g_slice_budget = c.budget;
+    }
     // In real time the timer may have spent the budget since the blank and
     // timers were looked at: its spend kept (VblankTimer).
     if (s.realtime && (s.vblank_due.load() || s.timer_due.load())) c.budget = 0;
@@ -948,8 +1002,14 @@ void PostIntc(u32 cause) {
     // In real time the running thread looks at its next loop head (as the timer thread pokes it), so a spin on
     // the handler's flag ends soon. In virtual time at its slice's end (LoopHead), so the clock goes as before.
     Scheduler& s = S();
-    if (s.realtime)
+    if (s.realtime) {
         if (lifted::Context* c = s.running.load()) SpendBudget(*c);
+        // And what sleeps waiting for an event - an idle loop's head (LoopHead), every thread waiting (the
+        // scheduler's host wait), a SleepUntilNextInterrupt - wakes for it now, not at the next blank or timer: a
+        // game waiting on its GS handler's flag (God of War II's FINISH wait at 0x186C00, P1 2026-11-26) waited up
+        // to a period for each.
+        TimerTick();
+    }
 }
 
 u32 IntcStat() { return g_intc_stat.load(std::memory_order_relaxed); }
@@ -1129,7 +1189,7 @@ void RunThreads(const lifted::Context& initial, u32 entry, s64 loop_budget) {
     s.virtual_time = VirtualClock();
     s.realtime = loop_budget == INT64_MAX && !s.virtual_time;
     if (s.realtime) StartRealTimeThreads();
-    s.next_vblank_ns = ClockNs() + kFrameNs;
+    s.next_vblank_ns = ClockNs() + GuestBlankNs();
     s.host_fiber = ps2platform::ThreadAsFiber();
     auto main = std::make_unique<Thread>();
     main->id = s.next_thread++;
@@ -1148,6 +1208,7 @@ void RunThreads(const lifted::Context& initial, u32 entry, s64 loop_budget) {
         while (DeliverIopReply()) {
         }
         DeliverPendingDmac();
+        if (s.virtual_time) SyncGs();       // the GS thread's SIGNAL / FINISH first (LoopHead)
         DeliverPostedIntc();
         Thread* next = PickReady();
         if (!next) {
@@ -1174,7 +1235,9 @@ void RunThreads(const lifted::Context& initial, u32 entry, s64 loop_budget) {
                 // asks it for a file piece by piece sat idle between pieces.
                 // An answer it sends wakes the EE at once.
                 const auto idle_from = std::chrono::steady_clock::now();
-                while (!s.vblank_due && !s.timer_due && !StopRequested()) {
+                // (a posted interrupt ends the wait too: delivered at the loop's top, DeliverPostedIntc)
+                const auto posted = [] { return g_posted_intc.load(std::memory_order_acquire) != 0; };
+                while (!s.vblank_due && !s.timer_due && !posted() && !StopRequested()) {
                     {
                         Timed timed(Section::Iop);
                         iop::Run(50'000);           // a short slice: the blank may come meanwhile
@@ -1186,7 +1249,7 @@ void RunThreads(const lifted::Context& initial, u32 entry, s64 loop_budget) {
                     // second - half a core in the kernel through gameplay -
                     // and a longer one took the blanks late.
                     u32 seen = g_timer_seq.load(std::memory_order_acquire);
-                    if (!s.vblank_due && !s.timer_due) ps2platform::WaitOnValue(g_timer_seq, seen, 1);
+                    if (!s.vblank_due && !s.timer_due && !posted()) ps2platform::WaitOnValue(g_timer_seq, seen, 1);
                 }
                 g_idle_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                             std::chrono::steady_clock::now() - idle_from).count()),
@@ -1535,6 +1598,12 @@ bool ThreadSyscall(lifted::Context& c, s32 number, u64& result) {
             return true;
         }
         case 0x10: case -0x10: {                     // AddIntcHandler(cause, handler, next, arg)
+            // Each cause a handler is first added for, told once (which interrupts a game counts on).
+            static u32 told = 0;
+            if (a0 < 32 && !(told & (1u << a0))) {
+                told |= 1u << a0;
+                std::fprintf(stderr, "[intc] a handler for cause %u at 0x%08X\n", unsigned(a0), unsigned(a1));
+            }
             const u32 id = s.next_handler++;
             s.handlers.Add(id, Handler{a0, a1, u32(c.r[7])}, s32(c.r[6]));
             result = id;
@@ -1631,6 +1700,42 @@ bool RunIopBetweenSteps() {
 
 bool BlankDue() { return S().vblank_due.load(std::memory_order_relaxed); }
 u64 LastVblankNs() { return g_last_vblank_ns.load(std::memory_order_relaxed); }
+u64 GuestFrame() { return g_guest_frame.load(std::memory_order_relaxed); }
+
+namespace {
+// 59.94 Hz: the virtual clock's grid as ever (VblankReached) - a recorded session replays on exactly it.
+constexpr u64 kNtscBlankNs = 16683333;
+std::atomic<u64> g_guest_blank_ns{0};           // 0: not yet read from the setting
+}  // namespace
+
+u64 GuestBlankNs() {
+    u64 ns = g_guest_blank_ns.load(std::memory_order_relaxed);
+    if (ns) return ns;
+    const char* env = std::getenv("PS2HOST_GUEST_HZ");
+    const std::string text = env && env[0] ? std::string(env) : Setting("guest_hz", "");
+    const double hz = text.empty() ? 0.0 : std::atof(text.c_str());
+    ns = hz >= 30.0 && hz <= 240.0 ? u64(std::llround(1e9 / hz)) : kNtscBlankNs;
+    // (59.94 written so: NTSC's own period exactly, as before.)
+    if (hz > 59.9 && hz < 59.95) ns = kNtscBlankNs;
+    u64 expected = 0;
+    if (!g_guest_blank_ns.compare_exchange_strong(expected, ns)) return expected;
+    if (ns != kNtscBlankNs) std::fprintf(stderr, "[pacing] the guest's blank at %.3f Hz\n", 1e9 / double(ns));
+    return ns;
+}
+
+double GuestHz() { return 1e9 / double(GuestBlankNs()); }
+
+u64 VirtualSliceNs() {
+    if (!S().virtual_time || !g_slice_context || g_slice_budget <= 0) return 0;
+    const s64 used = std::clamp<s64>(g_slice_budget - g_slice_context->budget, 0, g_slice_budget);
+    return u64(used) * kNsPerIteration;
+}
+
+void SetGuestHz(double hz) {
+    if (!(hz >= 30.0 && hz <= 240.0)) return;
+    const u64 ns = hz > 59.9 && hz < 59.95 ? kNtscBlankNs : u64(std::llround(1e9 / hz));
+    if (g_guest_blank_ns.exchange(ns) != ns) std::fprintf(stderr, "[pacing] the guest's blank now at %.3f Hz\n", hz);
+}
 
 namespace {
 std::atomic<u64> g_last_movie_ns{0};        // NoteMoviePicture's
@@ -1646,6 +1751,21 @@ void FastThread() {
     // GPU driver's, the window's - waited seconds for one (until Windows
     // lifts a starved thread, after about four).
     if (SpareCores()) ps2platform::SetThreadPriority(ps2platform::Priority::kAboveNormal);
+}
+
+void HintCore(int slot) {
+    // The "core_hints" setting (RECOMP OPTIONS > PERFORMANCE > CORE HINTS, off by default: the maintainer
+    // 2026-12-02, "ein Schalter wäre sinnvoll"), read once - the threads take it at their start; PS2HOST_CORE_HINTS
+    // (1 or 0) over it for a measurement.
+    static const bool on = [] {
+        if (const char* e = std::getenv("PS2HOST_CORE_HINTS"); e && *e) return *e != '0';
+        return SettingOn("core_hints", false);
+    }();
+    if (!on) return;
+    const bool done = ps2platform::PreferPhysicalCore(slot);
+    static const char* const kNames[4] = {"EE", "GS", "VIF1 worker", "renderer"};
+    std::fprintf(stderr, "[cores] %s: physical core %d of the process's%s\n", slot >= 0 && slot < 4 ? kNames[slot] : "?",
+                 slot, done ? "" : " - not done (no hint here)");
 }
 
 }  // namespace ps2host

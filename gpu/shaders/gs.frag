@@ -20,6 +20,7 @@ layout(location = 1) noperspective in vec3 coordinate;
 layout(location = 2) noperspective in float fog;
 layout(location = 3) flat in vec4 range;   // a sprite's S, T at its first and last pixels (gs.vert)
 layout(location = 4) flat in uint draw_clut;    // the primitive's CLUT in the ring (gs.vert; was p.clut)
+layout(location = 5) noperspective in vec2 gs_at;   // the position in GS pixels (gs.vert)
 
 layout(set = 0, binding = 0) uniform sampler2D texture_image;
 // The same image's texels as 32-bit words (R in bits 0-7, A in 24-31): the
@@ -194,7 +195,11 @@ ivec4 Neighbours(ivec2 i0, int n) {
 // sixteenths (its coordinates' 4 fractional bits), each step truncated - a
 // game that filters its last frame back in relies on the loss (the software
 // GS's Texel).
+// From this fragment's texel coordinate to the one at its GS pixel's own sample point (main; GS texels).
+vec2 g_to_sample = vec2(0.0);
+
 vec4 Sample(vec2 uv, int n, bool linear) {
+    const vec2 gs_uv = uv;                          // in GS texels
     if (Fine()) uv *= vec2(Scale()) / 1024.0;       // in the target's own pixels
     uv /= float(1 << n);
     // A coordinate the GS has on a texel's edge (its fixed point: sprites'
@@ -203,7 +208,30 @@ vec4 Sample(vec2 uv, int n, bool linear) {
     // last bit at a coordinate of 1024 - larger nudges took coordinates
     // genuinely just short of an edge over it too), every GPU takes the same
     // texel.
-    if (!linear) return Texel(int(floor(uv.x + kEdge)), int(floor(uv.y + kEdge)), n);
+    if (!linear) {
+        ivec2 at = ivec2(floor(uv + kEdge));
+        // A target drawn larger, nearest: an image pixel of the GS texel the GS takes for the GS pixel this image
+        // pixel is of - the coordinate at that pixel's own sample point (g_to_sample: GS pixel x owns the image
+        // pixels sampling it at s in [x, x + 1), scale.glsl, and samples at x). The image pixel under the
+        // coordinate is that texel's but within an image pixel of its edges, and there it could be the
+        // neighbour's: a sprite copying 8 texels over at 2.8125 x reads 22.5 image pixels over, and each 8-wide
+        // strip's last image column took the strip beside it - God of War II's comb at 1440x1080, green dashes
+        // over the picture (the maintainer's play session, 2026-11-27).
+        if (n == 0 && Fine()) {
+            const uvec2 q = Scale();
+            const ivec2 size = TextureSize();
+            const ivec2 texel = ivec2(floor(gs_uv - g_to_sample + kEdge));
+            if (texel.x >= 0 && texel.x < size.x) {
+                const int lo = int(ScaleEdge(uint(texel.x), q.x)), hi = int(ScaleEdge(uint(texel.x + 1), q.x));
+                at.x = clamp(at.x, lo, max(hi, lo + 1) - 1);
+            }
+            if (texel.y >= 0 && texel.y < size.y) {
+                const int lo = int(ScaleEdge(uint(texel.y), q.y)), hi = int(ScaleEdge(uint(texel.y + 1), q.y));
+                at.y = clamp(at.y, lo, max(hi, lo + 1) - 1);
+            }
+        }
+        return Texel(at.x, at.y, n);
+    }
     const ivec2 xy = ivec2(floor((uv - 0.5) * 16.0 + kEdge * 16.0));
     const ivec2 i0 = xy >> 4;
     const vec4 f = vec4(xy & 15, 0, 0);
@@ -340,6 +368,32 @@ void main() {
     vec4 c = v;
     if (Has(kTextured) && p.textured != 0u) {
         vec2 uv = coordinate.xy / coordinate.z * vec2(TextureSize());
+        // A texture drawn larger (Sample's nearest): the coordinate's step to this image pixel from where its GS
+        // pixel samples - how far into the GS pixel it lies (s - x, scale.glsl, at the TARGET's internal
+        // resolution: GS pixels an image pixel, from gs_at's steps) times the coordinate's steps a GS pixel.
+        // A target at 1x: none.
+        // A texture at the PS2's resolution copied texel for texel onto a target drawn larger (a sprite one texel a
+        // GS pixel, axis-aligned - kSnap's draws only): sampled where the GS pixel samples, as the GS does - at the
+        // image pixel's own place, half a texel's step put the texel's edge inside the GS pixel and half its image
+        // pixels read the neighbour (God of War II's comb through its 64-wide scratch buffer at 1x: each pass moved
+        // the shadow mask's lower and right image rows one GS pixel over - streaks at 4x; P 2026-12-01).
+        const bool snap_target = Has(kSnap) && ((p.blend_ops >> 8) & 255u) > 1u;
+        if (Fine() || snap_target) {
+            const vec2 per = abs(vec2(dFdx(gs_at.x), dFdy(gs_at.y)));  // GS pixels an image pixel
+            const uvec2 q = max(uvec2(round(1024.0 / max(per, vec2(1e-3)))), uvec2(1024u));
+            const vec2 k = vec2(q) / 1024.0;
+            const uvec2 pixel = uvec2(gl_FragCoord.xy);
+            vec2 into = (vec2(pixel) + 0.5) / k - 0.5 - vec2(ScaleBack(pixel, q));
+            into = mix(vec2(0.0), into, greaterThan(q, uvec2(1024u)));    // an axis at 1x: on the sample
+            const vec2 step_x = dFdx(uv) * k.x, step_y = dFdy(uv) * k.y;  // texels a GS pixel
+            g_to_sample = into.x * step_x + into.y * step_y;
+            const bool copy = all(lessThan(abs(step_x - vec2(1.0, 0.0)), vec2(1.0 / 64.0))) &&
+                              all(lessThan(abs(step_y - vec2(0.0, 1.0)), vec2(1.0 / 64.0)));
+            if (!Fine()) {
+                if (copy && ((p.blend_ops >> 20) & 1u) == 0u) uv -= g_to_sample;   // bit 20: PS2HOST_GPU_NO_COPY_SNAP
+                g_to_sample = vec2(0.0);
+            }
+        }
         // TEXTURE FILTERING FAST's footprint (HardwareSample), from the coordinates before any clamp below.
         if (Has(kLinear) && HardwareFiltered()) {
             g_hw_dx = dFdx(uv) / vec2(ImageSize());
@@ -438,6 +492,31 @@ void main() {
     float op_c = ((ops >> 4) & 3u) == 0u ? c.a : ((ops >> 4) & 3u) == 1u ? dst.a : float(p.fix);
     vec3 op_d = ((ops >> 6) & 3u) == 0u ? c.rgb : ((ops >> 6) & 3u) == 1u ? dst.rgb : vec3(0.0);
     c.rgb = clamp(floor((op_a - op_b) * op_c / 128.0) + op_d, 0.0, 255.0);
+    // SOFT DATE (gs_renderer.cpp's SetSoftDate; blend_ops bit 18, DATM bit 19, the radius in image pixels in
+    // 24-31): instead of the destination alpha test's pass or fail, the share of a disk of the target's pixels
+    // around whose alpha bit passes (the centre and 16 on a sunflower spiral), the result mixed over the target
+    // by it - the GS's own result where they all agree, nothing drawn where none passes.
+    if (((p.blend_ops >> 18) & 1u) != 0u) {
+        const bool datm = ((p.blend_ops >> 19) & 1u) != 0u;
+        const float radius = float(p.blend_ops >> 24);
+        float passed = (dst.a >= 128.0) == datm ? 1.0 : 0.0;
+        float taps = 1.0;
+        if (radius > 0.0) {             // (0: the pixel's own bit alone - the GS's test)
+            const ivec2 limit = textureSize(destination, 0) - 1;
+            const ivec2 centre = ivec2(gl_FragCoord.xy);
+            for (int k = 1; k <= 16; ++k) {
+                const float r = radius * sqrt(float(k) / 16.0), angle = float(k) * 2.39996323;
+                const ivec2 at = clamp(centre + ivec2(round(r * vec2(cos(angle), sin(angle)))), ivec2(0), limit);
+                const float a = round(texelFetch(destination, at, 0).a * 255.0);
+                passed += (a >= 128.0) == datm ? 1.0 : 0.0;
+            }
+            taps = 17.0;
+        }
+        if (passed == 0.0) discard;
+        // bit 21: the darkening as a multiply - the target times (128 - FIX) / 128 (gs_renderer.cpp's SetSoftDate).
+        if (((p.blend_ops >> 21) & 1u) != 0u) c.rgb = floor(dst.rgb * (128.0 - float(p.fix)) / 128.0);
+        c = round(mix(dst, c, passed / taps));
+    }
 #endif
     // A 16-bit target keeps the top five bits of each colour byte.
     if (Has(kSixteen) && ((p.blend_ops >> 16) & 1u) != 0u) c.rgb = floor(c.rgb / 8.0) * 8.0;

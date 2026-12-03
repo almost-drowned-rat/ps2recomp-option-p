@@ -22,7 +22,9 @@
 #ifndef PS2GPU_GS_RENDERER_H
 #define PS2GPU_GS_RENDERER_H
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -189,6 +191,13 @@ struct GsDrawState {
     bool depth_write = true;                             /* !ZBUF.ZMSK */
 };
 
+/* Whether two states are the same bytes (as memcmp == 0): inline and without a branch a word - the CRT's memcmp,
+   out of line and looking for the first difference, was ~5 % of God of War II's renderer thread at 120 Hz, asked
+   once or twice a primitive (SameBatch; P1's --sample-render on 8d3edd4, 2026-11-27). */
+// (The CRT's memcmp after all: c5891bd's word loop without a branch, meant to save its call, came to 8 % of the
+// renderer's thread at 1920x1080 against memcmp's 5 % - P1's --sample-render on 25f3bc1, 2026-11-27.)
+inline bool SameStateBytes(const GsDrawState& x, const GsDrawState& y) { return std::memcmp(&x, &y, sizeof x) == 0; }
+
 /* A texture in GS local memory, and how its texels expand: TEX0's TBP0 (in
    blocks), TBW, PSM and size, CLAMP's modes and region, TEXA, CSA, and the
    CLUT as the GS model holds it (256 RGBA entries; palettized formats). */
@@ -246,6 +255,15 @@ struct GsShuffle {
     std::uint32_t write16 = 0;
     std::uint32_t ta0 = 0, ta1 = 0x80;
     bool aem = false, fba = false;
+    /* The texture's kind (2026-12-02, God of War II's comb): 0 a depth buffer's Z16 view (zbp, zwidth, zheight,
+       above); 1 a 32-bit colour image's 16-bit view (CT16 / CT16S at TBP); 2 a 16-bit colour image itself. 1 and 2
+       name the image as it was made: IMG_FBP, IMG_FBW, IMG_PSM (CT32, or its 16-bit PSM), its size in GS pixels -
+       and take the same internal resolution as the destination. */
+    std::uint32_t src_kind = 0;
+    std::uint32_t img_fbp = 0, img_fbw = 1, img_psm = 0, img_width = 0, img_height = 0;
+    /* The destination a 16-bit colour image itself (FBP, FBW, VIEW_PSM; its pixels the view's), not a 32-bit
+       target's view. Only with src_kind 1 or 2. */
+    bool dst16 = false;
 };
 
 class GsRenderer {
@@ -307,9 +325,42 @@ public:
     virtual void DrawTriangles(const GsDrawState& state, const GsVertex* vertices, std::size_t count) = 0;
     /* The same, where the caller knows `state` is the last DrawTriangles'
        (or DrawTrianglesAgain's) but for `gouraud`: a renderer that compares
-       each draw's state with the last may take less care. */
-    virtual void DrawTrianglesAgain(const GsDrawState& state, const GsVertex* vertices, std::size_t count) {
+       each draw's state with the last may take less care. `run`: the caller
+       could have drawn it in one call with the last (a primitive run: no
+       feedback, DATE, two passes or shader blend) - only measured so far
+       (PS2HOST_GPU_RUN_STATS, threaded_renderer.cpp), drawn the same. */
+    virtual void DrawTrianglesAgain(const GsDrawState& state, const GsVertex* vertices, std::size_t count,
+                                    bool run = false) {
+        (void)run;
         DrawTriangles(state, vertices, count);
+    }
+    /* A run of primitives of one state, each as DrawTrianglesAgain would take it, in order: `sizes[i]` vertices
+       the i-th (the bridge's buffered run, PS2HOST_GPU_RUNS - one call where there were `primitives`). A renderer
+       that cares draws them all at once; by default one by one. */
+    virtual void DrawTrianglesRun(const GsDrawState& state, const GsVertex* vertices, const std::uint8_t* sizes,
+                                  std::size_t primitives) {
+        for (std::size_t i = 0; i < primitives; vertices += sizes[i], ++i) DrawTrianglesAgain(state, vertices, sizes[i]);
+    }
+    /* A run built in place (the bridge's PS2HOST_GPU_RUNS): RunBegin with the last drawn state (false: not here -
+       draw each with DrawTrianglesAgain), then RunAdd each primitive's vertices, RunEnd when done - the same as a
+       DrawTrianglesRun of them, the vertices copied once. Anything else drawn or done ends an open run first. */
+    virtual bool RunBegin(const GsDrawState& state) { (void)state; return false; }
+    virtual void RunAdd(const GsVertex* vertices, std::size_t count) { (void)vertices, (void)count; }
+    virtual void RunEnd() {}
+    /* Raw primitives into the open run (the bridge's PS2HOST_GPU_RAW, gow2 docs/gs_raw_vertex_design_2026-12-03.md):
+       `primitives` of `stride` bytes each from `raw`, in order, each made into triangles by `convert` (at most 6
+       vertices; 0: none) where it is drawn - on a renderer's own thread when it has one, so the caller's thread
+       does no vertex work - then drawn as RunAdd would. `params` is the caller's, copied with the bytes. */
+    struct RawParams {
+        std::uint64_t words[4];
+    };
+    using RawConvert = std::size_t (*)(const void* primitive, const RawParams& params, GsVertex* out);
+    virtual void RunAddRaw(const void* raw, std::size_t stride, std::size_t primitives, RawConvert convert,
+                           const RawParams& params) {
+        GsVertex v[6];
+        const auto* at = static_cast<const std::uint8_t*>(raw);
+        for (std::size_t i = 0; i < primitives; ++i, at += stride)
+            if (const std::size_t n = convert(at, params, v)) RunAdd(v, n);
     }
     /* Runs what has been drawn. */
     virtual void Flush() = 0;
@@ -354,6 +405,9 @@ public:
     /* Rows of the GPU's CLUT (16 entries each; bit r of `rows` for row r)
        from the host's copy, `clut` being all 256 entries. */
     virtual void ClutRows(const std::uint32_t* clut, std::uint32_t rows) = 0;
+    /* The GPU's CLUT, all 256 entries, after what is recorded (runs it, waits) - diagnosis
+       (PS2HOST_GPU_CLUT_CHECK); false when this renderer cannot. */
+    virtual bool ReadClut(std::uint32_t* entries) { (void)entries; return false; }
     /* Whether draws can look palettized textures up in the shader (GsDrawState::palette). */
     virtual bool CanPaletteInShader() const { return false; }
     /* The CLUT (256 RGBA entries as the GS model holds them) the palette draws that follow name by
@@ -362,6 +416,8 @@ public:
     /* GsShuffle, on the target's image (and nothing in memory): false when
        this renderer cannot, the draw then made as it is. */
     virtual bool CanShuffle() const { return false; }
+    /* ChannelShuffle from a colour image (GsShuffle's src_kind 1 and 2). */
+    virtual bool CanShuffle16() const { return false; }
     virtual void ChannelShuffle(const GsShuffle& shuffle) { (void)shuffle; }
     /* A depth buffer's Z (the GS's, unsigned), rows top-down; false if there
        is none of that size. */
@@ -395,6 +451,38 @@ public:
                                      std::uint32_t zpsm, std::uint32_t first_row, std::uint32_t rows) {
         (void)first_row, (void)rows;
         DepthFromMemory(zbp, width, height, fbw, zpsm);
+    }
+    /* TargetRowsFromMemory's rows, but from another target over the same memory - another view of it (a 16-bit
+       view of a 32-bit target, or the target from its view; the same FBP and FBW) - at the internal resolution,
+       not through memory's one pixel a GS pixel. Only where memory holds what that target does there (the
+       caller's: written back, nothing newer). A renderer that cannot, or without that target: from memory, as
+       TargetRowsFromMemory. */
+    virtual bool CanConvert() const { return false; }
+    virtual void ConvertTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t width,
+                               std::uint32_t height, std::uint32_t first_row, std::uint32_t rows,
+                               std::uint32_t src_psm, std::uint32_t src_fbw) {
+        (void)src_psm, (void)src_fbw;
+        TargetRowsFromMemory(fbp, fbw, psm, width, height, first_row, rows);
+    }
+    /* The same between a depth buffer and a colour target over its memory (the same base and FBW, 32-bit formats:
+       a Z32 / Z24 buffer read as CT32, CT24 or a Z format as colour, and back): the target's rows from the depth
+       buffer (z_width x z_height, as DepthFromMemory made it), or the depth buffer's rows from the target (src_psm)
+       - at the internal resolution, not through memory's GS pixels (God of War II takes its Z buffer through a
+       CT24 view and back several times a frame). Only where memory holds what the source does there. A renderer
+       that cannot, or without both images at one scale: from memory, as the RowsFromMemory calls. */
+    virtual bool CanConvertDepth() const { return false; }
+    virtual void ConvertDepthToTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t width,
+                                      std::uint32_t height, std::uint32_t first_row, std::uint32_t rows,
+                                      std::uint32_t zpsm, std::uint32_t z_width, std::uint32_t z_height,
+                                      std::uint32_t z_fbw) {     // (z_fbw: the depth buffer's own FBW)
+        (void)zpsm, (void)z_width, (void)z_height, (void)z_fbw;
+        TargetRowsFromMemory(fbp, fbw, psm, width, height, first_row, rows);
+    }
+    virtual void ConvertTargetToDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::uint32_t fbw,
+                                      std::uint32_t zpsm, std::uint32_t first_row, std::uint32_t rows,
+                                      std::uint32_t src_psm, std::uint32_t src_fbw) {   // (src_fbw: the target's)
+        (void)src_psm, (void)src_fbw;
+        DepthRowsFromMemory(zbp, width, height, fbw, zpsm, first_row, rows);
     }
     virtual bool DisplayTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint64_t* image,
                                int* layout, std::uint32_t* width, std::uint32_t* height) {
@@ -448,6 +536,23 @@ enum ShaderCompile { kShaderOff = 0, kShaderSkip = 1, kShaderWait = 2, kShaderHy
 /* ANISOTROPIC FILTER (porting guide 4b, a PC enhancement, off by default): the most bilinear taps a texture
    sample takes along its footprint's long axis - 0 or 1 off, 2, 4, 8, 16. Any thread; the next batches take it. */
 void SetAnisotropy(int taps);
+/* SOFT DATE (a port's GAME ENHANCEMENT, off by default: God of War II's BETTER SHADOWS): blended draws with the
+   destination alpha test into the target at `fbp` take, instead of the test's pass or fail, the share of the
+   target's pixels around (a disk of `radius` GS pixels) whose alpha bit passes - the result mixed over the
+   target by it: soft edges where the GS's are one pixel's step. Where all around agree, the original exactly.
+   `multiply` (128ths, 0-128): the draw's darkening taken as the target times (128 - multiply) / 128 instead -
+   God of War II's NATURAL SHADOWS: its shadows subtract a fixed colour, black on a dark floor; multiplied they
+   keep the floor (the maintainer 2026-12-01). radius and multiply 0: off (the GS's test and blend). Any thread;
+   the next batches take it. */
+void SetSoftDate(std::uint32_t fbp, std::uint32_t radius, std::uint32_t multiply = 0);
+/* ALPHA TEST: false ACCURATE - an alpha test whose failing pixels still write (AFAIL FB_ONLY / ZB_ONLY with depth
+   written, RGB_ONLY) is drawn in two passes over a batch, a primitive over one earlier in the batch beginning a
+   batch of its own (the GS's order, exactly); true FAST - no such batch ends, as PCSX2's default draws them (its
+   "two pass with pass/fail"): where a batch's primitives overlap, a failing pixel can land over a later passing
+   one (God of War II's fight, the maintainer 2026-12-03 "A now": ~0.9 % of pixels differ a little, unseen side by
+   side; ~1,500 batch ends a frame -> none, GPU -16 points at 1080p). PS2HOST_GPU_ALPHA_TEST_FAST=1: on from the
+   start. Any thread; the next batches take it. */
+void SetAlphaTestFast(bool fast);
 /* TEXTURE FILTERING: 0 ACCURATE - the GS's own bilinear filter in gs.frag, bit for bit (and ANISOTROPIC FILTER's
    taps of it); 1 FAST - a texture the GPU's sampler can filter as the GS does (a texture from memory, its texels
    RGBA - palettes baked in -, REPEAT or CLAMP, no mipmaps) is filtered by the sampler, ANISOTROPIC FILTER by the

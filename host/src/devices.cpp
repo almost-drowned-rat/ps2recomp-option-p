@@ -26,6 +26,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <thread>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -172,21 +173,76 @@ std::string Scratchpad(const Channel& ch, u32 chcr, bool describe) {
         return text;
     }
     if (ch.base == 0x1000D000u) {                       // SPR_FROM
-        if ((chcr >> 2) & 3) return "chain mode is not modelled (nothing copied)";
-        // Up to the scratchpad's end at a time (where SADR wraps); a
-        // quadword at a time where it is not plain memory.
-        for (u32 i = 0; i < 16 * qwc;) {
-            const u32 from = kScratchpadBase + ((sadr + i) & 0x3FF0u);
-            const u32 run = std::min(16 * qwc - i, kScratchpadBase + 0x4000u - from);
-            u8* to = Plain(m, madr + i) ? m.Translate(madr + i, run) : nullptr;
-            if (const u8* source = to ? m.Translate(from, run) : nullptr) {
-                std::memmove(to, source, run);
-                i += run;
-                continue;
+        // `count` quadwords from the scratchpad at `from_sadr` to main memory at `to`: up to the scratchpad's end
+        // at a time (where SADR wraps); a quadword at a time where it is not plain memory.
+        auto copy_out = [&m](u32 to_address, u32 from_sadr, u32 count) {
+            for (u32 i = 0; i < 16 * count;) {
+                const u32 from = kScratchpadBase + ((from_sadr + i) & 0x3FF0u);
+                const u32 run = std::min(16 * count - i, kScratchpadBase + 0x4000u - from);
+                u8* to = Plain(m, to_address + i) ? m.Translate(to_address + i, run) : nullptr;
+                if (const u8* source = to ? m.Translate(from, run) : nullptr) {
+                    std::memmove(to, source, run);
+                    i += run;
+                    continue;
+                }
+                for (u32 k = 0; k < 16; k += 4) m.Write(to_address + i + k, m.Read(from + k, 4), 4);
+                i += 16;
             }
-            for (u32 k = 0; k < 16; k += 4) m.Write(madr + i + k, m.Read(from + k, 4), 4);
-            i += 16;
+        };
+        if ((chcr >> 2) & 3) {
+            /* Destination chain (CHCR.MOD 1): the scratchpad holds the tags. Each quadword tag - QWC bits 0-15,
+               ID 28-30 (0 cnts, 1 cnt, 7 end), IRQ 31, ADDR 32-62 - is followed by its QWC quadwords, which go to
+               ADDR; cnts also leaves the address it reached in D_STADR (stall control). end, or IRQ with CHCR.TIE,
+               ends it. Before 2026-11-25 nothing was copied: God of War II moves its skinning matrices out of
+               the scratchpad this way, and its matrix palettes kept stale entries - the objects drawn with them
+               stretched across the screen (the "fans"). A QWC left in the channel goes first, to MADR. */
+            u32 to = madr, at = sadr, tags = 0, moved = 0, chcr_now = chcr;
+            if (qwc) {
+                copy_out(to, at, qwc);
+                to += 16 * qwc;
+                at = (at + 16 * qwc) & 0x3FF0u;
+                moved += qwc;
+            }
+            for (bool end = false; !end && tags < 0x4000;) {
+                const u64 tag = m.Read(kScratchpadBase + at, 8);
+                ++tags;
+                at = (at + 16) & 0x3FF0u;
+                const u32 count = u32(tag) & 0xFFFFu, id = (u32(tag) >> 28) & 7;
+                to = u32(tag >> 32) & 0x7FFFFFF0u;
+                // PS2HOST_SPR_WATCH=<hex address> (diagnosis): each tag of this chain whose quadwords reach it - its
+                // tag, its scratchpad place and what lands there (God of War II's VIF1 REF of 0xCC3 quadwords at
+                // 0x01F7FE00, its hang on the way to the first save point, 2026-11-27: written by whom?).
+                static const u32 watch = [] {
+                    const char* e = std::getenv("PS2HOST_SPR_WATCH");
+                    return e ? u32(std::strtoul(e, nullptr, 16)) : 0u;
+                }();
+                static int watch_told = 0;
+                if (watch && to <= watch && watch < to + 16 * count && watch_told < 200) {
+                    ++watch_told;
+                    const u32 src = kScratchpadBase + ((at + (watch - to)) & 0x3FF0u);
+                    std::fprintf(stderr, "[spr] fromSPR tag %016llX (scratchpad %04X) writes %08X: %08X %08X %08X %08X\n",
+                                 static_cast<unsigned long long>(tag), unsigned((at - 16) & 0x3FF0u), unsigned(watch),
+                                 unsigned(m.Read(src, 4)), unsigned(m.Read(src + 4, 4)), unsigned(m.Read(src + 8, 4)),
+                                 unsigned(m.Read(src + 12, 4)));
+                }
+                copy_out(to, at, count);
+                to += 16 * count;
+                at = (at + 16 * count) & 0x3FF0u;
+                moved += count;
+                chcr_now = (chcr_now & 0xFFFFu) | (u32(tag) & 0xFFFF0000u);
+                if (id == 0) *Register(0x1000E060u) = to;                   // cnts: D_STADR
+                end = id == 7 || (id != 0 && id != 1) || ((tag >> 31) & 1 && (chcr >> 7) & 1);
+            }
+            *Register(ch.base + kMadr) = to;
+            *Register(ch.base + kQwc) = 0;
+            *Register(ch.base + kSadr) = at;
+            *Register(ch.base) = chcr_now;
+            if (!describe) return {};
+            std::snprintf(text, sizeof text, "destination chain: %u tags, %u quadwords from scratchpad 0x%04X",
+                          unsigned(tags), unsigned(moved), unsigned(sadr));
+            return text;
         }
+        copy_out(madr, sadr, qwc);
         *Register(ch.base + kMadr) = madr + 16 * qwc;
         *Register(ch.base + kQwc) = 0;
         *Register(ch.base + kSadr) = (sadr + 16 * qwc) & 0x3FF0u;
@@ -786,7 +842,7 @@ void FinishCapture(u64 frame) {
                      (unsigned long long)(g.primitives() - g_capture_prims),
                      (long long)frame - g_capture_frame + 2);
         std::fprintf(f, "files: screen.bmp (as drawn, at the internal resolution), screen_1x.bmp (the PS2's "
-                        "640x448), passes/ (each target as a pass left it, at 1x), gsmem.bin (GS local memory "
+                        "640x448, a PAL game's 640x512), passes/ (each target as a pass left it, at 1x), gsmem.bin (GS local memory "
                         "after the frame: engine/tools/gsmem.py), trace.txt (the frame's GS packets and "
                         "primitives), replay.bin (the frames' GS stream: --gs-replay, PS2HOST_REPLAY_GPU, "
                         "PS2HOST_REPLAY_SCALE, PS2HOST_REPLAY_STOP_PRIM)\n");
@@ -804,12 +860,13 @@ void RequestCapture() { g_capture_request = true; }
 // overlay reads it twice a second (GameSpeed), the log says each second and each 5 s's slowest
 // (PS2HOST_SPEED_LOG=1 or the overlay showing SPEED). Not under --virtual-time: no real second to count in.
 namespace {
-constexpr double kGuestRate = 1e9 / 16683333.0;     // NTSC, 59.94 (the engine's blank, PAL discs too)
+// The guest's blank rate (GuestHz: NTSC's 59.94, the engine's blank for PAL discs too, or the port's own).
+double GuestRate() { return GuestHz(); }
 std::mutex g_speed_mutex;
 u64 g_speed_frames = 0;                             // blanks counted, and when the last came (steady ns)
 u64 g_speed_last_ns = 0;
 u64 g_speed_stall_ns = 0;                           // waits between blanks past 1.5 periods: their time past one
-constexpr u64 kBlankNs = 16683333;
+u64 BlankNs() { return GuestBlankNs(); }
 bool g_speed_log = std::getenv("PS2HOST_SPEED_LOG") != nullptr;
 
 u64 SteadyNs() {
@@ -825,8 +882,8 @@ void CountSpeed() {
     {
         std::lock_guard<std::mutex> lock(g_speed_mutex);
         ++g_speed_frames;
-        if (!virtual_time && g_speed_last_ns && now - g_speed_last_ns > kBlankNs * 3 / 2)
-            g_speed_stall_ns += now - g_speed_last_ns - kBlankNs;
+        if (!virtual_time && g_speed_last_ns && now - g_speed_last_ns > BlankNs() * 3 / 2)
+            g_speed_stall_ns += now - g_speed_last_ns - BlankNs();
         g_speed_last_ns = now;
     }
     // The log's: whole seconds of blanks, five of them a line.
@@ -836,7 +893,7 @@ void CountSpeed() {
     if (!second_from) second_from = now;
     ++second_frames;
     if (now - second_from < 1'000'000'000ull) return;
-    const double counted = 100.0 * double(second_frames) / ((now - second_from) / 1e9) / kGuestRate;
+    const double counted = 100.0 * double(second_frames) / ((now - second_from) / 1e9) / GuestRate();
     u64 stall_total;
     {
         std::lock_guard<std::mutex> lock(g_speed_mutex);
@@ -883,6 +940,13 @@ void CountSpeed() {
 }
 }  // namespace
 
+namespace {
+std::atomic<bool> g_speed_from_blanks{false};
+}  // namespace
+
+void SetGameSpeedFromBlanks(bool on) { g_speed_from_blanks.store(on, std::memory_order_relaxed); }
+bool GameSpeedFromBlanks() { return g_speed_from_blanks.load(std::memory_order_relaxed); }
+
 bool GameSpeed(GameSpeedMark* mark, double* percent) {
     u64 frames, last, stall;
     {
@@ -895,10 +959,10 @@ bool GameSpeed(GameSpeedMark* mark, double* percent) {
     // far counted as stopped, the rest of it when its blank comes).
     const u64 now = SteadyNs();
     const u64 to = last && now - last < 100'000'000ull ? last : now;
-    if (!VirtualClock() && last && now - last > kBlankNs * 3 / 2 && to == now) stall += now - last - kBlankNs;
+    if (!VirtualClock() && last && now - last > BlankNs() * 3 / 2 && to == now) stall += now - last - BlankNs();
     const bool known = mark->ns && frames >= mark->frames && to > mark->ns && stall >= mark->stall_ns;
     if (known) {
-        const double counted = 100.0 * double(frames - mark->frames) / ((to - mark->ns) / 1e9) / kGuestRate;
+        const double counted = 100.0 * double(frames - mark->frames) / ((to - mark->ns) / 1e9) / GuestRate();
         const double ran = 100.0 * (1.0 - double(stall - mark->stall_ns) / double(to - mark->ns));
         *percent = VirtualClock() ? counted : std::max(0.0, std::min(counted, ran));
     }
@@ -910,6 +974,48 @@ bool GameSpeed(GameSpeedMark* mark, double* percent) {
 
 void FrameDone(u64 frame) {
     CountSpeed();
+    // PS2HOST_EE_RANGE_WATCH=<hex address>,<hex length> (diagnosis): that EE memory compared with itself a blank
+    // before, every blank - which frames changed what, whoever wrote it: the CPU, a DMA channel (SIF, fromSPR,
+    // IPU), the host's own copies. The CPU's --watch-write and PS2HOST_SPR_WATCH see a part of these each; God of
+    // War II's catapult packet tail at 0x01F80000 changed where neither saw it (P, 2026-12-01). 400 lines.
+    static struct RangeWatch {
+        u32 at = 0, length = 0;
+        std::vector<u8> last;
+        int lines = 0;
+    } watch = [] {
+        RangeWatch w;
+        if (const char* e = std::getenv("PS2HOST_EE_RANGE_WATCH")) {
+            char* end = nullptr;
+            w.at = u32(std::strtoul(e, &end, 16));
+            w.length = end && *end == ',' ? u32(std::strtoul(end + 1, nullptr, 16)) : 0x100u;
+        }
+        return w;
+    }();
+    if (watch.length && watch.lines < 400) {
+        if (const u8* now = GuestMemory().Translate(watch.at, watch.length)) {
+            if (watch.last.empty()) {
+                watch.last.assign(now, now + watch.length);
+            } else {
+                u32 first = watch.length, last = 0, changed = 0;
+                for (u32 i = 0; i < watch.length; ++i)
+                    if (now[i] != watch.last[i]) {
+                        first = std::min(first, i);
+                        last = i;
+                        ++changed;
+                    }
+                if (changed) {
+                    ++watch.lines;
+                    u32 words[4] = {};
+                    std::memcpy(words, now + (first & ~15u), std::min<u32>(16, watch.length - (first & ~15u)));
+                    std::fprintf(stderr, "[eewatch] frame %llu: %08X-%08X changed (%u bytes); at %08X now %08X %08X %08X %08X\n",
+                                 (unsigned long long)frame, unsigned(watch.at + first), unsigned(watch.at + last),
+                                 unsigned(changed), unsigned(watch.at + (first & ~15u)), unsigned(words[0]),
+                                 unsigned(words[1]), unsigned(words[2]), unsigned(words[3]));
+                    std::memcpy(watch.last.data(), now, watch.length);
+                }
+            }
+        }
+    }
     // PS2HOST_PICTURES_AT=a,b: the game's pictures counted at those frames (its flips between two blanks: how many
     // pictures a stretch of the game has when nothing holds it up - --virtual-time - against real time).
     static const std::vector<u64> pictures_at = [] {
@@ -931,6 +1037,7 @@ void FrameDone(u64 frame) {
     ++g_frames_done;
     if (g_vif1_waiting.on) ResumeVif1Dma(g_frames_done - g_vif1_waiting.since_frame >= 2, "two frames");
     MusicBlank();
+    gs::NoteBlankForPictures();
     timeline::Frame(frame);
     SampleFrame(frame);
     Vu::SnapshotFrame(frame);
@@ -1005,7 +1112,8 @@ void FrameDone(u64 frame) {
     if (!dump) return;
     char name[64];
     std::snprintf(name, sizeof name, "/frame_%06llu.bmp", static_cast<unsigned long long>(frame));
-    if (gs::TheGs().WriteBmp(g_frames_dir + name)) ++g_frames_written;
+    // Under --gpu the GPU's picture: local memory has its drawing only where something wrote it back.
+    if (GpuWriteFrame(g_frames_dir + name) || gs::TheGs().WriteBmp(g_frames_dir + name)) ++g_frames_written;
     // VU1's memories beside the picture, for engine/tools/vudis.py.
     for (const auto& [file, span] : {std::make_pair("/vu1_micro.bin", Vu1().micro), std::make_pair("/vu1_data.bin", Vu1().data)})
         if (FILE* out = std::fopen((g_frames_dir + file).c_str(), "wb")) {
@@ -1143,6 +1251,10 @@ void InstallDevices() {
         const u32 pcr = *Register(0x1000E020u);
         return ((~pcr | d_stat) & 0x3FFu) == 0x3FFu;
     };
+    // COP0 Count (lifted::Cop0Count): the EE's cycles at 294.912 MHz by the host's clock - virtual or real, as
+    // the timers count (ClockNs). PS2HOST_COP0_COUNT_ZERO=1: 0, as every port had it before 2026-12-01.
+    if (!std::getenv("PS2HOST_COP0_COUNT_ZERO"))
+        lifted::cop0_count_hook = [] { return u32(u64(double(ClockNs()) * 0.294912)); };
     Vif1().on_mask_path3 = [](bool masked) {
         if (gs::TheGs().trace)
             std::fprintf(stderr, "[vif1] MSKPATH3 %d, %zu PATH3 words held\n", int(masked), g_path3_held.size());
@@ -1238,16 +1350,48 @@ void InstallDevices() {
     // VIFn_MARK written: STAT.MRK cleared.
     m.OnWrite(0x10003830u, [](u32, u64) { Vif0().MarkWritten(); });
     m.OnWrite(0x10003C30u, [](u32, u64) { Vif1Run([] { Vif1().MarkWritten(); }); });
-    // A VIFcode's interrupt bit: INTC's VIF0 (13) / VIF1 (14), the handlers run between threads (as the DMAC's,
-    // PostDmac) - VIF1's from its worker too.
-    Vif0().on_interrupt = [] { PostIntc(13); };
-    Vif1().on_interrupt = [] { PostIntc(14); };
+    // A VIFcode's interrupt bit: INTC's VIF0 (4) / VIF1 (5), the handlers run between threads (as the DMAC's,
+    // PostDmac) - VIF1's from its worker too. (13 and 14 before: SFIFO and VU0's watchdog - a game's VIF1 handler
+    // never ran, and its VIF1 waited at the stall for good: God of War II on the way to its first save point, the
+    // maintainer's play session 2026-11-27.)
+    Vif0().on_interrupt = [] { PostIntc(4); };
+    Vif1().on_interrupt = [] { PostIntc(5); };
+    // D_CTRL and the MFIFO's ring (D_RBOR, D_RBSR): not modelled - told when a game sets them (MFD, bits 2-3: a
+    // drain channel reading a ring the scratchpad's channel fills; God of War II's VIF1 ran past a packet at
+    // 0x01F7FFF8 into vertex data, the 64 KB below 0x01F80000 looking like such a ring, 2026-11-27).
+    for (u32 reg : {0x1000E000u, 0x1000E040u, 0x1000E050u})
+        m.OnWrite(reg, [reg](u32, u64 value) {
+            static int told = 0;
+            static u32 last[3] = {~0u, ~0u, ~0u};
+            const int i = reg == 0x1000E000u ? 0 : reg == 0x1000E040u ? 1 : 2;
+            if (u32(value) != last[i] && told < 12) {
+                ++told;
+                std::fprintf(stderr, "[dma] %s = 0x%08X%s\n", i == 0 ? "D_CTRL" : i == 1 ? "D_RBOR" : "D_RBSR",
+                             unsigned(value),
+                             i == 0 && (value >> 2 & 3) ? " (MFD on: an MFIFO - not modelled)" : "");
+            }
+            last[i] = u32(value);
+        });
+    // VIFn_ERR: MII (bit 0) masks the interrupt bit - neither the interrupt nor the stall.
+    m.OnWrite(0x10003820u, [](u32, u64 value) { Vif0().SetErr(u32(value)); });
+    m.OnWrite(0x10003C20u, [](u32, u64 value) {
+        const u32 err = u32(value);
+        Vif1Run([err] { Vif1().SetErr(err); });
+    });
     // The GS's events: SIGNAL (CSR bit 0) and FINISH (bit 1) set when the GS takes the register - on the GS
     // thread, in order after the drawing before it - and the GS interrupt (INTC 0) raised unless GsPutIMR masks
     // it (bit 8 SIGMSK, 9 FINISHMSK). God of War II sets a flag, kicks its draw list (FINISH at its end) and
     // waits for its handler to see CSR.FINISH. SIGNAL and LABEL write SIGLBLID's ID under their mask. The GS
     // does not stall on a second SIGNAL here.
     gs::TheGs().on_event = [](u32 address, u64 value) {
+        // PS2HOST_GS_EVENT_DELAY_US=<n> (diagnosis): the GS thread waits that long before SIGNAL / FINISH take
+        // effect - a GS as slow as the software one under --gpu (God of War II hung under --gpu only, its pictures
+        // one a blank against the software GS's one in two; P1 2026-11-25).
+        static const long long delay_us = [] {
+            const char* e = std::getenv("PS2HOST_GS_EVENT_DELAY_US");
+            return e ? std::atoll(e) : 0ll;
+        }();
+        if (delay_us > 0 && address != 0x62) std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
         const u64 id = value & 0xFFFFFFFFu, mask = value >> 32;
         if (address == 0x62) {
             const u64 old = g_gs_siglblid.load(std::memory_order_relaxed);

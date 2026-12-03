@@ -14,6 +14,7 @@ namespace lifted {
 
 void (*loop_head_hook)(Context& c, u32 address) = nullptr;
 bool (*cop0_condition_hook)() = nullptr;
+u32 (*cop0_count_hook)() = nullptr;
 
 void BudgetSpent(Context& c, u32 address) {
     if (loop_head_hook) loop_head_hook(c, address);

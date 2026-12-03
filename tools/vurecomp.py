@@ -593,7 +593,14 @@ class Flags:
         of them queued if it cannot tell. Changes what is held."""
         states = [self.landed(j, i) for j, _ in self.held]
         if None in states:
-            lines = self.queue(self.held)
+            # Those certain to have landed (a prefix: later pairs land later, and i - j >= 4 is True whatever
+            # stalled) landed, the rest queued - not all of them queued and landed again through the queue's loop by
+            # the reader (God of War II's 0x1728 culling block: six QueueFlags and their landing each pass for one
+            # flag a stall made uncertain, 2026-11-26).
+            count = 0
+            while count < len(states) and states[count] is True:
+                count += 1
+            lines = self.land(self.held[:count]) + self.queue(self.held[count:])
             self.held = []
             self.empty = False
             return lines
@@ -633,7 +640,7 @@ def leave_to(pc: int, chain: dict) -> str:
 def emit_pair(pc: int, lower: int, upper: int, mask: int, last: bool, index: int = 0,
               written: dict = None, clean: dict = None, dead_flags: bool = False,
               after: tuple = None, no_flags: bool = False, chain: dict = None, fl: Flags = None,
-              quiet: set = frozenset(), no_status: bool = False) -> list:
+              quiet: set = frozenset(), no_status: bool = False, follow: int = None) -> list:
     """One pair, as Run runs it, then where the run goes: on to the next pair
     of the block, or (`last`, a branch taken, the program's end) back to the
     driver with s.pc. `index` is its place in the block and `written` where
@@ -736,7 +743,10 @@ def emit_pair(pc: int, lower: int, upper: int, mask: int, last: bool, index: int
                     clean[(r, lane)] = is_clean
     written_reg = upper_written
     if immediate:
-        body.append("v.regs.vc[lifted::kRegI] = 0x%08Xu;" % lower)
+        # I's value from instruction memory as it is now, not as recorded: a game patches its constants in its
+        # microcode (God of War II's 0x2070 between MPGs - one word stale, the whole program interpreted:
+        # 55 % of VU1, 2026-11-26). The word is left out of the program's code check (runs_of).
+        body.append("std::memcpy(&v.regs.vc[lifted::kRegI], v.micro.data() + 0x%Xu, 4);" % (pc & mask))
     sets_mac = "true" if (upper & 0x7FF) != 0x1FF else "false"
     sets_clip = "true" if (upper & 0x7FF) == 0x1FF else "false"
     if set_flags and fl is not None:
@@ -786,7 +796,10 @@ def emit_pair(pc: int, lower: int, upper: int, mask: int, last: bool, index: int
         # that target if it is set at all.
         static = after is not None and is_branch(*after)[1] == "static"
         target = (pc - 8 + 8 + imm11(after[0]) * 8) & mask if static else None
-        if target is not None:
+        if target is not None and follow == target and not is_branch(*after)[2] and not branch:
+            # An unconditional branch whose target the block goes on with (superblock): taken, nothing to leave.
+            body.append("delayed = kNone;")
+        elif target is not None:
             body.append("if (delayed != kNone) { s.pc = 0x%Xu; delayed = %s; %s%s }" %
                         (target, new_delayed, landing_into(target), leave_to(target, chain)))
         else:
@@ -999,8 +1012,96 @@ def quiet_blocks(blocks: list, pairs: dict) -> set:
             not any(reads_flags(*pairs[pc]) for pc in b[:3])}
 
 
+def drop_unread_macs(out: list, fl) -> None:
+    """A held MAC (fmN, Flags.held) that nothing in the block reads - no LandMac, QueueFlags or leave takes it:
+    a later FMAC's flags replace it first on every way out - is not worked out: its FMAC sets no flags (Fmac's
+    SetFlags 0; a non-FMAC upper's MacFlags line goes) and fmN = MacLatest goes. The compiler cannot drop them
+    itself: MacFlagsOf writes v.mac_latest_, memory a later call might read. In a fast block held flags are read
+    only through fmN (FinishUpper is told set_flags false). God of War II's hottest VU1 block (Program5 0x1728)
+    worked out nine MACs and read four; MacFlagsOf was 7.6 % of the VIF1 worker (P, 2026-12-01)."""
+    import re
+    text = "\n".join(out)
+    # (Every held MAC the block declared: Flags.held keeps only those still held at its end.)
+    for index in [int(m) for line in fl.declared for m in re.findall(r"u32 fm(\d+),", line)]:
+        fm = "fm%d" % index
+        if len(re.findall(r"\b%s\b" % fm, text)) != 2:        # its declaration and its assignment only
+            continue
+        assign = "%s = C::MacLatest(v); " % fm
+        at = next((k for k, line in enumerate(out) if assign in line), None)
+        if at is None:
+            continue
+        # The pair's flag work: the nearest FMAC with SetFlags 3 (or MacFlags line) before the assignment.
+        found = False
+        for k in range(at, -1, -1):
+            line = out[k]
+            if k != at and ("C::MacLatest(v)" in line or line.strip() == "{"):
+                break
+            if "C::MacFlags<" in line:
+                out[k] = ""
+                found = True
+                break
+            if "C::Fmac<" in line:
+                head, rest = line.split("C::Fmac<", 1)
+                params, tail = rest.split(">(", 1)
+                parts = params.split(", ")
+                if len(parts) == 6 and parts[5] == "3":
+                    out[k] = "%sC::Fmac<%s, 0>(%s" % (head, ", ".join(parts[:5]), tail)
+                    found = True
+                break
+        if not found:
+            continue
+        out[at] = out[at].replace(assign, "")
+        out[:] = [line.replace("u32 %s, fs%d;" % (fm, index), "u32 fs%d;" % index) for line in out]
+    out[:] = [line for line in out if line != ""]
+
+
+# The most pairs a superblock (superblock()) grows to.
+SUPERBLOCK_PAIRS = 48
+
+
+def superblock(block: list, blocks_at: dict, pairs: dict, mask: int) -> list:
+    """The block, and after it the blocks it always goes on into - by an unconditional static branch (B, BAL: after
+    its delay slot, the target's block) or by running into the next block's first pair - as one, each block once,
+    up to SUPERBLOCK_PAIRS: the pairs it runs as a list. Where a block left for the next (PS2HOST_VU_NEXT) it wrote
+    its state back and the next read it again, its held flags landed or queued (QueueFlags) - God of War II's
+    hottest VU1 loops run 15-pair blocks into one another, a third of a pair's time spent between them (P,
+    2026-12-01). The blocks taken in stay blocks of their own too (other ways in). Off until its gain is measured:
+    PS2HOST_VU_SUPERBLOCKS=1 at generation turns it on (else the block alone, as before)."""
+    seq = list(block)
+    if not os.environ.get("PS2HOST_VU_SUPERBLOCKS") or not blocks_at:
+        return seq
+    seen = {block[0]}
+    while True:
+        last = seq[-1]
+        lower, upper = pairs[last]
+        if upper & 0x40000000 or is_branch(lower, upper)[0]:
+            break                       # an E bit (the program ends after the next pair), or a branch to follow
+        prev = (last - 8) & mask
+        before = pairs.get(prev) if len(seq) > 1 and seq[-2] == prev else None
+        if before and before[1] & 0x40000000:
+            break
+        if before and is_branch(*before)[0]:
+            _, static, conditional = is_branch(*before)
+            if static != "static" or conditional:
+                break
+            nxt = (prev + 8 + imm11(before[0]) * 8) & mask
+        else:
+            nxt = (last + 8) & mask     # running on into the next block
+        succ = blocks_at.get(nxt)
+        # Only a block with no other way in (no other branch to it, not where a run starts): taken in once, the
+        # code stays about the size it was - taking in every successor made it three times as large.
+        # PS2HOST_VU_SUPERBLOCK_WAYS=n: blocks with up to n ways in (a loop head has two) - to measure the gain.
+        ways = int(os.environ.get("PS2HOST_VU_SUPERBLOCK_WAYS", "1"))
+        if succ is None or nxt in seen or len(seq) + len(succ) > SUPERBLOCK_PAIRS or blocks_at.get(("ways", nxt), 0) > ways:
+            break
+        seq += succ
+        seen.add(nxt)
+    return seq
+
+
 def emit_block(name: str, block: list, pairs: dict, mask: int, drops: set = frozenset(),
-               chain: dict = None, quiet: set = frozenset(), no_status: bool = False) -> list:
+               chain: dict = None, quiet: set = frozenset(), no_status: bool = False,
+               blocks_at: dict = None) -> list:
     # The run's state and the cycle as locals, written back where the block
     # leaves (LEAVE): nothing the block does can reach them through memory.
     # A block starts only with as many pairs left to the limit as it has
@@ -1011,6 +1112,7 @@ def emit_block(name: str, block: list, pairs: dict, mask: int, drops: set = froz
     # dead_flags relies on; the first pair's flags are never left out.
     # `chain`: the program's blocks of the same kind by where they start, for
     # going straight on into the next (leave_to).
+    block = superblock(block, blocks_at, pairs, mask)
     out = ["PS2HOST_VU_BLOCK void %s(Vu& v, VuRunState& s, std::uint64_t limit) {" % name,
            "    if (s.count + %d > limit) return;" % len(block),
            "    u64 count = s.count, cyc = C::Cycle(v);",
@@ -1023,9 +1125,10 @@ def emit_block(name: str, block: list, pairs: dict, mask: int, drops: set = froz
     for i, pc in enumerate(block):
         out += emit_pair(pc, pairs[pc][0], pairs[pc][1], mask, i == len(block) - 1, i, written, clean,
                          i in dead, pairs[block[i - 1]] if i else None, pc in drops, chain, fl, quiet,
-                         no_status)
+                         no_status, block[i + 1] if i + 1 < len(block) else None)
     out[head:head] = ["    " + line for line in fl.declared]
     out.append("}")
+    drop_unread_macs(out, fl)
     # The blocks it goes on into, declared before it (they may be in another file).
     called = sorted(set(line.split("PS2HOST_VU_NEXT(")[1].split(")")[0]
                         for line in out if "PS2HOST_VU_NEXT(" in line))
@@ -1033,14 +1136,17 @@ def emit_block(name: str, block: list, pairs: dict, mask: int, drops: set = froz
 
 
 def runs_of(pairs: dict) -> list:
-    """The code as runs of words: [(byte address, [words...]), ...]."""
+    """The code as runs of words: [(byte address, [words...]), ...] - what Vu::RunCompiled checks memory still
+    holds. An I-bit pair's lower (I's value, read from memory as the pair runs: emit_pair) is left out: a game
+    patching its constants keeps its compiled program."""
     runs = []
     for pc in sorted(pairs):
-        words = [pairs[pc][0], pairs[pc][1]]
-        if runs and runs[-1][0] + 4 * len(runs[-1][1]) == pc:
-            runs[-1][1].extend(words)
-        else:
-            runs.append((pc, words))
+        lower, upper = pairs[pc]
+        for address, word in ([] if upper & 0x80000000 else [(pc, lower)]) + [(pc + 4, upper)]:
+            if runs and runs[-1][0] + 4 * len(runs[-1][1]) == address:
+                runs[-1][1].append(word)
+            else:
+                runs.append((address, [word]))
     return runs
 
 
@@ -1058,6 +1164,7 @@ HEADER = """/* Generated by engine/tools/vurecomp.py: %s. Do not edit. */
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #include "ps2host/vu_core.h"
 
@@ -1099,13 +1206,32 @@ def generate_files(programs: list, what: str, single: str = None) -> dict:
         # no one sees it (drops), its STATUS everywhere (no_status).
         fast = drops is not None
         quiet = quiet_blocks(blocks, pairs)
+        blocks_at = {b[0]: b for b in blocks}
+        # The ways into each block (superblock): runs starting there, static branches to it, the block before
+        # running on into it.
+        for e in entries:
+            blocks_at[("ways", e)] = blocks_at.get(("ways", e), 0) + 1
+        for at, (lower, upper) in pairs.items():
+            b, static, _ = is_branch(lower, upper)
+            if b and static == "static":
+                t = (at + 8 + imm11(lower) * 8) & mask
+                blocks_at[("ways", t)] = blocks_at.get(("ways", t), 0) + 1
+        for b in blocks:
+            last = b[-1]
+            lower, upper = pairs[last]
+            before = pairs.get((last - 8) & mask) if len(b) > 1 else None
+            ends = upper & 0x40000000 or (before and ((is_branch(*before)[0] and not is_branch(*before)[2]) or
+                                                      before[1] & 0x40000000))
+            if not ends:
+                n = (last + 8) & mask
+                blocks_at[("ways", n)] = blocks_at.get(("ways", n), 0) + 1
         for block in blocks:
             block_name = "%sBlock%04X" % (name, block[0])
             names.append((block[0], block_name))
             for variant, dropped in [("", frozenset())] + ([("Fast", drops)] if fast else []):
                 chain = {b[0]: "%sBlock%04X%s" % (name, b[0], variant) for b in blocks}
                 code = emit_block(block_name + variant, block, pairs, mask, dropped, chain, quiet,
-                                  no_status=variant == "Fast")
+                                  no_status=variant == "Fast", blocks_at=blocks_at)
                 if single is None and len(chunks[-1]) + len(code) > LINES_PER_FILE and chunks[-1]:
                     chunks.append([])
                 chunks[-1] += code + [""]
@@ -1119,10 +1245,13 @@ def generate_files(programs: list, what: str, single: str = None) -> dict:
             tables.append("const ps2host::VuBlock k%sFastBlocks[] = {%s};" %
                           (name, ", ".join(n + "Fast" for _, n in names)))
         tables.append("")
+        # Entered at more than one pair: an image from the game's files (vu_static.py) - every_pair, so that
+        # --vu-record records a run that goes into it as a program of its own (longer blocks).
+        every_pair = "true" if len(entries) > 1 else "false"
         for entry in entries:
-            registrations.append("    {%d, 0x%Xu, k%sCode, k%sStarts, k%sBlocks, %du, %s}," %
+            registrations.append("    {%d, 0x%Xu, k%sCode, k%sStarts, k%sBlocks, %du, %s, %s}," %
                                  (unit, entry, name, name, name, len(names),
-                                  "k%sFastBlocks" % name if fast else "nullptr"))
+                                  "k%sFastBlocks" % name if fast else "nullptr", every_pair))
     main = [HEADER % what]
     if single is not None:
         main += declarations + [""] + chunks[0]

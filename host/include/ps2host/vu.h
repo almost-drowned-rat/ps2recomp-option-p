@@ -126,9 +126,14 @@ public:
     /* Pairs run, by the pair address each run started at (MSCNT's: where it went on). Read by the frame lines
        from another thread unlocked - counts for reports, not exact. */
     const std::vector<u64>& start_pairs() const { return start_pairs_; }
+    /* Pairs the interpreter ran, by the pair address it took over at (no compiled program held there, none
+       started there, or a compiled block would not start): where the compiled share is lost, for reports. */
+    const std::vector<u64>& interpreted_from() const { return interpreted_from_; }
 
-    /* For tests: one 128-bit quadword of data memory. */
-    u32* Quad(u32 address);
+    /* One 128-bit quadword of data memory (address in quadwords, wrapping). Inline: VIF1's UNPACK runs call it
+       a run at a time, and out of line (vu.cpp) it was a call per run in UnpackRun's hottest lines (P1's 120-Hz
+       --sample-vif1 on 44b9d48, 2026-11-27). */
+    u32* Quad(u32 address) { return reinterpret_cast<u32*>(data.data() + std::size_t(address & data_mask_) * 16); }
     /* The quadwords from `address` (as Quad takes it) to data memory's end. */
     u32 QuadsToEnd(u32 address) const { return data_mask_ + 1 - (address & data_mask_); }
 
@@ -140,6 +145,7 @@ private:
         compiled_checked_ = 0;
     std::vector<u64> start_counts_;         // runs started, by pair address (starts() as a map)
     std::vector<u64> start_pairs_;          // pairs run, by the pair address the run started at
+    std::vector<u64> interpreted_from_;     // interpreted pairs, by the pair address the interpreter took over at
     mutable std::map<u32, u64> starts_;
     // Instruction memory's writes so far, and for each compiled program the
     // count when it was last found in memory: unchanged since, it still is
@@ -199,6 +205,8 @@ private:
     struct Pending;
     /* The interpreter, from where `state` stands. */
     void Interpret(VuRunState& state, u64 limit);
+    /* PS2HOST_VU_WATCH's line after a pair (vu.cpp; diagnosis). */
+    void WatchPair(int unit, u32 pc, const Pending& pending);
     /* Compiled programs from where `state` stands, as far as they go
        (vu_core.h); whether any ran. */
     bool RunCompiled(VuRunState& state, u64 limit);

@@ -26,6 +26,7 @@
 
 #include "ps2host/memory.h"
 #include "ps2host/profile.h"
+#include "ps2host/run.h"
 #include "ps2host/vu_core.h"
 #include "ps2rt/generated.h"
 #include "ps2rt/lifted.h"
@@ -326,6 +327,7 @@ Vu::Vu(int index)
     regs.vf[0][3] = 0x3F800000u;    // vf0 = (0, 0, 0, 1)
     start_counts_.assign(micro.size() / 8, 0);
     start_pairs_.assign(micro.size() / 8, 0);
+    interpreted_from_.assign(micro.size() / 8, 0);
     entered_.assign(micro.size() / 8, Entered{});
 }
 
@@ -342,10 +344,6 @@ const std::map<Vu::u32, Vu::u64>& Vu::starts() const {
     for (std::size_t i = 0; i < start_counts_.size(); ++i)
         if (start_counts_[i]) starts_[u32(i * 8)] = start_counts_[i];
     return starts_;
-}
-
-Vu::u32* Vu::Quad(u32 address) {
-    return reinterpret_cast<u32*>(data.data() + std::size_t(address & data_mask_) * 16);
 }
 
 void Vu::Kick(u32 address) {
@@ -702,8 +700,94 @@ int Vu::Bench(const std::string& path, int passes, bool fast) {
     std::fclose(in);
     Vu vu(1);
     vu.fast = fast;
+    // PS2HOST_VU_BENCH_INTERPRET=1: every run in the interpreter - its state hash against the compiled runs' tells
+    // whether newly compiled programs compute the same (God of War II's renderers recorded 2026-11-26).
+    if (const char* e = std::getenv("PS2HOST_VU_BENCH_INTERPRET"); e && *e && *e != '0') vu.use_compiled = false;
     vu.on_kick = [](u64, u64) {};
     vu.on_kick_block = [](const u32*, u32) {};
+    /* PS2HOST_VU_KICKS=<file> (diagnosis): what each run of the first pass sends to the GS by XGKICK, as records
+       {u32 run, u32 words, the words} - which run drew a broken primitive, for PS2HOST_VU_STEPS after it (God of
+       War II's fans, 2026-11-25). */
+    std::FILE* kicks = nullptr;
+    u32 kick_run = 0;
+    if (const char* path = std::getenv("PS2HOST_VU_KICKS")) {
+        kicks = std::fopen(path, "wb");
+        if (!kicks) std::fprintf(stderr, "vu: cannot write %s\n", path);
+    }
+    if (kicks)
+        vu.on_kick_block = [&kicks, &kick_run](const u32* words, u32 count) {
+            if (!kicks) return;
+            const u32 head[2] = {kick_run, count};
+            std::fwrite(head, sizeof head, 1, kicks);
+            std::fwrite(words, 4, count, kicks);
+        };
+    /* PS2HOST_VU_TRACE=<run> (diagnosis): that run in the interpreter, a pair at a time (run again with a growing
+       limit), printing after each pair its pc and every VF/VI/ACC/Q/flag that changed - how a broken vertex was
+       computed (God of War II's fans, 2026-11-25). */
+    if (const char* trace = std::getenv("PS2HOST_VU_TRACE")) {
+        const std::size_t n = std::size_t(std::strtoul(trace, nullptr, 10));
+        if (n >= runs.size()) return 64;
+        vu.use_compiled = false;
+        const Run& r = runs[n];
+        auto load = [&]() {
+            std::memcpy(vu.micro.data(), r.micro.data(), 16384);
+            vu.MicroWritten();
+            std::memcpy(vu.data.data(), r.data.data(), 16384);
+            std::memcpy(vu.regs.vf, r.s.vf, sizeof r.s.vf);
+            std::memcpy(vu.regs.vc, r.s.vc, sizeof r.s.vc);
+            std::memcpy(vu.regs.vacc, r.s.vacc, sizeof r.s.vacc);
+            vu.mac = r.s.flags[0];
+            vu.status = r.s.flags[1];
+            vu.clip = r.s.flags[2];
+            vu.p = r.s.flags[3];
+            vu.top = r.s.flags[4];
+            vu.itop = r.s.flags[5];
+        };
+        load();
+        const u64 total = vu.Run(r.s.pc);
+        std::printf("trace run %zu pc %04X: %llu pairs\n", n, r.s.pc, (unsigned long long)total);
+        load();
+        u32 vf[32][4], vc[32], acc[4], mac = vu.mac, clip = vu.clip, status = vu.status;
+        std::memcpy(vf, vu.regs.vf, sizeof vf);
+        std::memcpy(vc, vu.regs.vc, sizeof vc);
+        std::memcpy(acc, vu.regs.vacc, sizeof acc);
+        u32 pc = r.s.pc;
+        for (u64 k = 1; k <= total; ++k) {
+            load();
+            vu.Run(r.s.pc, k);
+            std::printf("%5llu %04X", (unsigned long long)k, pc);
+            for (int i = 0; i < 32; ++i)
+                if (std::memcmp(vf[i], vu.regs.vf[i], 16) != 0) {
+                    float f[4];
+                    std::memcpy(f, vu.regs.vf[i], 16);
+                    std::printf(" | vf%02d %.9g %.9g %.9g %.9g", i, f[0], f[1], f[2], f[3]);
+                }
+            if (std::memcmp(acc, vu.regs.vacc, 16) != 0) {
+                float f[4];
+                std::memcpy(f, vu.regs.vacc, 16);
+                std::printf(" | acc %.9g %.9g %.9g %.9g", f[0], f[1], f[2], f[3]);
+            }
+            for (int i = 1; i < 32; ++i)
+                if (vc[i] != vu.regs.vc[i]) {
+                    if (i == 22 || i == 21 || i == 20) {
+                        float f;
+                        std::memcpy(&f, &vu.regs.vc[i], 4);
+                        std::printf(" | %s %.9g", i == 22 ? "Q" : i == 21 ? "I" : "R", f);
+                    } else {
+                        std::printf(" | vi%02d %X", i, vu.regs.vc[i]);
+                    }
+                }
+            if (vu.mac != mac || vu.status != status || vu.clip != clip)
+                std::printf(" | mac %04X status %03X clip %06X", vu.mac, vu.status, vu.clip);
+            std::printf("\n");
+            std::memcpy(vf, vu.regs.vf, sizeof vf);
+            std::memcpy(vc, vu.regs.vc, sizeof vc);
+            std::memcpy(acc, vu.regs.vacc, sizeof acc);
+            mac = vu.mac, clip = vu.clip, status = vu.status;
+            pc = vu.resume;
+        }
+        return 0;
+    }
     // PS2HOST_VU_FIND=x,y,z,w (hex words): the run that leaves that quadword
     // in data memory, the pair that first stores it (the interpreter, run
     // again with a growing limit) and the registers before and after.
@@ -826,6 +910,7 @@ int Vu::Bench(const std::string& path, int passes, bool fast) {
             vu.p = r.s.flags[3];
             vu.top = r.s.flags[4];
             vu.itop = r.s.flags[5];
+            kick_run = u32(&r - runs.data());
             const auto began = std::chrono::steady_clock::now();
             const u64 run_pairs = vu.Run(r.s.pc);
             const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
@@ -857,6 +942,10 @@ int Vu::Bench(const std::string& path, int passes, bool fast) {
             const u32 kept[2] = {vu.clip, vu.p};
             pass_data_hash = (pass_data_hash ^ (u64(kept[0]) | u64(kept[1]) << 32)) * 1099511628211ull;
             mix(vu.data.data(), 16384);
+        }
+        if (kicks) {
+            std::fclose(kicks);
+            kicks = nullptr;                            // the first pass's only
         }
         if (pass == 0 || seconds < best) {
             best = seconds;
@@ -965,7 +1054,13 @@ Vu::u64 Vu::Run(u32 pc, u64 limit) {
         state.done = true;
     }
 #else
-    if (!state.done) Interpret(state, limit);
+    if (!state.done) {
+        const u32 took_over = state.pc & u32(micro.size() - 1);
+        const u64 count_before = state.count, compiled_before = compiled_pairs_;
+        Interpret(state, limit);
+        // (the compiled code the interpreter's jumps went back to left out)
+        interpreted_from_[took_over / 8] += (state.count - count_before) - (compiled_pairs_ - compiled_before);
+    }
 #endif
     LandAll();
     resume = state.pc;
@@ -985,12 +1080,17 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
         const VuCompiled* program = nullptr;
         const std::vector<VuBlock>* blocks = nullptr;
         if (entered && entered->generation == micro_generation_ && entered->fast == fast) {
+            // Looked up before, memory unchanged since: nothing compiled holds here (the interpreter goes on, and
+            // a branch it takes back here asks again - God of War II's interpreted loops asked 200 M times, 4.3
+            // per run, each comparing every candidate: 306 GB in 262 s, 2026-11-26), or this program does.
+            if (!entered->program) break;
             program = static_cast<const VuCompiled*>(entered->program);
             blocks = static_cast<const std::vector<VuBlock>*>(entered->table);
         } else {
             const auto found = Compiled().find(std::uint64_t(unit) << 32 | state.pc);
             if (found == Compiled().end()) {
                 if (g_record && ran) RecordProgram(micro, unit, state.pc);
+                if (entered && !g_record) *entered = Entered{nullptr, nullptr, micro_generation_, fast};
                 break;
             }
             for (const VuCompiled* candidate : found->second) {
@@ -1005,8 +1105,52 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
             }
             if (!program) {
                 ++compiled_stale_;
+                // PS2HOST_VU_STALE_LOG=<lines> (diagnosis): why no compiled program holds - per entry and candidate,
+                // the first run of its code memory no longer has, once each (God of War II: 157 M stale lookups
+                // against 21 M entries, 55 % of VU1 interpreted, 2026-11-26).
+                static const char* const stale_log = std::getenv("PS2HOST_VU_STALE_LOG");
+                if (stale_log) {
+                    static const long long max = std::atoll(stale_log) > 0 ? std::atoll(stale_log) : 200;
+                    static long long lines = 0;
+                    static std::unordered_set<std::uint64_t> told;
+                    for (std::size_t k = 0; k < found->second.size() && lines < max; ++k) {
+                        const Vu::u32* code = found->second[k]->code;
+                        const Vu::u32 runs = *code++;
+                        Vu::u32 total = 0, differ = 0, first_base = ~0u, first_word = 0, run_words = 0;
+                        for (Vu::u32 i = 0; i < runs; ++i) {
+                            const Vu::u32 base = code[0], words = code[1];
+                            total += words;
+                            for (Vu::u32 w = 0; w < words; ++w) {
+                                const bool out = base + 4 * (w + 1) > micro.size();
+                                if (out || std::memcmp(micro.data() + base + 4 * w, code + 2 + w, 4) != 0) {
+                                    ++differ;
+                                    if (first_base == ~0u) first_base = base, first_word = w, run_words = words;
+                                }
+                            }
+                            code += 2 + words;
+                        }
+                        const std::uint64_t key = std::uint64_t(unit) << 60 | std::uint64_t(state.pc) << 40 |
+                                                  std::uint64_t(k) << 32 | first_base;
+                        if (!told.insert(key).second) continue;
+                        ++lines;
+                        std::fprintf(stderr, "[vustale] VU%d entry %04X candidate %zu of %zu: %u of %u words differ, "
+                                     "first in the run at %04X (%u words) word %u = pair %04X (frame %llu)\n", unit,
+                                     unsigned(state.pc), k, found->second.size(), unsigned(differ), unsigned(total),
+                                     unsigned(first_base), unsigned(run_words), unsigned(first_word),
+                                     unsigned((first_base + 4 * first_word) & ~7u),
+                                     (unsigned long long)GuestFrame());
+                    }
+                }
+                // Recorded too (--vu-record): an image no compiled program has, where a run of compiled code (or
+                // the interpreter's jump) went on - the run's own start was recorded already, this one not.
+                // Once per memory image: the miss is kept below.
+                if (g_record) RecordProgram(micro, unit, state.pc);
+                if (entered) *entered = Entered{nullptr, nullptr, micro_generation_, fast};
                 break;
             }
+            // An image from the game's files holds here, its blocks a pair each: recorded (--vu-record), the next
+            // build compiles this run's code as a program of its own, found before the image.
+            if (g_record && program->every_pair) RecordProgram(micro, unit, state.pc);
             blocks = &BlockTable(program, micro.size() / 8, fast);
             if (entered) *entered = Entered{program, blocks, micro_generation_, fast};
         }
@@ -1030,10 +1174,17 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
                 b.entry = program->entry;
                 b.pc = pc;
                 if (state.count == at) break;
+                if (program->every_pair && state.delayed == kNone) break;
                 continue;
             }
             block(*this, state, limit);
             if (state.count == at) break;   // it would not start here: the interpreter goes on
+            // An image from the game's files: its blocks chain to the next pair and to their branches' targets,
+            // and return at a jump to a register's address (or the end). Looked up again there - a program
+            // recorded from that address is found before the image, and --vu-record records one (God of War
+            // II's renderers, JALR VI15 from 0x13D0's dispatch: the image ran them at 10-20 ns a pair, never
+            // recorded, 2026-11-26).
+            if (program->every_pair && state.delayed == kNone) break;
         }
         compiled_pairs_ += state.count - before;
         ran = true;
@@ -1043,6 +1194,119 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
 }
 
 #if !PS2HOST_NO_TIER_E
+/* PS2HOST_VU_WATCH=<unit>:<pc>[,<pc>...] (diagnosis, with --vu-interpret): after each listed pair of that unit ran
+   - its lower's and upper's work done, their writes not yet landed - the cycle, the flags as landed (MAC, STATUS,
+   CLIP), Q, VI1-VI15 as the lower leaves them and VF02 / VF05-VF10 / ACC, to stderr; PS2HOST_VU_WATCH_MAX lines at
+   most (default 300), none before frame PS2HOST_VU_WATCH_FROM (GuestFrame's, --until-frame's). For God
+   of War II's vertex culling (vu1 0xE0's FMEQ tests at 0x268 / 0x270 / 0x290, 2026-11-24). */
+/* PS2HOST_VU_PCHIST=<unit>:<first frame>:<last frame> (diagnosis, with --vu-interpret): how often each pair of that
+   unit ran in those frames, to stderr once the last is over - which of a program's routines a scene uses (God of
+   War II's renderers, picked per object by JALR VI15, 2026-11-25). */
+static void CountPair(int unit, u32 pc) {
+    struct Hist {
+        int unit = -1;
+        u64 from_ns = 0, to_ns = 0;
+        bool done = false;
+        std::vector<u64> counts;
+    };
+    static Hist hist = [] {
+        Hist h;
+        const char* text = std::getenv("PS2HOST_VU_PCHIST");
+        unsigned long long first = 0, last = 0;
+        int u = -1;
+        if (text && std::sscanf(text, "%d:%llu:%llu", &u, &first, &last) == 3 && last >= first) {
+            h.unit = u;
+            h.from_ns = first * 16683334ull;
+            h.to_ns = (last + 1) * 16683334ull;
+            h.counts.assign(2048, 0);
+        }
+        return h;
+    }();
+    if (unit != hist.unit || hist.done) return;
+    const u64 now = GuestFrame() * 16683334ull;   // the game's frame, as --until-frame's
+    if (now < hist.from_ns) return;
+    if (now >= hist.to_ns) {
+        hist.done = true;
+        std::fprintf(stderr, "[vupchist] vu%d frames %llu-%llu:\n", unit,
+                     (unsigned long long)(hist.from_ns / 16683334ull), (unsigned long long)(hist.to_ns / 16683334ull - 1));
+        for (std::size_t i = 0; i < hist.counts.size(); ++i)
+            if (hist.counts[i]) std::fprintf(stderr, "[vupchist] %04X %llu\n", unsigned(i * 8), (unsigned long long)hist.counts[i]);
+        return;
+    }
+    ++hist.counts[(pc / 8) & 2047];
+}
+
+void Vu::WatchPair(int unit, u32 pc, const Pending& pending) {
+    CountPair(unit, pc);
+    struct Watch {
+        int unit = -1;
+        std::vector<u32> pcs;
+        long long left = 0;
+        u64 from_ns = 0;
+        std::vector<int> vis{1, 3, 4, 5, 6, 10, 12}, vfs{2, 5, 6, 7, 8, 9, 10, -1};
+    };
+    // PS2HOST_VU_WATCH_VI / _VF=<decimal list> (-1 in VF: ACC): the registers each line shows instead.
+    auto list = [](const char* name, std::vector<int>* out) {
+        const char* text = std::getenv(name);
+        if (!text || !*text) return;
+        out->clear();
+        for (const char* p = text; *p;) {
+            char* end = nullptr;
+            const long value = std::strtol(p, &end, 10);
+            if (end == p) break;
+            if (value >= -1 && value < 32) out->push_back(int(value));
+            p = *end == ',' ? end + 1 : end;
+        }
+    };
+    static Watch watch = [&] {
+        Watch w;
+        list("PS2HOST_VU_WATCH_VI", &w.vis);
+        list("PS2HOST_VU_WATCH_VF", &w.vfs);
+        const char* text = std::getenv("PS2HOST_VU_WATCH");
+        if (!text || std::strlen(text) < 3 || text[1] != ':') return w;
+        w.unit = text[0] - '0';
+        for (const char* p = text + 2; *p;) {
+            char* end = nullptr;
+            const unsigned long value = std::strtoul(p, &end, 16);
+            if (end == p) break;
+            w.pcs.push_back(u32(value));
+            p = *end == ',' ? end + 1 : end;
+        }
+        const char* max = std::getenv("PS2HOST_VU_WATCH_MAX");
+        w.left = max ? std::atoll(max) : 300;
+        const char* from = std::getenv("PS2HOST_VU_WATCH_FROM");
+        w.from_ns = from ? std::strtoull(from, nullptr, 10) * 16683334ull : 0;
+        return w;
+    }();
+    if (unit != watch.unit || watch.left <= 0) return;
+    if (std::find(watch.pcs.begin(), watch.pcs.end(), pc) == watch.pcs.end()) return;
+    const u64 now_ns = GuestFrame() * 16683334ull;
+    if (now_ns < watch.from_ns) return;
+    --watch.left;
+    const u32* vi = pending.vc ? pending.vc_after : regs.vc;
+    auto f = [&](int r) {
+        const u32* q = r < 0 ? regs.vacc : regs.vf[r];
+        char text[112];
+        if (r < 0) std::snprintf(text, sizeof text, "acc");
+        else std::snprintf(text, sizeof text, "vf%02d", r);
+        const std::size_t n = std::strlen(text);
+        std::snprintf(text + n, sizeof text - n, " %g %g %g %g", lifted::Value(q[0]), lifted::Value(q[1]),
+                      lifted::Value(q[2]), lifted::Value(q[3]));
+        return std::string(text);
+    };
+    std::string regs_text;
+    for (int r : watch.vis) {
+        if (r < 0 || r > 15) continue;
+        char text[24];
+        std::snprintf(text, sizeof text, " vi%d %04X", r, unsigned(vi[r] & 0xFFFF));
+        regs_text += text;
+    }
+    for (int r : watch.vfs) regs_text += " | " + f(r);
+    std::fprintf(stderr, "[vuwatch] vu%d frame %llu pc %04X cycle %llu mac %04X status %03X clip %06X q %.9g |%s\n",
+                 unit, (unsigned long long)(now_ns / 16683334ull), unsigned(pc), (unsigned long long)cycle_,
+                 unsigned(mac), unsigned(status), unsigned(clip), lifted::Value(regs.vc[kRegQ]), regs_text.c_str());
+}
+
 /* The VU interpreter: tier E only (a build with PS2HOST_TIER_E=OFF has none - every microprogram compiled
    from the disc, vurecomp). */
 void Vu::Interpret(VuRunState& state, u64 limit) {
@@ -1083,6 +1347,7 @@ void Vu::Interpret(VuRunState& state, u64 limit) {
         u32 lanes = 0;
         bool set_flags = false;
         Upper(upper, &written, &lanes, &set_flags, d.has_fmac ? &d.fmac : nullptr);
+        WatchPair(unit, pc, pending);
         // LOI: the upper beside it read the I from before.
         if (immediate) regs.vc[kRegI] = lower;
         if (pending.vf > 0) {

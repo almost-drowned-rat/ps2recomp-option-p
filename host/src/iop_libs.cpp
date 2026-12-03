@@ -891,10 +891,32 @@ Outcome SetDma(Vm& vm, Context& c) {
     for (u32 k = 0; k < count; ++k) {
         const u32 src = vm.Read(list + 16 * k, 4), dest = vm.Read(list + 16 * k + 4, 4);
         const u32 size = vm.Read(list + 16 * k + 8, 4);
-        if (std::getenv("PS2HOST_SIF_LOG"))
+        if (const char* sif_log = std::getenv("PS2HOST_SIF_LOG")) {
             std::fprintf(stderr, "[sif] IOP 0x%08X -> EE 0x%08X, %u bytes: %08X %08X %08X %08X\n",
                          unsigned(src), unsigned(dest), unsigned(size), unsigned(vm.Read(src, 4)),
                          unsigned(vm.Read(src + 4, 4)), unsigned(vm.Read(src + 8, 4)), unsigned(vm.Read(src + 12, 4)));
+            // PS2HOST_SIF_LOG=2: the words that changed since the last transfer to the same place (a module's
+            // status block sent every frame - God of War II's 989snd/SMPD 1472 bytes: its streams' states; the
+            // first word, a counter, left out).
+            if (sif_log[0] == '2' && size <= 4096) {
+                static std::map<u32, std::vector<u32>> last;
+                std::vector<u32>& was = last[dest];
+                std::string changed;
+                int shown = 0;
+                for (u32 w = 1; w < size / 4; ++w) {
+                    const u32 now = vm.Read(src + 4 * w, 4);
+                    if (w < was.size() && was[w] == now) continue;
+                    if (shown++ < 48) {
+                        char one[24];
+                        std::snprintf(one, sizeof one, " +%03X=%08X", unsigned(4 * w), unsigned(now));
+                        changed += one;
+                    }
+                }
+                was.resize(size / 4);
+                for (u32 w = 0; w < size / 4; ++w) was[w] = vm.Read(src + 4 * w, 4);
+                if (!changed.empty()) std::fprintf(stderr, "[sif]   changed (%d):%s\n", shown, changed.c_str());
+            }
+        }
         for (u32 i = 0; i < size; ++i) ee.Write(dest + i, vm.Read(src + i, 1), 1);
     }
     return Ret(c, 1);
@@ -956,6 +978,16 @@ Outcome DmaStat(Vm&, Context& c) { return Ret(c, u32(-1)); }    // < 0: finished
 Outcome CdRead(Vm& vm, Context& c) {
     const u32 lsn = A(vm, c, 0), sectors = A(vm, c, 1), buffer = A(vm, c, 2), mode = A(vm, c, 3);
     const u32 pattern = mode ? *vm.At(mode + 2, 1) : 0;
+    // PS2HOST_CD_LOG=1: each read (the first 20000) with the game's pictures so far and the clock (s) - which file
+    // a module streams (God of War II's SMPD reads its music by LSN; the TOC names it, 2026-12-01).
+    static const bool log = std::getenv("PS2HOST_CD_LOG") != nullptr;
+    static unsigned logged = 0;
+    if (log && logged < 20000) {
+        ++logged;
+        std::fprintf(stderr, "[cdread] picture %llu t %.2f lsn %u sectors %u -> %08X\n",
+                     (unsigned long long)GamePictures(), double(ClockNs()) / 1e9, unsigned(lsn), unsigned(sectors),
+                     unsigned(buffer));
+    }
     std::vector<u8> data(std::size_t(sectors) * Disc::PatternSize(pattern));
     if (!GuestDisc().IsOpen() || !GuestDisc().ReadPattern(lsn, sectors, pattern, data.data()))
         return Ret(c, 0);
@@ -989,10 +1021,10 @@ Outcome CdSearchFile(Vm& vm, Context& c) {
     return Ret(c, 1);
 }
 // sceCdReadClock(sceCdCLOCK*): { stat, second, minute, hour, pad, day, month,
-// year }, BCD, from the host's local time; 1 = read.
+// year }, BCD, the console's clock (Japan's time, as cdvd.cpp's); 1 = read.
 Outcome CdReadClock(Vm& vm, Context& c) {
     const std::time_t now = std::time(nullptr);
-    const std::tm local = ps2platform::LocalTime(now);
+    const std::tm local = ps2platform::ConsoleTime(now);
     auto bcd = [](int v) { return u8(((v / 10) << 4) | (v % 10)); };
     u8* out = vm.At(A(vm, c, 0), 8);
     out[0] = 0;

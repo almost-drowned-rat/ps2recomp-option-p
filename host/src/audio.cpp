@@ -38,6 +38,7 @@
 
 #include "ps2host/music.h"
 #include "ps2host/run.h"
+#include "ps2host/surround.h"
 #include "ps2host/timeline.h"
 #include "ps2platform/platform.h"
 
@@ -296,7 +297,38 @@ void LogStats(Device& d) {
 // The device's pull (platform.h's RunAudioOutput, on the audio thread).
 void RenderInto(void* device, float* out, unsigned frames) { static_cast<Device*>(device)->Render(out, frames); }
 
+// The game's surround mode (SetSurroundSource): null, none.
+std::atomic<bool (*)()> g_surround{nullptr};
+
+/* A 5.1 device's pull: the stereo as ever, then the game's matrix surround taken apart while the game encodes it
+   (surround.h), its stereo on the front pair otherwise - crossfaded over kSwitchFrames as the game's mode changes.
+   The decoder runs either way, so it is settled when the mode turns. */
+constexpr unsigned kSwitchFrames = 960;         // 20 ms
+void RenderSixInto(void* device, float* out, unsigned frames) {
+    static std::vector<float> stereo, six;
+    static surround::Decoder decoder;
+    static float mix = 0.0f;                    // 0 stereo .. 1 decoded
+    if (stereo.size() < std::size_t(frames) * 2) {
+        stereo.resize(std::size_t(frames) * 2);
+        six.resize(std::size_t(frames) * 6);
+    }
+    static_cast<Device*>(device)->Render(stereo.data(), frames);
+    decoder.Process(stereo.data(), six.data(), frames);
+    bool (*on)() = g_surround.load(std::memory_order_acquire);
+    const float want = on && on() ? 1.0f : 0.0f;
+    for (unsigned n = 0; n < frames; ++n) {
+        if (mix != want) mix = want > mix ? std::min(want, mix + 1.0f / kSwitchFrames) : std::max(want, mix - 1.0f / kSwitchFrames);
+        const float* d = &six[std::size_t(n) * 6];
+        float* o = out + std::size_t(n) * 6;
+        o[0] = mix * d[0] + (1.0f - mix) * stereo[2 * n];
+        o[1] = mix * d[1] + (1.0f - mix) * stereo[2 * n + 1];
+        for (int ch = 2; ch < 6; ++ch) o[ch] = mix * d[ch];
+    }
+}
+
 }  // namespace
+
+void SetSurroundSource(bool (*on)()) { g_surround.store(on, std::memory_order_release); }
 
 void CloseAudio() { D().Close(); }
 
@@ -318,6 +350,8 @@ bool OpenAudio() {
         output.opened = &d.opened;
         output.target_ms = d.target_frames * 1000 / kRate;
         output.wave_only = wave_only;
+        // Six channels only for a port that says where its game's surround mode is (SetSurroundSource).
+        if (g_surround.load()) output.render_six = RenderSixInto;
         ps2platform::RunAudioOutput(output);
     });
     // Until the thread says whether a device opened.

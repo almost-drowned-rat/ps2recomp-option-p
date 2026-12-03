@@ -224,6 +224,11 @@ void Gs::Qword(int path, u64 low, u64 high) {
     }
 }
 
+// PACKED vertices through WriteRegister, as before 1ff5a21 - the default again: P1's A/B on 62f099e at 1080p, RUNS=0,
+// straight to PushVertex together with value generations ran 14 % slower (either alone: as fast; cause not found
+// yet). PS2HOST_GS_PACKED_DIRECT=1: straight, to try.
+const bool kPackedViaWrite = std::getenv("PS2HOST_GS_PACKED_DIRECT") == nullptr;
+
 void Gs::Packed(u32 descriptor, u64 low, u64 high) {
     switch (descriptor) {
         case 0x0: WriteRegister(0x00, low & 0x7FF); break;
@@ -241,13 +246,25 @@ void Gs::Packed(u32 descriptor, u64 low, u64 high) {
             const u64 value = Bits(low, 0, 16) | u64(Bits(low, 32, 16)) << 16 |
                               u64(Bits(high, 4, 24)) << 32 | u64(Bits(high, 36, 8)) << 56;
             const bool adc = descriptor == 0xC || Bits(high, 47, 1);
-            WriteRegister(adc ? 0x0C : 0x04, value);
+            const u32 address = adc ? 0x0C : 0x04;      // (a vertex register: straight, as WriteRegister would)
+            if (kPackedViaWrite) {
+                WriteRegister(address, value);
+                break;
+            }
+            ++register_writes_[address];
+            PushVertex(address, value);
             break;
         }
         case 0x5: case 0xD: {                           // XYZ2 / XYZ3
             const u64 value = Bits(low, 0, 16) | u64(Bits(low, 32, 16)) << 16 | u64(u32(high)) << 32;
             const bool adc = descriptor == 0xD || Bits(high, 47, 1);
-            WriteRegister(adc ? 0x0D : 0x05, value);
+            const u32 address = adc ? 0x0D : 0x05;      // (a vertex register: straight, as WriteRegister would)
+            if (kPackedViaWrite) {
+                WriteRegister(address, value);
+                break;
+            }
+            ++register_writes_[address];
+            PushVertex(address, value);
             break;
         }
         case 0xA: WriteRegister(0x0A, u64(Bits(high, 36, 8)) << 56); break;  // FOG
@@ -261,13 +278,41 @@ void Gs::Packed(u32 descriptor, u64 low, u64 high) {
 
 void Gs::WriteRegister(u32 address, u64 value) {
     ++register_writes_[address & 0xFF];
+    // Anything but a vertex's registers (RGBAQ, ST, UV, XYZ2/3, XYZF2/3, FOG): another generation (DrawCall) - for
+    // the draw-state registers only where the value changes (P1's front-end note, 2026-12-03: as PCSX2 marks a draw
+    // changed only by a different value; God of War II writes PRIM, with a GIF tag's PRE, for every strip, the same
+    // each time). The rest - transfers, TEXFLUSH, SIGNAL / FINISH / LABEL, unknown ones - always.
+    if (address > 0x0D || !((1u << address) & 0x343Eu)) {
+        // PRIM, TEX0/CLAMP/TEX1/XYOFFSET x2, PRMODECONT, PRMODE, TEXCLUT, SCANMSK, MIPTBP1/2 x2, TEXA, FOGCOL,
+        // SCISSOR/ALPHA x2, DIMX, DTHE, COLCLAMP, TEST x2, PABE, FBA/FRAME/ZBUF x2. (Not TEX2: it writes into TEX0,
+        // whose value may have changed since - always a new generation.)
+        static constexpr u64 kCompared[2] = {
+            (1ull << 0x00) | (3ull << 0x06) | (3ull << 0x08) | (3ull << 0x14) | (0x1Full << 0x18) |
+                (1ull << 0x22) | (0xFull << 0x34) | (1ull << 0x3B) | (1ull << 0x3D),
+            (0xFull << (0x40 - 64)) | (0xFull << (0x44 - 64)) | (0xFFull << (0x48 - 64))};
+        const u32 a = address & 0x7F;
+        // PS2HOST_GS_GEN_ALWAYS=1 (A/B, 2026-12-03): every write another generation, as before 1382d86.
+        static const bool always = std::getenv("PS2HOST_GS_GEN_ALWAYS") != nullptr;
+        const bool compared = !always && address < 0x80 && ((kCompared[a >> 6] >> (a & 63)) & 1);
+        if (!compared || reg_value_[a] != value || !reg_value_known_[a]) {
+            FlushDraws();                           // (draws kept back see the registers as they were: on_draw_batch)
+            ++generation_;
+        }
+        if (compared) reg_value_[a] = value, reg_value_known_[a] = true;
+    }
     switch (address) {
         case 0x00: prim_ = value; queued_ = 0; strip_ = 0; break;
         case 0x01: rgbaq_ = value; rgba_source_ = g_dma_source; break;
         case 0x02: st_ = value; break;
         case 0x03: uv_ = value; break;
-        case 0x04: case 0x05: case 0x0C: case 0x0D: {
-            // A vertex: position from the register, the rest latched.
+        case 0x04: case 0x05: case 0x0C: case 0x0D: PushVertex(address, value); break;
+        default: WriteOther(address, value); break;
+    }
+}
+
+/* A vertex: position from XYZ(F)2/3, the rest latched (WriteRegister's, and Packed's straight - no generation step,
+   no second dispatch: 2026-12-03, the GS front end ~3 ms of God of War II's 1080p frame). */
+void Gs::PushVertex(u32 address, u64 value) {
             if (trace) xyz_source_ = dma_source_ ? dma_source_ : g_dma_source;
             const Context& c = Ctx();
             Vertex v;
@@ -296,8 +341,11 @@ void Gs::WriteRegister(u32 address, u64 value) {
             }
             queue_[queued_++] = v;
             Kick(address == 0x04 || address == 0x05);
-            break;
-        }
+}
+
+/* WriteRegister's other registers (all but PRIM, RGBAQ, ST, UV and the vertices'). */
+void Gs::WriteOther(u32 address, u64 value) {
+    switch (address) {
         case 0x06: case 0x07:
             ctx_[address - 0x06].tex0 = value;
             LoadClut(value);
@@ -365,6 +413,7 @@ void Gs::WriteRegister(u32 address, u64 value) {
             break;
         case 0x54: Transfer(value, 0); break;          // HWREG: 64 bits
         case 0x60: case 0x61: case 0x62:               // SIGNAL, FINISH, LABEL
+            Flush(kFlushEvent);                     // (FINISH: the guest takes the drawing as done)
             if (on_event) on_event(address, value);
             break;
         default: break;
@@ -427,7 +476,7 @@ void Gs::TransferBlock(const u8* data, u32 qwords) {
         }
         for (u32 i = 0; i < n && trx_active_;) {
             const u32 x = (dx + trx_x_) % 2048, y = (dy + trx_y_) % 2048;
-            const u32 run = std::min({n - i, w - trx_x_, 2048 - x});
+            const u32 run = std::min(std::min(n - i, w - trx_x_), 2048 - x);   // (not the initializer-list form: vif.cpp)
             memory.WriteRun(dbp, dbw, x, y, psm, pixels + i, run);
             i += run;
             trx_x_ += run;
@@ -435,6 +484,7 @@ void Gs::TransferBlock(const u8* data, u32 qwords) {
                 trx_x_ = 0;
                 if (++trx_y_ == h) {
                     trx_active_ = false;
+                    FlushDraws();                   // (draws kept back first: on_draw_batch)
                     if (on_transfer_done) on_transfer_done();
                 }
             }
@@ -470,6 +520,13 @@ u32 From16(u32 c, u64 texa) {
 
 }  // namespace
 
+u32 Gs::ClutSourceBlocks(u64 tex0) {
+    if (Bits(tex0, 55, 1)) return 8;                    // CSM2: a row of a CT16 buffer, anywhere CBW and COU say
+    const u32 psm = Bits(tex0, 20, 6), cpsm = Bits(tex0, 51, 4);
+    if (psm != PSMT8 && psm != PSMT8H) return 1;        // 8x2 entries: the first 64 (CT32) / 32 (CT16) bytes
+    return cpsm == PSMCT16 || cpsm == PSMCT16S ? 2 : 4;
+}
+
 void Gs::LoadClut(u64 tex0) {
     const u32 psm = Bits(tex0, 20, 6), cld = Bits(tex0, 61, 3);
     if (psm != PSMT8 && psm != PSMT4 && psm != PSMT8H && psm != PSMT4HL && psm != PSMT4HH) return;
@@ -477,13 +534,36 @@ void Gs::LoadClut(u64 tex0) {
     bool load = cld == 1 || cld == 2 || cld == 3;
     if (cld == 4) load = cbp != cbp0_;
     if (cld == 5) load = cbp != cbp1_;
+    // PS2HOST_GS_CLUT_LOG=<first primitive> (diagnosis): every TEX0 with a CLD, loaded or not (CLD 4/5 against
+    // CBP0/1 before this one), PS2HOST_GS_CLUT_LOG_MAX lines (2000) - God of War II's brown HUD under --gpu, a CLUT
+    // order the bridge's bookkeeping gets wrong? (2026-11-26; prim numbers as the bridge's [clutload] lines).
+    static const char* const gs_clut_log = std::getenv("PS2HOST_GS_CLUT_LOG");
+    if (gs_clut_log && cld) {
+        static const unsigned long long from = std::strtoull(gs_clut_log, nullptr, 10);
+        static const char* const max_text = std::getenv("PS2HOST_GS_CLUT_LOG_MAX");
+        static const long long max = max_text ? std::atoll(max_text) : 2000;
+        static long long lines = 0;
+        if (primitives() >= from && lines < max) {
+            ++lines;
+            std::fprintf(stderr, "[gsclut] prim %llu: psm %02X cbp %X cpsm %02X csa %u cld %u (cbp0 %X cbp1 %X) -> %s\n",
+                         (unsigned long long)primitives(), unsigned(psm), unsigned(cbp), unsigned(Bits(tex0, 51, 4)),
+                         unsigned(Bits(tex0, 56, 5)), unsigned(cld), unsigned(cbp0_), unsigned(cbp1_),
+                         load ? "load" : "kept");
+        }
+    }
     if (cld == 2 || cld == 4) cbp0_ = cbp;
     if (cld == 3 || cld == 5) cbp1_ = cbp;
     if (!load) return;
     Finish();                                   // the CLUT may have been drawn
     ++clut_loads_;
+    FlushDraws();                                   // (draws kept back first: on_draw_batch)
     if (on_clut_load && on_clut_load(tex0, texa_)) return;
-    if (on_memory) on_memory(cbp, cbp + 8, false);
+    // Only the blocks the load reads brought up to date (ClutSourceBlocks), not all 8: God of War II's glow CLUT at
+    // 3100 reads 0-3 (the EE's), 4-7 are a GPU target's - with 8 a wait for the GPU every picture, 5.6 ms in a fight
+    // (2026-11-26; the bridge ends the GPU's recording there instead: gpu_bridge.cpp LoadClut).
+    // PS2HOST_GPU_CLUT_ALL_BLOCKS=1: all 8, as before.
+    static const bool all_blocks = std::getenv("PS2HOST_GPU_CLUT_ALL_BLOCKS") != nullptr;
+    if (on_memory) on_memory(cbp, cbp + (all_blocks ? 8u : ClutSourceBlocks(tex0)), false);
     const bool eight = psm == PSMT8 || psm == PSMT8H;
     const u32 count = eight ? 256 : 16;
     // CSM2 (TEX0 bit 55): the CLUT is one row of a CT16 buffer, entry i at
@@ -623,9 +703,31 @@ namespace {
 // once a finished frame. The real frame rate - vertical blanks go on at 50/60 Hz when the game falls behind
 // (ZOE US 2026-11-12: "59.9 frames a second" while it ran visibly slow, GS thread at 100 %).
 std::atomic<u64> g_display_flips{0};
+// A game that never flips (God of War II: DISPFB 0x9088 for good, each picture drawn into it - P1's capture 2026-11-24
+// ended only by its 120-blank limit, the game's pictures a second read 0): a vertical blank with a draw into the
+// buffer shown since the one before, and no flip, is a picture too (NoteBlankForPictures). A double-buffered game draws
+// into the other buffer: nothing counted twice.
+std::atomic<bool> g_display_drawn{false};
 }  // namespace
 
 u64 DisplayFlips() { return g_display_flips.load(std::memory_order_relaxed); }
+
+void NoteBlankForPictures() {
+    static u64 seen = 0;
+    const bool drawn = g_display_drawn.exchange(false, std::memory_order_relaxed);
+    if (g_display_flips.load(std::memory_order_relaxed) == seen && drawn)
+        g_display_flips.fetch_add(1, std::memory_order_relaxed);
+    seen = g_display_flips.load(std::memory_order_relaxed);
+}
+
+void Gs::NoteDisplayDraw() const {
+    const u32 fbp = u32(Bits(Ctx().frame, 0, 9));
+    // Stored only when not yet set: a store a primitive kept the flag's cache line moving between the GS thread
+    // and the one that reads it (1.9 % of God of War II's GS thread, P1's --sample-gs, 2026-12-02).
+    if ((((pmode_ & 1) && fbp == (dispfb_[0] & 0x1FF)) || ((pmode_ & 2) && fbp == (dispfb_[1] & 0x1FF))) &&
+        !g_display_drawn.load(std::memory_order_relaxed))
+        g_display_drawn.store(true, std::memory_order_relaxed);
+}
 
 void Gs::SetPrivileged(u32 address, u64 value) {
     if ((address & 0xFFFF) == 0x0070 || (address & 0xFFFF) == 0x0090) {
@@ -651,11 +753,17 @@ void Gs::SetPrivileged(u32 address, u64 value) {
 
 void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) const {
     if (!on_memory) return;
+    const_cast<Gs*>(this)->FlushDraws();            // (draws kept back first: on_draw_batch)
     last_transfer = TouchSeen{bp, bw, psm, x, y, w, h, write};
     (void)x;
     // Whole rows of pages: buffers are laid out a page (8 KB, 32 blocks) at a
-    // time, rows of FBW pages, 32 to 128 pixels tall by format.
-    const u32 page_rows = (psm == PSMCT32 || psm == PSMCT24 || psm == PSMZ32 || psm == PSMZ24) ? 32
+    // time, rows of FBW pages, 32 to 128 pixels tall by format. 8H, 4HL and
+    // 4HH are CT32's pages (64x32): taken for 64 rows, a God of War II HUD
+    // texture (PSMT8H 256x128 at 0xD1C, in the Z buffer's top bytes) was
+    // reported as half its blocks, and under --gpu the GPU kept its rows
+    // 64-127 as they were - a black bar (P1/P, 2026-11-25).
+    const u32 page_rows = (psm == PSMCT32 || psm == PSMCT24 || psm == PSMZ32 || psm == PSMZ24 || psm == PSMT8H ||
+                           psm == PSMT4HL || psm == PSMT4HH) ? 32
                         : (psm == PSMT4) ? 128 : 64;
     const u32 pages_wide = std::max(1u, (psm == PSMT8 || psm == PSMT4) ? bw / 2 : bw);
     const u32 rows = (y + h + page_rows - 1) / page_rows;

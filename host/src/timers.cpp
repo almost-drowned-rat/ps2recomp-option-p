@@ -19,12 +19,16 @@
  * 0x10000000 (T0), 0x10000800 (T1), 0x10001000 (T2), 0x10001800 (T3).
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <mutex>
+#include <string>
 
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
+#include "ps2host/settings.h"
 
 namespace ps2host {
 
@@ -125,15 +129,45 @@ void Rebase(Timer& t, u64 now) {
 
 }  // namespace
 
+namespace {
+// -1: not yet read (the setting / PS2HOST_VIRTUAL_TIMER_FINE at the first timer read), else 0/1; SetVirtualTimerFine
+// sets it at any time, before or after that read.
+std::atomic<int> g_timer_fine{-1};
+}  // namespace
+
+bool VirtualTimerFine() {
+    int fine = g_timer_fine.load(std::memory_order_relaxed);
+    if (fine >= 0) return fine != 0;
+    const char* e = std::getenv("PS2HOST_VIRTUAL_TIMER_FINE");
+    const std::string v = e ? std::string(e) : Setting("virtual_timer_fine", "0");
+    int expected = -1;
+    g_timer_fine.compare_exchange_strong(expected, !v.empty() && v != "0" && v != "off" ? 1 : 0);
+    return g_timer_fine.load(std::memory_order_relaxed) != 0;
+}
+
+void SetVirtualTimerFine(bool on) { g_timer_fine.store(on ? 1 : 0, std::memory_order_relaxed); }
+
 void InstallTimers() {
     Memory& m = GuestMemory();
     for (u32 n = 0; n < 4; ++n) {
         const u32 base = kBases[n];
         m.OnRead(base, [n](u32, u64) {
+            // "virtual_timer_fine" (or PS2HOST_VIRTUAL_TIMER_FINE=1): under virtual time the count read where
+            // the slice under way has got to, not where its 1 ms began (VirtualSliceNs) - opt-in, as recorded
+            // sessions replay on the counts as they were.
+            u64 now = NowNs();
+            if (VirtualTimerFine() && VirtualClock()) {
+                // Never back: a requested delivery zeroes a slice's budget and gives it back later, the slice's
+                // spent iterations falling again - a read after it came out before the one before, and a game's
+                // 16-bit difference wrapped a whole period (God of War II: ~70,000 ticks a picture, P1 2026-11-26).
+                static u64 last = 0;
+                now = std::max(now + VirtualSliceNs(), last);
+                last = now;
+            }
             Timers& s = T();
             std::lock_guard<std::mutex> hold(s.lock);
             const Timer& t = s.t[n];
-            return u64(CountAt(t, Ticks(t, NowNs())));
+            return u64(CountAt(t, Ticks(t, now)));
         });
         m.OnWrite(base, [n](u32, u64 value) {
             Timers& s = T();

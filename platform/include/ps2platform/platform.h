@@ -75,6 +75,10 @@ std::uint64_t ProcessCpuNs();
 int ProcessCores();
 // The process held to the logical cores in `mask` (bit n: core n); false if not done.
 bool HoldToCores(std::uint64_t mask);
+// A hint for the calling thread: run on physical core `slot` (counted among those the process may use, modulo their
+// number), its first logical one - so that busy threads given different slots do not share a core's two logical ones
+// (SMT). A hint (Windows' ideal processor), not a hold; false where there is none (elsewhere, for now).
+bool PreferPhysicalCore(int slot);
 
 // ---- Files and the process.
 // The running executable's own path; its folder holds what belongs to it (the .pdb, an -sse4 build).
@@ -106,6 +110,18 @@ bool RestartSelf();
 [[noreturn]] void ExitNow(int code);
 // The local time, as std::localtime would give it, but safe across threads.
 std::tm LocalTime(std::time_t when);
+// UTC, as std::gmtime would give it, safe across threads.
+std::tm UtcTime(std::time_t when);
+// The console's clock: a PS2 keeps its real-time clock - and so its memory card files' times - in Japan's time
+// (UTC+9) and its time zone apart (GetOsdConfigParam); a game shows local time as the two together.
+inline std::tm ConsoleTime(std::time_t when) { return UtcTime(when + 9 * 3600); }
+// Local time's offset from UTC at `when`, in minutes, summer time in it.
+inline int UtcOffsetMinutes(std::time_t when) {
+    const std::tm local = LocalTime(when), utc = UtcTime(when);
+    int days = local.tm_yday - utc.tm_yday;
+    if (local.tm_year != utc.tm_year) days = local.tm_year > utc.tm_year ? 1 : -1;
+    return days * 1440 + (local.tm_hour - utc.tm_hour) * 60 + (local.tm_min - utc.tm_min);
+}
 
 // ---- Dialogs (the player's PC, before the window opens).
 // A message box with OK; `error` for the error icon, a warning's otherwise.
@@ -125,6 +141,9 @@ struct AudioOutput {
     std::atomic<int>* opened = nullptr;
     unsigned target_ms = 0;             // for the log line
     bool wave_only = false;             // PS2HOST_AUDIO_WAVEOUT
+    // Six channels (FL FR FC LFE BL BR) where the device has 5.1 or more and this is given: pulled instead of
+    // render (a game's matrix surround taken apart: ps2host/surround.h). Stereo devices: render, as ever.
+    void (*render_six)(void* user, float* out, unsigned frames) = nullptr;
 };
 void RunAudioOutput(const AudioOutput& output);
 

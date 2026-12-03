@@ -30,11 +30,56 @@
 
 namespace ps2host {
 bool OnVif1Worker();            // run.h's (not included here: its Stats would meet this file's)
+u64 GuestFrame();               // (run.h's too)
 }
 
 namespace ps2host {
 
 namespace {
+/* PS2HOST_VIF_WATCH=<hex VU1 quadword>[,...] (diagnosis): each UNPACK into VU1 data memory whose destination covers
+   one of them - its VIFcode and where the DMA read it, the range it writes, STCYCL, TOPS / BASE / OFFSET and, for
+   V4-32, the quadwords it brings - from frame PS2HOST_VIF_WATCH_FROM, PS2HOST_VIF_WATCH_MAX lines (default 200).
+   Where a VU1 program's matrix came from (God of War II's stretched objects, 2026-11-25). */
+struct VifWatch {
+    bool on = false;
+    std::vector<std::uint32_t> quads;
+    unsigned long long from = 0;
+    std::atomic<int> left{200};
+    VifWatch() {
+        const char* list = std::getenv("PS2HOST_VIF_WATCH");
+        if (!list) return;
+        for (const char* p = list; *p;) {
+            char* end = nullptr;
+            const unsigned long q = std::strtoul(p, &end, 16);
+            if (end == p) break;
+            quads.push_back(std::uint32_t(q) & 0x3FF);
+            p = *end == ',' ? end + 1 : end;
+        }
+        if (const char* f = std::getenv("PS2HOST_VIF_WATCH_FROM")) from = std::strtoull(f, nullptr, 10);
+        if (const char* m = std::getenv("PS2HOST_VIF_WATCH_MAX")) left = std::atoi(m);
+        on = !quads.empty();
+    }
+    // The UNPACK being watched, dumped from VU1 memory when its data is all in (WatchDone): the worker has the
+    // words copied at the transfer's start, and the guest's buffer may hold the next frame's by then.
+    bool armed = false;
+    std::uint32_t first = 0, last = 0;
+    std::uint32_t source = 0;       // where the DMA read its first data word (a REF tag's ADDR: the data itself)
+};
+VifWatch g_vif_watch;
+
+void WatchDone(Vu* vu) {
+    if (!g_vif_watch.armed || !vu) return;
+    g_vif_watch.armed = false;
+    std::fprintf(stderr, "[vifwatch]   data from %08X\n", unsigned(g_vif_watch.source));
+    for (std::uint32_t a = g_vif_watch.first, j = 0; j < 8 && a <= g_vif_watch.last; ++a, ++j) {
+        const std::uint32_t* q = vu->Quad(a & 0x3FF);
+        float f[4];
+        std::memcpy(f, q, 16);
+        std::fprintf(stderr, "[vifwatch]   %03X %08X %08X %08X %08X  (%g %g %g %g)\n", unsigned(a & 0x3FF),
+                     unsigned(q[0]), unsigned(q[1]), unsigned(q[2]), unsigned(q[3]), f[0], f[1], f[2], f[3]);
+    }
+}
+
 // Words of data an UNPACK of `num` elements in `format` reads, with STCYCL's CL and WL as UNPACK takes them.
 std::uint32_t UnpackDataWords(std::uint32_t format, std::uint32_t num, std::uint32_t cl, std::uint32_t wl) {
     const std::uint32_t vl = format & 3, vn = (format >> 2) & 3;
@@ -203,8 +248,12 @@ namespace {
 struct VifStats {
     bool on = std::getenv("PS2HOST_VIF_STATS") != nullptr;
     std::atomic<unsigned long long> words[16][2][4][2][2] = {};
+    // UnpackRun's calls, the elements its widened runs stored (V4-16 / V4-8 / V2-16), and by WL against CL
+    std::atomic<unsigned long long> calls{0}, widened{0}, wl_less{0}, wl_equal{0};
     void Print() {
         if (!on) return;
+        std::fprintf(stderr, "[vif stats] UnpackRun calls %llu (WL < CL %llu, WL = CL %llu), elements widened in runs %llu\n",
+                     calls.load(), wl_less.load(), wl_equal.load(), widened.load());
         std::fprintf(stderr, "[vif stats] UNPACK words by format (vn<<2|vl), masked, STMOD, WL>CL, part-read pending:\n");
         for (int f = 0; f < 16; ++f)
             for (int m = 0; m < 2; ++m)
@@ -229,9 +278,12 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
     Unpack& u = unpack_;
     const std::uint32_t vl = u.format & 3, vn = (u.format >> 2) & 3;
     const std::uint32_t size = (vn == 3 && vl == 3) ? 2 : (vn + 1) * (4u >> vl);
-    if (VifStats& st = Stats(); st.on)
+    if (VifStats& st = Stats(); st.on) {
         st.words[u.format & 15][u.masked ? 1 : 0][mode & 3][Wl() > Cl() ? 1 : 0][u.bytes.empty() ? 0 : 1].fetch_add(
             count, std::memory_order_relaxed);
+        st.calls.fetch_add(1, std::memory_order_relaxed);
+        (Wl() < Cl() ? st.wl_less : st.wl_equal).fetch_add(Wl() <= Cl() ? 1 : 0, std::memory_order_relaxed);
+    }
     // A V3-32 quadword from the last run waiting for its w: this run's first word (the next element's x).
     if (u.w_pending && u.format == 0x8 && u.bytes.empty() && count) V3Resolve(words[0]);
     // The usual case, in one loop: unmasked, no addition (STMOD 0), CL >= WL
@@ -241,7 +293,11 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
     // PS2HOST_VIF_SLOW=1: every element the general way (Element, WriteElement) - the fast paths below checked
     // against it on a game's own data (diagnosis only).
     static const bool slow = std::getenv("PS2HOST_VIF_SLOW") != nullptr;
-    if (!slow && u.bytes.empty() && size % 4 == 0 && !u.masked && mode == 0 && vu &&
+    // STMOD 1 (offset: ROW added to every field) too, but for V3-32 (its w may come later, unadded as WriteElement
+    // has it) - God of War II's V4-16 / V2-16 / V2-32 with it, 68 M words to its first fight (PS2HOST_VIF_STATS,
+    // P1 2026-11-26), went an element at a time.
+    const bool offset = mode == 1 && u.format != 0x8;
+    if (!slow && u.bytes.empty() && size % 4 == 0 && !u.masked && (mode == 0 || offset) && vu &&
         Wl() <= Cl() && (u.format == 0xC || u.format == 0x8 || u.format == 0x4 ||
                                            u.format == 0x0 || u.format == 0xD || u.format == 0x5 ||
                                            u.format == 0xE)) {
@@ -257,10 +313,12 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
         // V4-32 writing every quadword it passes (WL = CL): the words as they
         // are into consecutive quadwords - a run at a time, up to the end of
         // data memory (the vertices the game sends, most of an UNPACK's data).
-        if (u.format == 0xC && wl == cl) {
+        if (u.format == 0xC && wl == cl && !offset) {
             while (count - used >= 4 && k < u.num) {
                 const std::uint32_t at = u.address + k;
-                const std::uint32_t n = std::min({(count - used) / 4, u.num - k, vu->QuadsToEnd(at)});
+                // (nested std::min: the initializer-list form went out of line to the STL's vectorised minmax_element
+                //  dispatch every run - 11 % of God of War II's VIF1 worker, P1's --sample-vif1 2026-11-27)
+                const std::uint32_t n = std::min(std::min((count - used) / 4, u.num - k), vu->QuadsToEnd(at));
                 std::memcpy(vu->Quad(at), words + used, std::size_t(n) * 16);
                 used += 4 * n;
                 k += n;
@@ -268,6 +326,81 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
             in_cycle = k % wl;
             base = u.address + (k / wl) * cl;
         }
+#if PS2RT_VU_SSE41
+        // V4-16, V4-8, V2-16 writing every quadword (WL = CL): a run of elements into consecutive quadwords, each
+        // widened in one instruction (pmovsx / pmovzx) and ROW added under STMOD 1 - V4-16 alone is a third of God
+        // of War II's UNPACK words, and UnpackRun's element loop 6.5 % of its VIF1 worker (P1, 2026-11-26).
+        // WL < CL too (skipping): the WL elements of a cycle are consecutive quadwords, then CL - WL skipped.
+        if (u.format == 0xD || u.format == 0xE || u.format == 0x5) {
+            const __m128i add = offset ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(row)) : _mm_setzero_si128();
+            const std::uint32_t k0 = k;
+            // The elements the words hold, worked out once (a division a cycle under WL < CL was the loop's
+            // hottest line: P1's 120-Hz --sample-vif1, 2026-11-27).
+            std::uint32_t avail = (count - used) / per;
+            const auto element = [&](const std::uint32_t* w, std::uint32_t i) {
+                __m128i v;
+                if (u.format == 0xD) {                                              // V4-16
+                    const __m128i h = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + 2 * i));
+                    v = zero_extend ? _mm_cvtepu16_epi32(h) : _mm_cvtepi16_epi32(h);
+                } else if (u.format == 0xE) {                                       // V4-8
+                    const __m128i b8 = _mm_cvtsi32_si128(int(w[i]));
+                    v = zero_extend ? _mm_cvtepu8_epi32(b8) : _mm_cvtepi8_epi32(b8);
+                } else {                                                            // V2-16: x y x y
+                    const __m128i h = _mm_cvtsi32_si128(int(w[i]));
+                    v = zero_extend ? _mm_cvtepu16_epi32(h) : _mm_cvtepi16_epi32(h);
+                    v = _mm_shuffle_epi32(v, _MM_SHUFFLE(1, 0, 1, 0));
+                }
+                return _mm_add_epi32(v, add);
+            };
+            // WL < CL with all the elements left landing before data memory's end: one loop over them, stepping
+            // over the skipped quadwords - the run-at-a-time loop below took a run per cycle (WL elements, often
+            // one or two) with its bounds worked out each time, ~40 % of UnpackRun's time (P1's 120-Hz
+            // --sample-vif1 on fdca409, 2026-12-01).
+            if (wl < cl && avail && k < u.num) {
+                const std::uint32_t m = std::min(avail, u.num - k);
+                const std::uint32_t last = in_cycle + m - 1;
+                if ((last / wl) * cl + last % wl + 1 <= vu->QuadsToEnd(base)) {
+                    __m128i* q = reinterpret_cast<__m128i*>(vu->Quad(base));
+                    const std::uint32_t* w = words + used;
+                    std::uint32_t at = in_cycle, slot = in_cycle;
+                    for (std::uint32_t i = 0; i < m; ++i) {
+                        _mm_storeu_si128(q + at, element(w, i));
+                        ++at;
+                        if (++slot == wl) {
+                            slot = 0;
+                            at += cl - wl;
+                        }
+                    }
+                    used += per * m;
+                    k += m;
+                    avail -= m;
+                    base += ((in_cycle + m) / wl) * cl;
+                    in_cycle = (in_cycle + m) % wl;
+                }
+            }
+            while (avail && k < u.num) {
+                const std::uint32_t at = base + in_cycle;
+                const std::uint32_t cycle_left = wl == cl ? ~0u : wl - in_cycle;
+                const std::uint32_t n = std::min(std::min(avail, u.num - k),
+                                                 std::min(cycle_left, vu->QuadsToEnd(at)));
+                avail -= n;
+                __m128i* q = reinterpret_cast<__m128i*>(vu->Quad(at));
+                const std::uint32_t* w = words + used;
+                for (std::uint32_t i = 0; i < n; ++i) _mm_storeu_si128(q + i, element(w, i));
+                used += per * n;
+                k += n;
+                in_cycle += n;
+                if (wl == cl) {
+                    in_cycle = k % wl;
+                    base = u.address + (k / wl) * cl;
+                } else if (in_cycle == wl) {
+                    in_cycle = 0;
+                    base += cl;
+                }
+            }
+            if (VifStats& st = Stats(); st.on) st.widened.fetch_add(k - k0, std::memory_order_relaxed);
+        }
+#endif
         while (count - used >= per && k < u.num) {
             std::uint32_t* q = vu->Quad(base + in_cycle);
             const std::uint32_t* w = words + used;
@@ -297,6 +430,8 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
                     q[0] = byte(w[0]); q[1] = byte(w[0] >> 8); q[2] = byte(w[0] >> 16); q[3] = byte(w[0] >> 24);
                     break;
             }
+            if (offset)
+                for (int f = 0; f < 4; ++f) q[f] += row[f];
             used += per;
             ++k;
             if (++in_cycle == wl) {
@@ -357,6 +492,53 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
             count -= used;
         }
     }
+    // V3-8 (3 bytes an element) in the usual case - unmasked, STMOD 0, CL >= WL: four elements a time (three
+    // words), w the next element's x as with V3-16 (past this run the next run's first byte, w_pending, or 0 at the
+    // unpack's end); the rest the byte way below. 7 % of God of War II's UNPACK words to its first fight, every one
+    // a byte at a time through the byte buffer (PS2HOST_VIF_STATS, P1 2026-11-26).
+    if (!slow && u.format == 0xA && !u.masked && mode == 0 && vu && Wl() <= Cl()) {
+        while (!u.bytes.empty() && count) {         // a part-read element's bytes first
+            UnpackData(*words++);
+            --count;
+        }
+        if (u.bytes.empty()) {
+            const std::uint32_t wl = Wl(), cl = Cl();
+            std::uint32_t k = u.written, in_cycle = k % wl, base = u.address + (k / wl) * cl, used = 0;
+            const bool zero_extend = u.unsigned_;
+            auto byte = [zero_extend](std::uint32_t b) {
+                return zero_extend ? (b & 0xFF) : std::uint32_t(std::int32_t(std::int8_t(std::uint8_t(b))));
+            };
+            auto store = [&](std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t w) {
+                std::uint32_t* q = vu->Quad(base + in_cycle);
+                q[0] = x; q[1] = y; q[2] = z; q[3] = w;
+                u.last_address = base + in_cycle;
+                ++k;
+                if (++in_cycle == wl) {
+                    in_cycle = 0;
+                    base += cl;
+                }
+            };
+            if (count >= 3 && k + 4 <= u.num && u.w_pending) V3Resolve(byte(words[0]));
+            while (count - used >= 3 && k + 4 <= u.num) {
+                const std::uint32_t* w = words + used;
+                std::uint32_t b[12];
+                for (int i = 0; i < 12; ++i) b[i] = byte(w[i / 4] >> (8 * (i % 4)));
+                store(b[0], b[1], b[2], b[3]);
+                store(b[3], b[4], b[5], b[6]);
+                store(b[6], b[7], b[8], b[9]);
+                used += 3;
+                if (count - used >= 1) {
+                    store(b[9], b[10], b[11], byte(w[3]));
+                } else {
+                    store(b[9], b[10], b[11], 0);   // the next component not here yet: the next run's first, or 0
+                    if (k < u.num) { u.w_pending = true; u.w_address = u.last_address; }
+                }
+            }
+            u.written = k;
+            words += used;
+            count -= used;
+        }
+    }
     // Elements of whole words, none part-read: straight from the words (the
     // bytes are the same; the byte buffer would hold just these).
     if (u.bytes.empty() && size % 4 == 0) {
@@ -387,6 +569,10 @@ void VifStream::Start(std::uint32_t pc) {
     }
     itop = itops;
     if (!vu) return;
+    if (g_vif_watch.on && vu->data.size() == 16384 && GuestFrame() >= g_vif_watch.from &&
+        g_vif_watch.left.fetch_sub(1) > 0)
+        std::fprintf(stderr, "[vifwatch] start pc %04X top %03X itop %03X tops %03X dbf %u\n", unsigned(pc),
+                     unsigned(top & 0x3FF), unsigned(itop & 0x3FF), unsigned(tops & 0x3FF), unsigned(dbf));
     vu->top = top;
     vu->itop = itop;
     vu->Run(pc);
@@ -405,8 +591,10 @@ void VifStream::Words(const std::uint32_t* words, std::uint32_t count, std::uint
             data_words_ += run;
             data_index_ += run;
             g_dma_source = from + 4 * i;
+            if (g_vif_watch.armed && !g_vif_watch.source) g_vif_watch.source = g_dma_source;
             UnpackRun(words + i, run);
             i += run;
+            if (!pending_ && g_vif_watch.armed) WatchDone(vu);
             if (!pending_ && interrupt_after_) Stall();
             continue;
         }
@@ -449,13 +637,14 @@ bool NoStall() {
 void VifStream::Stall() {
     interrupt_after_ = false;
     stat_flags_ |= kStatVis | kStatInt;
-    if (NoStall()) {
-        stat_flags_ &= ~kStatVis;
-    } else {
-        stalled_ = true;
+    // (PS2HOST_VIF_NO_STALL: told all the same, the first time - what a stall would have waited at.)
+    if (NoStall()) stat_flags_ &= ~kStatVis;
+    else stalled_ = true;
+    {
         if (stalls_++ == 0) {
-            std::fprintf(stderr, "[vif] VIF%d stalled by a VIFcode's interrupt bit (0x%08X) - goes on at FBRST.STC\n",
-                         register_base == 0x10003C00u ? 1 : 0, unsigned(code_));
+            std::fprintf(stderr, "[vif] VIF%d %s by a VIFcode's interrupt bit (0x%08X)%s\n",
+                         register_base == 0x10003C00u ? 1 : 0, NoStall() ? "would stall (PS2HOST_VIF_NO_STALL)" : "stalled",
+                         unsigned(code_), NoStall() ? "" : " - goes on at FBRST.STC");
             // The codes before it, oldest first, with where they came from: a code read out of data (a stream
             // out of step) shows as an unknown command after an UNPACK / DIRECT whose size was wrong.
             std::string recent;
@@ -474,9 +663,51 @@ void VifStream::Stall() {
                          unsigned(last_from), RecentDmaTags(last_from, 0x400).c_str());
             std::fprintf(stderr, "[dma trace] the last tags walked in PS2HOST_DMA_TRACE's range:%s\n",
                          RangedDmaTags(40).c_str());
+            // Guest memory around the code as it is now (God of War II's one stall, 2026-11-27: a NOP with the
+            // bit at 0x01F7FFF8, a REF of 0xCC3 quadwords from 0x01F7FE40 - what lies before and after it).
+            // The DMAC as it is now: D_CTRL (MFD in bits 2-3), the MFIFO ring (D_RBOR, D_RBSR), the scratchpad's
+            // channels' (fromSPR 0x1000D000, toSPR 0x1000D400) MADR / QWC - is the 64 KB below 0x01F80000 a ring?
+            {
+                auto reg = [](std::uint32_t a) {
+                    const std::uint32_t* w = reinterpret_cast<const std::uint32_t*>(GuestMemory().Translate(a, 4));
+                    return w ? *w : 0u;
+                };
+                std::fprintf(stderr, "[vif]   DMAC now: D_CTRL %08X D_RBOR %08X D_RBSR %08X; fromSPR CHCR %08X MADR %08X "
+                             "QWC %08X; toSPR CHCR %08X MADR %08X QWC %08X; VIF1 CHCR %08X MADR %08X TADR %08X\n",
+                             unsigned(reg(0x1000E000u)), unsigned(reg(0x1000E040u)), unsigned(reg(0x1000E050u)),
+                             unsigned(reg(0x1000D000u)), unsigned(reg(0x1000D010u)), unsigned(reg(0x1000D020u)),
+                             unsigned(reg(0x1000D400u)), unsigned(reg(0x1000D410u)), unsigned(reg(0x1000D420u)),
+                             unsigned(reg(0x10009000u)), unsigned(reg(0x10009010u)), unsigned(reg(0x10009030u)));
+            }
+            // ...and where the codes before it began (the oldest of them, a few quadwords back: the tag that sent
+            // them, as memory has it now - against the tag as the chain was walked, above: written after the
+            // transfer started?).
+            const std::uint32_t first_from = recent_from_[recent_at_ & 7] ? recent_from_[recent_at_ & 7] : last_from;
+            for (std::uint32_t row = (first_from & ~0xFu) - 0x40u; row < (first_from & ~0xFu) + 0x20u; row += 0x10u) {
+                const std::uint32_t* w =
+                    reinterpret_cast<const std::uint32_t*>(GuestMemory().Translate(row, 16));
+                if (!w) break;
+                std::fprintf(stderr, "[vif]   %08X: %08X %08X %08X %08X (where its codes began)\n", unsigned(row),
+                             unsigned(w[0]), unsigned(w[1]), unsigned(w[2]), unsigned(w[3]));
+            }
+            for (std::uint32_t row = (last_from & ~0xFu) - 0x40u; row < (last_from & ~0xFu) + 0x50u; row += 0x10u) {
+                const std::uint32_t* w =
+                    reinterpret_cast<const std::uint32_t*>(GuestMemory().Translate(row, 16));
+                if (!w) break;
+                std::fprintf(stderr, "[vif]   %08X: %08X %08X %08X %08X\n", unsigned(row), unsigned(w[0]),
+                             unsigned(w[1]), unsigned(w[2]), unsigned(w[3]));
+            }
         }
     }
     if (on_interrupt) on_interrupt();
+}
+
+void VifStream::SetErr(std::uint32_t err) {
+    static int told = 0;
+    if (told++ < 4)
+        std::fprintf(stderr, "[vif] VIF%d_ERR = 0x%X (MII %s)\n", register_base == 0x10003C00u ? 1 : 0, unsigned(err),
+                     (err & 1) ? "on: interrupt bits ignored" : "off");
+    mask_interrupt_ = (err & 1) != 0;
 }
 
 void VifStream::Continue() {
@@ -561,7 +792,11 @@ void VifStream::Word(std::uint32_t word) {
                     }
                 }
                 break;
-            case Data::Unpack: UnpackData(word); break;
+            case Data::Unpack:
+                if (g_vif_watch.armed && !g_vif_watch.source) g_vif_watch.source = g_dma_source;
+                UnpackData(word);
+                if (!pending_ && g_vif_watch.armed) WatchDone(vu);
+                break;
             case Data::Mask: mask = word; break;
             case Data::Row: row[index & 3] = word; break;
             case Data::Col: col[index & 3] = word; break;
@@ -600,7 +835,7 @@ void VifStream::Word(std::uint32_t word) {
     const std::uint32_t num = (word >> 16) & 0xFF;
     const std::uint32_t immediate = word & 0xFFFF;
     // The interrupt bit: once the command (and its data) is done (Stall). MARK's raises INT without a stall.
-    interrupt_after_ = (word & 0x80000000u) != 0 && command != 0x07;
+    interrupt_after_ = (word & 0x80000000u) != 0 && command != 0x07 && !mask_interrupt_;
     if (command >= 0x60) {
         Unpack& u = unpack_;
         u.format = command & 0xF;
@@ -613,6 +848,27 @@ void VifStream::Word(std::uint32_t word) {
         u.bytes.clear();
         u.w_pending = false;
         pending_ = UnpackWords(command & 0xF, u.num);
+        if (g_vif_watch.on && vu && vu->data.size() == 16384) {
+            // PS2HOST_VIF_WATCH: an UNPACK into VU1 data memory covering a watched quadword.
+            const std::uint32_t cl = Cl(), wl = Wl() ? Wl() : 1;
+            const std::uint32_t last = wl <= cl ? u.address + ((u.num - 1) / wl) * cl + (u.num - 1) % wl
+                                                : u.address + u.num - 1;
+            const u64 frame = GuestFrame();
+            bool hit = false;
+            for (std::uint32_t q : g_vif_watch.quads)
+                for (std::uint32_t a = u.address; a <= last && !hit; ++a) hit = (a & 0x3FF) == q;
+            if (hit && frame >= g_vif_watch.from && g_vif_watch.left.fetch_sub(1) > 0) {
+                std::fprintf(stderr, "[vifwatch] frame %llu code %08X@%08X fmt %X%s num %u -> %03X..%03X CL %u WL %u "
+                             "tops %03X base %03X offset %03X dbf %u\n", (unsigned long long)frame, unsigned(word),
+                             unsigned(g_dma_source), unsigned(u.format), u.masked ? " masked" : "", unsigned(u.num),
+                             unsigned(u.address & 0x3FF), unsigned(last & 0x3FF), unsigned(cl), unsigned(Wl()),
+                             unsigned(tops), unsigned(base), unsigned(offset), unsigned(dbf));
+                g_vif_watch.armed = true;           // what it wrote, once its data is in (WatchDone)
+                g_vif_watch.first = u.address;
+                g_vif_watch.last = last;
+                g_vif_watch.source = 0;
+            }
+        }
         data_ = Data::Unpack;
         UnpackFill();
         if (!pending_ && interrupt_after_) Stall();
@@ -686,6 +942,19 @@ std::string VifStream::Summary() const {
         for (const auto& [pc, n] : vu->starts()) {
             char text[32];
             std::snprintf(text, sizeof text, " 0x%X x%llu", unsigned(pc), static_cast<unsigned long long>(n));
+            out += text;
+        }
+        // Where the interpreter took over, the 8 that ran the most pairs.
+        const std::vector<std::uint64_t>& from = vu->interpreted_from();
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> top;
+        for (std::size_t i = 0; i < from.size(); ++i)
+            if (from[i]) top.push_back({from[i], std::uint32_t(i * 8)});
+        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        if (!top.empty()) out += "; interpreted from";
+        for (std::size_t i = 0; i < top.size() && i < 8; ++i) {
+            char text[48];
+            std::snprintf(text, sizeof text, " 0x%X x%llu", unsigned(top[i].second),
+                          static_cast<unsigned long long>(top[i].first));
             out += text;
         }
     }

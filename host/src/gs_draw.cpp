@@ -30,7 +30,9 @@
 #include <thread>
 
 #include "ps2host/gs.h"
+#include "ps2host/gs_aa1.h"
 #include "ps2host/profile.h"
+#include "ps2rt/fp_mode.h"          // (ps2rt::Ticks: Gs::stats)
 
 namespace ps2host {
 namespace gs {
@@ -296,6 +298,17 @@ u32 Gs::FramePixel(u32 fbp, u32 fbw, u32 psm, u32 x, u32 y) const {
 
 void Gs::Finish() const { const_cast<Gs*>(this)->FinishJobs(); }
 
+void Gs::FlushDraws() {
+    if (batch_calls_.empty()) return;
+    for (DrawCall& call : batch_calls_)
+        call.vertices = batch_vertices_.data() + reinterpret_cast<std::uintptr_t>(call.vertices);
+    const u64 began = stats ? ps2rt::Ticks() : 0;
+    on_draw_batch(batch_calls_.data(), batch_calls_.size());
+    if (stats) stats_batch_ticks += ps2rt::Ticks() - began, ++stats_batches;
+    batch_calls_.clear();
+    batch_vertices_.clear();
+}
+
 void Gs::Draw() {
     // Timed only when it rasterises: under --gpu the bridge times itself, and
     // a timer per primitive is a measurable share of a race.
@@ -312,9 +325,32 @@ void Gs::Draw() {
     if (rasterize) Prepare();
     else setup_stale_ = true;
 #endif
+    // Kept for on_draw_batch (gs.h): appended while the generation, PRIM and context are the batch's.
+    if (batch_draws && on_draw_batch && !rasterize && !trace) {
+        const u64 prim = Prim();
+        const Context* context = &Ctx();
+        if (!batch_calls_.empty() &&
+            (generation_ != batch_generation_ || prim != batch_prim_ || context != batch_context_ ||
+             batch_vertices_.size() + queued_ > 8192))
+            FlushDraws();
+        if (batch_calls_.empty()) {
+            batch_generation_ = generation_;
+            batch_prim_ = prim;
+            batch_context_ = context;
+            NoteDisplayDraw();                  // (the same for every draw of the batch: its context's FRAME)
+        }
+        // (The vertices' offset in .vertices until FlushDraws points it into batch_vertices_.)
+        batch_calls_.push_back(DrawCall{prim, context, texa_,
+                                        reinterpret_cast<const Vertex*>(std::uintptr_t(batch_vertices_.size())),
+                                        queued_, fogcol_, (pabe_ & 1) != 0, (colclamp_ & 1) != 0, generation_});
+        batch_vertices_.insert(batch_vertices_.end(), queue_, queue_ + queued_);
+        return;
+    }
+    NoteDisplayDraw();                          // a game that never flips: its pictures (NoteBlankForPictures)
     if (on_draw) {
         Finish();                               // the second renderer reads local memory as of now
-        on_draw(DrawCall{Prim(), &Ctx(), texa_, queue_, queued_, fogcol_, (pabe_ & 1) != 0});
+        on_draw(DrawCall{Prim(), &Ctx(), texa_, queue_, queued_, fogcol_, (pabe_ & 1) != 0, (colclamp_ & 1) != 0,
+                         generation_});
     }
     if (trace) {
         const Context& c = Ctx();
@@ -482,16 +518,15 @@ void Gs::DrawTriangle(const Job& job, int band, int bands) {
         return gx > 0 || (gx == 0 && gy > 0);
     };
     const bool tl0 = top_left(bx, by, cx, cy), tl1 = top_left(cx, cy, ax, ay), tl2 = top_left(ax, ay, bx, by);
-    for (int y = miny; y <= maxy; ++y) {
-        if (!Owned(y, band, bands)) continue;
-        for (int x = minx; x <= maxx; ++x) {
-            const double px = x, py = y;
+    // A pixel (x, y) with the attributes at (px, py) - its centre, or an AA1 edge pixel's point on the edge.
+    const auto shade = [&](int x, int y, double px, double py, int cov) {
             const double e0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) * sign;
             const double e1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) * sign;
-            const double e2 = ((ax - px) * (by - py) - (ay - py) * (bx - px)) * sign;
-            if (e0 < 0 || e1 < 0 || e2 < 0) continue;
-            if ((e0 == 0 && !tl0) || (e1 == 0 && !tl1) || (e2 == 0 && !tl2)) continue;
-            const float w0 = float(e0 * sign / area), w1 = float(e1 * sign / area);
+            float w0 = float(e0 * sign / area), w1 = float(e1 * sign / area);
+            if (cov >= 0) {             // on the edge, rounding aside: kept inside (inside pixels as ever)
+                w0 = std::clamp(w0, 0.0f, 1.0f);
+                w1 = std::clamp(w1, 0.0f, 1.0f - w0);
+            }
             const float w2 = 1.0f - w0 - w1;
             const Vertex& last = c;
             u8 r = last.r, g = last.g, bl = last.b, al = last.a;
@@ -507,16 +542,36 @@ void Gs::DrawTriangle(const Job& job, int band, int bands) {
             const u32 z = u32(std::clamp(double(a.z) + double(w1) * (double(b.z) - double(a.z)) +
                                          double(w2) * (double(c.z) - double(a.z)), 0.0, 4294967295.0));
             if (fst) {
-                Plot(st, x, y, z, r, g, bl, al, w0 * ua + w1 * ub + w2 * uc, w0 * va + w1 * vb + w2 * vc, tme, fog);
+                Plot(st, x, y, z, r, g, bl, al, w0 * ua + w1 * ub + w2 * uc, w0 * va + w1 * vb + w2 * vc, tme, fog,
+                     1.0f, cov);
             } else {
                 const float s = w0 * a.s + w1 * b.s + w2 * c.s, t = w0 * a.t + w1 * b.t + w2 * c.t;
                 const float q = w0 * a.q + w1 * b.q + w2 * c.q;
                 const float qq = q != 0.0f ? q : 1.0f;
-                Plot(st, x, y, z, r, g, bl, al, s / qq * float(tw), t / qq * float(th), tme, fog, qq);
+                Plot(st, x, y, z, r, g, bl, al, s / qq * float(tw), t / qq * float(th), tme, fog, qq, cov);
             }
+    };
+    for (int y = miny; y <= maxy; ++y) {
+        if (!Owned(y, band, bands)) continue;
+        for (int x = minx; x <= maxx; ++x) {
+            const double px = x, py = y;
+            const double e0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) * sign;
+            const double e1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) * sign;
+            const double e2 = ((ax - px) * (by - py) - (ay - py) * (bx - px)) * sign;
+            if (e0 < 0 || e1 < 0 || e2 < 0) continue;
+            if ((e0 == 0 && !tl0) || (e1 == 0 && !tl1) || (e2 == 0 && !tl2)) continue;
+            shade(x, y, px, py, -1);
         }
     }
+    // AA1 (PRIM bit 7): after the inside, the pixels along each edge, their coverage as alpha (Plot; gs_aa1.h).
+    if (st.aa1) {
+        const float vx[3] = {a.x, b.x, c.x}, vy[3] = {a.y, b.y, c.y};
+        AaTriangleEdges(vx, vy, st.sx0, st.sy0, st.sx1, st.sy1, [&](int x, int y, double px, double py, int cov) {
+            if (Owned(y, band, bands)) shade(x, y, px, py, cov);
+        });
+    }
 }
+
 
 void Gs::DrawLine(const Job& job, int band, int bands) {
     const Setup& st = job.s;
@@ -591,6 +646,8 @@ void Gs::Prepare() {
     s.fpsm = Bits(c.frame, 24, 6);
     s.fbmsk = u32(c.frame >> 32);
     s.abe = Bits(prim, 6, 1) != 0;
+    // AA1 (PRIM bit 7) counts for lines and triangles only (as PCSX2's software GS); drawn so for triangles.
+    s.aa1 = Bits(prim, 7, 1) != 0 && (Bits(prim, 0, 3) >= 3 && Bits(prim, 0, 3) <= 5);
     s.pabe = Bits(pabe_, 0, 1) != 0;
     s.colclamp = Bits(colclamp_, 0, 1) != 0;
     s.fba = Bits(c.fba, 0, 1) != 0;
@@ -689,7 +746,7 @@ u32 Gs::TexelAt(const Setup& s, int iu, int iv, int n) const {
 }
 
 void Gs::Plot(const Setup& st, int x, int y, u32 z, u8 r, u8 g, u8 b, u8 a, float u, float v, bool textured,
-              u8 fog, float q) {
+              u8 fog, float q, int cov) {
     // Scissor.
     if (x < st.sx0 || x > st.sx1 || y < st.sy0 || y > st.sy1 || x < 0 || y < 0) return;
     u32 cr = r, cg = g, cb = b, ca = a;
@@ -720,6 +777,13 @@ void Gs::Plot(const Setup& st, int x, int y, u32 z, u8 r, u8 g, u8 b, u8 a, floa
         cr = (fog * cr + (255 - fog) * st.fcr) >> 8;
         cg = (fog * cg + (255 - fog) * st.fcg) >> 8;
         cb = (fog * cb + (255 - fog) * st.fcb) >> 8;
+    }
+    // AA1: the alpha the coverage - an edge pixel's own (0-127), 0x80 inside. Without ABE every pixel's alpha so;
+    // with ABE only where the alpha is 0x80 (1.0) - as PCSX2's software GS, which matches the PS2 there (God of War
+    // II's button icons: outlines under a pixel wide, 2026-11-26). Blended either way; edge pixels write no depth.
+    if (st.aa1) {
+        const u32 coverage = cov >= 0 ? u32(cov) : 0x80u;
+        if (!st.abe || ca == 0x80) ca = coverage;
     }
     // Alpha test.
     bool write_rgb = true, write_alpha = true, write_z = true;
@@ -769,12 +833,12 @@ void Gs::Plot(const Setup& st, int x, int y, u32 z, u8 r, u8 g, u8 b, u8 a, floa
     } else {
         write_z = false;
     }
-    if (st.zmsk) write_z = false;
+    if (st.zmsk || cov >= 0) write_z = false;
     // Blending.
     u32 dest = memory.Read(fbp, fbw, u32(x), u32(y), fpsm);
     if (fpsm == PSMCT16 || fpsm == PSMCT16S) dest = From16(dest, 0x80ull << 32);
     if (fpsm == PSMCT24) dest |= 0x80u << 24;
-    const bool blend = st.abe && !(st.pabe && !(ca & 0x80));
+    const bool blend = (st.abe || st.aa1) && !(st.pabe && !(ca & 0x80));
     if (blend) {
         const u32 dr = dest & 0xFF, dg = (dest >> 8) & 0xFF, db = (dest >> 16) & 0xFF, da = dest >> 24;
         const int factor = st.c == 0 ? int(ca) : st.c == 1 ? int(da) : int(st.fix);

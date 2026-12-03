@@ -127,6 +127,10 @@ struct VuCompiled {
     const VuBlock* blocks;
     std::uint32_t block_count;
     const VuBlock* fast_blocks = nullptr;   // the same without MAC and STATUS (--vu-fast), or none
+    // An image from the game's files (vu_static.py), enterable at every pair: each pair a block of its own, a
+    // run's block entered and left at every one (God of War II: 10-20 ns a pair against 3-4 in a recorded
+    // program's, 2026-11-26). --vu-record records a run that goes into one, for a program of its own.
+    bool every_pair = false;
 };
 /* Adds one to those Vu::Run looks for (the generated file does, as it starts). */
 void RegisterVuProgram(const VuCompiled* program);
@@ -472,12 +476,13 @@ struct VuCore {
         // registers a run has found clean (testing and keeping that record
         // in memory, operand by operand, cost more than the clamps: 12% of
         // the VU bench). MAX and MINI take their operands as they are.
-        constexpr bool kRaw = Op == lifted::kMax_ || Op == lifted::kMini;
+        // (PS2_VU_RELAXED, a test: no clamps - vu_math.h's plain IEEE lanes.)
+        constexpr bool kRaw = Op == lifted::kMax_ || Op == lifted::kMini || PS2_VU_RELAXED != 0;
         if constexpr ((Known & 1) == 0 && !kRaw) a = lifted::ClampLanes(a);
         if constexpr ((Known & 2) == 0 && !kRaw) b = lifted::ClampLanes(b);
         // ACC as the operands (MADD, MSUB read it): the same.
         __m128i acc = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.vacc));
-        if constexpr ((Known & 4) == 0 && (Op == lifted::kMadd || Op == lifted::kMsub))
+        if constexpr ((Known & 4) == 0 && (Op == lifted::kMadd || Op == lifted::kMsub) && PS2_VU_RELAXED == 0)
             acc = lifted::ClampLanes(acc);
         const __m128i result = lifted::LanesSse<Op, Known | 7, true>(a, b, acc);
         if constexpr (SetFlags == 1) FlagsOf<Dest>(v, result);
@@ -584,6 +589,22 @@ struct VuCore {
     /* ITOF0/4/12/15 (Shift 0-3), FTOI the same, ABS: into ft (VF0 stays). */
     template <u32 Dest, int Shift>
     static PS2HOST_VU_INLINE void Itof(Vu& v, int ft, int fs) {
+#if PS2RT_VU_SSE && !PS2RT_VU_SSE2NEON
+        // The four at once: the integer to a float (one rounding, MXCSR's - VuRounding's, as the double path's
+        // narrowing), then times 2^-0/4/12/15, exact (a 32-bit integer so scaled is never past the largest
+        // float nor below the smallest normal one) - the same bits as lifted::Result's, with no infinity and no
+        // denormal for it to clamp, and 0 as +0. Lane by lane through doubles it was 12 instructions and two
+        // branches a field (God of War II's 0x3580 renderer, 2026-11-26).
+        static constexpr float kInverse[4] = {1.0f, 1.0f / 16.0f, 1.0f / 4096.0f, 1.0f / 32768.0f};
+        if (ft == 0) return;
+        const __m128 x = _mm_cvtepi32_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v.regs.vf[fs])));
+        const __m128i value = _mm_castps_si128(_mm_mul_ps(x, _mm_set1_ps(kInverse[Shift])));
+        __m128i* to = reinterpret_cast<__m128i*>(v.regs.vf[ft]);
+        if constexpr (Dest == 15) _mm_storeu_si128(to, value);
+        else _mm_storeu_si128(to, Blend(LaneMask(Dest), value, _mm_loadu_si128(to)));
+        Wrote<Dest>(v, ft, true);
+        return;
+#endif
         static constexpr double kScale[4] = {1.0, 16.0, 4096.0, 32768.0};
         const u32* a = v.regs.vf[fs];
         u32 out[4];

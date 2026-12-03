@@ -108,7 +108,7 @@ void DateTime(const fs::path& path, u8 out[8]) {
         when = std::chrono::system_clock::to_time_t(system);
     }
     std::tm local{};
-    local = ps2platform::LocalTime(when);
+    local = ps2platform::ConsoleTime(when);      // a card's times are the console clock's, Japan's (UTC+9)
     const u32 year = u32(local.tm_year + 1900);
     const u8 bytes[8] = {0, u8(local.tm_sec), u8(local.tm_min), u8(local.tm_hour), u8(local.tm_mday),
                          u8(local.tm_mon + 1), u8(year), u8(year >> 8)};
@@ -120,7 +120,11 @@ struct Entry {
     fs::path path;
     bool directory = false;
     u32 size = 0;
-    u16 mode() const { return directory ? kDirectoryMode : u16(kFileMode | (size ? kWritten : 0)); }
+    u16 forced = 0;                             // "." / "..": the card's own mode
+    u16 mode() const {
+        if (forced) return forced;
+        return directory ? kDirectoryMode : u16(kFileMode | (size ? kWritten : 0));
+    }
 };
 
 Entry Describe(const fs::path& path) {
@@ -158,13 +162,29 @@ bool Matches(const char* pattern, const char* name) {
 
 // The directory's entries in a fixed order (by name): a real card lists them
 // in the order they were made, which a directory on the host does not keep.
-std::vector<Entry> List(const fs::path& directory) {
+// A subdirectory's listing starts with "." and ".." as a card's does (its
+// first two entries): God of War II's load scan (0x26DA18) wants its save
+// directory's "/BESCES-54206GOWII/*" to count exactly 16 - the two and its 14
+// files - and took 14 for "no data" (P1, 2026-11-25). Modes as PCSX2's
+// folder card writes them: "." 0x8427, ".." 0xA426 (hidden); "." sized by
+// the directory's entry count.
+std::vector<Entry> List(const fs::path& directory, bool subdirectory) {
     std::vector<Entry> entries;
     std::error_code error;
     for (auto it = fs::directory_iterator(directory, error); !error && it != fs::directory_iterator();
          it.increment(error))
         entries.push_back(Describe(it->path()));
     std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.name < b.name; });
+    if (subdirectory) {
+        Entry self = Describe(directory), parent = Describe(directory.parent_path());
+        self.name = ".";
+        self.forced = 0x8427;
+        self.size = u32(entries.size() + 2);
+        parent.name = "..";
+        parent.forced = 0xA426;
+        parent.size = 0;
+        entries.insert(entries.begin(), {self, parent});
+    }
     return entries;
 }
 
@@ -288,7 +308,7 @@ void GetDir(lifted::Context& c) {
     fs::create_directories(fs::u8path(Directory()), error);
     if (!fs::exists(path, error)) { c.r[2] = Result(kNoEntry); return; }
     if (!fs::is_directory(path, error)) { c.r[2] = Result(kNotDirectory); return; }
-    const std::vector<Entry> listed = List(path);
+    const std::vector<Entry> listed = List(path, !parts.empty());
     u32 matched = 0;
     for (std::size_t i = offset; i < listed.size(); ++i) {
         if (!Matches(pattern.c_str(), listed[i].name.c_str())) continue;

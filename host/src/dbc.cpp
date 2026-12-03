@@ -38,6 +38,7 @@
 #include "ps2platform/keys.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -140,6 +141,7 @@ u64 g_frame = 0;
 
 bool Pressed(int key) { return (WindowFocused() || KeysScripted()) && HostKeyDown(key); }
 u16 g_held = 0;                     // PadButtonsHeld: port 0's
+std::atomic<bool> g_hold_game_input{false};     // HoldGameInput
 u16 (*g_pad_hook)() = nullptr;      // SetPadHook
 void (*g_controller_filter)(HostPadState*) = nullptr;     // SetControllerFilter
 u16 (*g_keyboard_mapper)() = nullptr;                       // SetKeyboardMapper
@@ -367,6 +369,11 @@ void PadData(u32 port, u8* data) {
     static const int kPressure[12] = {5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9};
     for (u32 i = 0; i < 12; ++i) data[6 + i] = (buttons >> kPressure[i]) & 1 ? 0 : pressure[kPressure[i]];
     if (port == 0) RecordOrReplay(data);    // (port 0's alone: one player's session)
+    // Held (HoldGameInput): the game's report neutral - no button, the sticks centred, no pressure - after
+    // PadButtonsHeld took the real one (scripted presses and a replay's too) and a recording kept it: the port's
+    // own page over a game menu that goes on reading the pad (God of War II's PAUSE > Options, 2026-11-26).
+    if (g_hold_game_input.load(std::memory_order_relaxed))
+        for (u32 i = 0; i < kDataBytes; ++i) data[i] = i < 2 ? 0xFF : i < 6 ? 0x80 : 0;
 }
 
 // A port's motors: its controllers' - every controller's while port 0 has them all.
@@ -753,9 +760,98 @@ bool ReplayInput(const std::string& path) {
     return !g_replay.empty();
 }
 
+// Developer runs only (no player sees these): PS2HOST_HOLD=ADDR=VALUE[/SIZE],... writes each value (hex, SIZE 1, 2
+// or 4 bytes, 4 without) to guest memory every frame - a test's cheat, e.g. a life counter kept full to reach a
+// game's ending in a scripted run. PS2HOST_DUMP_RAM_EVERY=N[,DIR]: EE RAM written every N frames as
+// DIR/ram_<frame>.bin (DIR "." without) - to find such a counter by comparing dumps.
+namespace {
+// *PTR+OFF~VALUE: through a pointer - the word at PTR (an object's address, wherever it was made) plus OFF.
+struct Hold { u32 address; u32 value; u32 size; bool if_below = false; bool through = false; u32 offset = 0; };
+const std::vector<Hold>& Holds() {
+    static const std::vector<Hold> holds = [] {
+        std::vector<Hold> out;
+        const char* env = std::getenv("PS2HOST_HOLD");
+        if (!env) return out;
+        std::string spec = env;
+        std::size_t at = 0;
+        while (at < spec.size()) {
+            std::size_t end = spec.find(',', at);
+            if (end == std::string::npos) end = spec.size();
+            const std::string one = spec.substr(at, end - at);
+            at = end + 1;
+            const std::size_t eq = one.find_first_of("=~");
+            if (eq == std::string::npos) continue;
+            Hold h{0, 0, 4};
+            {
+                const char* p = one.c_str();
+                if (*p == '*') h.through = true, ++p;
+                char* end_of = nullptr;
+                h.address = u32(std::strtoul(p, &end_of, 16));
+                if (h.through && end_of && *end_of == '+') h.offset = u32(std::strtoul(end_of + 1, nullptr, 16));
+            }
+            const std::size_t slash = one.find('/', eq);
+            h.value = u32(std::strtoul(one.c_str() + eq + 1, nullptr, 16));
+            if (slash != std::string::npos) h.size = u32(std::strtoul(one.c_str() + slash + 1, nullptr, 10));
+            if (h.size != 1 && h.size != 2) h.size = 4;
+            // ADDR~VALUE: a float written only while the one there lies in (0, VALUE) - a counter inside an
+            // object that is not always there (the memory holds something else before it is made).
+            if (one.find('~') != std::string::npos) {
+                h.if_below = true;
+                h.size = 4;
+                h.value = u32(std::strtoul(one.c_str() + one.find('~') + 1, nullptr, 16));
+            }
+            out.push_back(h);
+            std::fprintf(stderr, "[hold] %08X = %X (%u bytes) every frame\n", unsigned(h.address), unsigned(h.value),
+                         unsigned(h.size));
+        }
+        return out;
+    }();
+    return holds;
+}
+void HoldFrame() {
+    if (Holds().empty()) return;
+    Memory& m = GuestMemory();
+    for (const Hold& h : Holds()) {
+        u32 address = h.address;
+        if (h.through) {
+            const u32 base = u32(m.Read(h.address, 4)) & 0x1FFFFFFFu;
+            if (base < 0x00100000u || base >= 0x02000000u) continue;     // no object now
+            address = base + h.offset;
+        }
+        if (h.if_below) {
+            const u32 now_bits = u32(m.Read(address, 4));
+            float now, limit;
+            std::memcpy(&now, &now_bits, 4);
+            std::memcpy(&limit, &h.value, 4);
+            // (at least 1: a pointer read as a float is tiny but above 0 - the object's memory after it is gone)
+            if (!(now >= 1.0f && now < limit)) continue;
+        }
+        m.Write(address, h.value, h.size);
+    }
+}
+void DumpRamFrame() {
+    static const char* env = std::getenv("PS2HOST_DUMP_RAM_EVERY");
+    if (!env) return;
+    static const u64 every = std::max<u64>(1, std::strtoull(env, nullptr, 10));
+    if (g_frame % every) return;
+    static const std::string dir = [] {
+        const char* comma = std::strchr(env, ',');
+        return std::string(comma ? comma + 1 : ".");
+    }();
+    const std::string name = dir + "/ram_" + std::to_string(g_frame) + ".bin";
+    const u8* ram = GuestMemory().rdram();
+    if (std::FILE* f = std::fopen(name.c_str(), "wb")) {
+        std::fwrite(ram, 1, 32u << 20, f);
+        std::fclose(f);
+    }
+}
+}  // namespace
+
 // Each frame: every socket's device writes its state into the next block.
 void DbcFrame() {
     ++g_frame;
+    HoldFrame();
+    DumpRamFrame();
     PadmanFrame();
     Dbc& d = D();
     Memory& m = GuestMemory();
@@ -807,10 +903,14 @@ void InstallDbc() {
     RegisterRpcServer(0x8000131Bu, Server);
     RegisterRpcServer(0x8000131Cu, Server);
     // dbcman 3.1's two more (libdbc 3.10, God of War II 0x2B6DD8): a double-buffered send of up to 0x80 bytes,
-    // {+0, +4, +8 length, +0xC data}, called in turn on each. libdbc's init waits for both to be bound. What they
-    // carry is not known yet: each kind of call is noted with its first words, the answer is zeros.
+    // {+0, +4, +8 length, +0xC data}, called in turn on each. libdbc's init waits for both to be bound.
+    // 0x8000131F procedure 1 is 3.0's SendData2 again (P1's static reading of God of War II, 2026-11-25: 0x1889A0's
+    // pad update -> 0x2B7A30 -> 0x2B6DD8; +0 the port handle, +4 0x0103400B, +8 0x28, +0xC command length 1, +0x10
+    // data length 2, +0x14 the motor value (big << 1 | small), +0x16 the command 0x03) - the motors as 0x8000131B.
+    // The rest is noted with its first words, the answer zeros.
     for (u32 sid : {0x8000131Eu, 0x8000131Fu})
         RegisterRpcServer(sid, [sid](u32 procedure, const std::vector<u8>& request) {
+            if (sid == 0x8000131Fu && procedure == 1) return Server(0x8000131Bu, request);
             char text[192];
             std::snprintf(text, sizeof text, "DBC: server 0x%08X procedure %u, %zu bytes: %08X %08X %08X %08X %08X %08X "
                           "(not implemented, zeros)", unsigned(sid), unsigned(procedure), request.size(),
@@ -841,6 +941,9 @@ InputDevice LastInputDevice(u64* frame) {
 }
 
 void SetPadHook(u16 (*hook)()) { g_pad_hook = hook; }
+
+void HoldGameInput(bool hold) { g_hold_game_input.store(hold, std::memory_order_relaxed); }
+bool GameInputHeld() { return g_hold_game_input.load(std::memory_order_relaxed); }
 
 void SetControllerFilter(void (*filter)(HostPadState* pad)) { g_controller_filter = filter; }
 void SetKeyboardMapper(u16 (*mapper)()) { g_keyboard_mapper = mapper; }

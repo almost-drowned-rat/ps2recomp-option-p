@@ -432,7 +432,8 @@ def _statement(ins) -> str:
     if m == "syscall":
         return "lifted::Syscall(c);"
     if m == "mfc0":
-        return _set(rt, "0ull")
+        # Count (register 9) from the host's clock (lifted::Cop0Count; 0 without one, as emu.py); the rest 0.
+        return _set(rt, "lifted::Cop0Count()" if ((ins.raw >> 11) & 0x1F) == 9 else "0ull")
     raise Refused("no translation for %s at 0x%08X" % (m, ins.addr))
 
 

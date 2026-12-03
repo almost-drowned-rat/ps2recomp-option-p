@@ -191,7 +191,8 @@ void MusicBlank() {
     Music& m = M();
     std::lock_guard<std::mutex> hold(m.lock);
     if (!m.loaded || m.paused || m.song.ended || !m.song.hz) return;
-    m.song.played_frames += m.song.hz / 59.94;      // NTSC's blanks
+    // NTSC's blanks, or the port's guest rate (GuestHz).
+    m.song.played_frames += m.song.hz / (GuestBlankNs() == 16683333u ? 59.94 : GuestHz());
     if (m.song.played_frames >= m.song.total_frames) m.song.ended = true;
 }
 

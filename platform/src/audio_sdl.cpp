@@ -28,15 +28,18 @@ namespace {
 struct Pull {
     const AudioOutput* out;
     std::vector<float> scratch;
+    int channels = 2;                   // 6: render_six (a 5.1 device)
 };
 
 void SDLCALL Wanted(void* user, SDL_AudioStream* stream, int additional, int) {
     auto* p = static_cast<Pull*>(user);
-    const int frame_bytes = int(sizeof(float) * 2);
+    const int frame_bytes = int(sizeof(float)) * p->channels;
     int frames = additional / frame_bytes;
     while (frames > 0) {
-        const unsigned n = unsigned(std::min<std::size_t>(std::size_t(frames), p->scratch.size() / 2));
-        p->out->render(p->out->user, p->scratch.data(), n);
+        const unsigned n =
+            unsigned(std::min<std::size_t>(std::size_t(frames), p->scratch.size() / std::size_t(p->channels)));
+        if (p->channels == 6) p->out->render_six(p->out->user, p->scratch.data(), n);
+        else p->out->render(p->out->user, p->scratch.data(), n);
         SDL_PutAudioStreamData(stream, p->scratch.data(), int(n) * frame_bytes);
         frames -= int(n);
     }
@@ -50,10 +53,16 @@ void RunAudioOutput(const AudioOutput& a) {
         a.opened->store(-1);
         return;
     }
-    Pull pull{&a, std::vector<float>(std::size_t(a.rate / 50) * 2)};      // 20 ms at a time at most
+    Pull pull{&a, std::vector<float>(std::size_t(a.rate / 50) * 6)};      // 20 ms at a time at most
     bool ever = false;
     while (!a.stop->load()) {
-        SDL_AudioSpec spec{SDL_AUDIO_F32, 2, a.rate};
+        // Six channels where the device has 5.1 or more (a game's matrix surround: ps2host/surround.h).
+        pull.channels = 2;
+        SDL_AudioSpec device_spec{};
+        if (a.render_six && SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &device_spec, nullptr) &&
+            device_spec.channels >= 6)
+            pull.channels = 6;
+        SDL_AudioSpec spec{SDL_AUDIO_F32, pull.channels, a.rate};
         SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, Wanted, &pull);
         if (!stream) {
             if (!ever) {
@@ -69,8 +78,8 @@ void RunAudioOutput(const AudioOutput& a) {
             int period = 0;
             SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &device, &period);
             const char* driver = SDL_GetCurrentAudioDriver();
-            std::fprintf(stderr, "[audio] playing (SDL %s, device %d Hz, %d-frame periods = %.0f ms, %u ms target)\n",
-                         driver ? driver : "?", device.freq, period,
+            std::fprintf(stderr, "[audio] playing (SDL %s, %s, device %d Hz, %d-frame periods = %.0f ms, %u ms target)\n",
+                         driver ? driver : "?", pull.channels == 6 ? "5.1" : "stereo", device.freq, period,
                          device.freq ? 1000.0 * period / device.freq : 0.0, a.target_ms);
         }
         ever = true;

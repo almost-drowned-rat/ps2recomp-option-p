@@ -1,0 +1,43 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// A colour target brought up to date from the depth buffer over the same memory, at the internal resolution
+// (GsRenderer::ConvertDepthToTarget): God of War II reads its Z buffer as a CT24 (or Z24-format) colour target and
+// draws it back several times a frame. Through memory (written back, reloaded) each switch took the depth - and
+// what was drawn from it - down to the GS's own pixels and cost two full-size passes. Each image pixel: its GS
+// pixel, that pixel's word in memory (the target's block order), the depth buffer's pixel at that word (the Z
+// formats' order) and in it the image pixel at the same place in its square. The bits memory would carry: Z32's
+// four bytes; Z24's three, the top byte (which Z24 never writes) the target's own.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba8) uniform image2D dst;
+layout(set = 1, binding = 0) uniform sampler2D depth;      // Z / 2^32
+
+layout(push_constant) uniform Params {
+    uint bp, bw, dst_psm;               // the target: base (blocks), FBW, its PSM; the depth buffer's the same base
+    uint z_psm;                         // the depth buffer's PSM (Z32, Z24)
+    uint y0, rows;                      // the image rows visited
+    uint z_w, z_h;                      // the depth buffer's size in GS pixels
+    uint scale_x, scale_y;              // both images' internal resolution (scale.glsl)
+    uint z_bw;                          // the depth buffer's FBW (the target's, bw, may differ: its own layout)
+} p;
+
+#include "scale.glsl"
+#include "zviews.glsl"
+
+void main() {
+    const uvec2 i = uvec2(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y + p.y0);
+    if (gl_GlobalInvocationID.y >= p.rows || any(greaterThanEqual(i, uvec2(imageSize(dst))))) return;
+    const uvec2 q = uvec2(max(p.scale_x, 1024u), max(p.scale_y, 1024u));
+    const uvec2 pixel = ScaleBack(i, q);
+    uvec2 sub, span;
+    ScaleCore(i, pixel, q, sub, span);
+    const uvec2 s = PixelOf(WordOf(p.bp, p.bw, p.dst_psm, pixel), p.bp, p.z_bw, p.z_psm);
+    ivec2 at;
+    if (!SquareAt(s, sub, span, q, uvec2(p.z_w, p.z_h), textureSize(depth, 0), at)) return;
+    const float d = texelFetch(depth, at, 0).r;
+    const uint z = d >= 1.0 ? 0xFFFFFFFFu : uint(d * 4294967296.0);
+    uint value = z;
+    if (p.z_psm == PSMZ24) value = (z & 0xFFFFFFu) | (packUnorm4x8(imageLoad(dst, ivec2(i))) & 0xFF000000u);
+    imageStore(dst, ivec2(i), unpackUnorm4x8(value));
+}

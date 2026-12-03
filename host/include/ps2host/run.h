@@ -187,11 +187,27 @@ void GpuShadowFrame(u64 frame, const std::string& dump_dir);
    the GPU draws (--gpu), so there is something to capture. */
 void GpuCaptureBegin(u64 frame, const std::string& passes_dir);
 std::string GpuCaptureScreen(const std::string& dir);
+/* A target as the GPU holds it, at the internal resolution: <prefix>_target.bmp (colour) and <prefix>_alpha.bmp
+   (its alpha as grey). False without --gpu or such a target (a GS replay's PS2HOST_REPLAY_DUMP_TARGET). */
+bool GpuDumpTarget(const std::string& prefix, u32 fbp, u32 fbw, u32 psm);
+/* --frames-dir's picture under --gpu: the buffer shown as the GPU drew it, at the PS2's resolution (local memory
+   has the GPU's drawing only where something wrote it back - God of War II's dumps changed every 60 blanks,
+   P1 2026-11-25). False: no GPU or no such target (the dump falls back to local memory). */
+bool GpuWriteFrame(const std::string& path);
 bool GpuPrimary();
 /* The GPU renderer's internal resolution, now, as a factor on the lines (a
    GS replay's, 4:3; a run takes RENDER RESOLUTION's setting between frames
    - 0 goes back to it). */
 void GpuSetScale(double factor);
+/* SOFT DATE (ps2gpu::SetSoftDate, a port's GAME ENHANCEMENT): blended destination-alpha-tested draws into the
+   target at `fbp` softened over `radius` GS pixels; radius 0 the GS's test (off). God of War II's BETTER SHADOWS:
+   its shadows' DATE darkening of FBP 0x108. Any time; the next batches take it. Without --gpu: nothing. */
+/* `multiply` (128ths, 0 the original): that darkening as the target times (128 - multiply) / 128 (NATURAL SHADOWS;
+   with radius 0 at the GS's own edge). */
+void GpuSetSoftDate(u32 fbp, u32 radius, u32 multiply = 0);
+/* ALPHA TEST FAST (ps2gpu::SetAlphaTestFast, a port's RECOMP OPTION): two-pass alpha tests without batch ends, as
+   PCSX2 draws them - not exact where a batch's primitives overlap. Any time. Without --gpu: nothing. */
+void GpuSetAlphaTestFast(bool fast);
 /* RENDER RESOLUTION (gpu_bridge.cpp; the ports' rule): the line's text, the
    shown picture's size in the image's pixels ("896X784"), and a step either
    way, saved; false at the ends or where the device cannot hold it (the
@@ -214,6 +230,12 @@ bool WriteFrameLog(const std::string& path);
    EE's): what feeds the GS goes through these, in order; SyncGs waits until
    the GS has taken all of it, before anything reads the GS's state. */
 void StartGsThread();
+/* Whether the GS runs on its own thread (StartGsThread, not stopped): only then are its ring's ends known
+   (Gs::on_flush at each), and only then does the GPU bridge keep runs back (PS2HOST_GPU_RUNS). */
+bool GsThreadRunning();
+/* An on_draw keeps primitives back until Gs::on_flush (the GPU bridge's runs): SyncGs / GsDrain then ask the GS
+   thread for them and wait until they are handed over, rather than it handing them over at every end of its ring. */
+void GsKeepsBack(bool on);
 /* On the EE: wait until VIF1's worker and the GS thread have taken all that
    was given them (a backlog run up while fast-forwarding, drained before
    frames are paced again). */
@@ -276,6 +298,25 @@ unsigned FastForward();
 /* Real time: when the last vertical blank was due (ClockNs), on the timer's
    own grid - not when the EE took it, which it does at its next loop head. */
 u64 LastVblankNs();
+/* The vertical blanks delivered so far - FrameDone's frame, --until-frame's (the diagnosis switches' frames;
+   LastVblankNs / 16683334 lags it in real time). */
+u64 GuestFrame();
+/* The guest's vertical blank rate (EE side: the blank interrupt, VSync's flag, the speed count, LastVblankNs;
+   the IOP's own WaitVblank stays NTSC's): 59.94 unless the port changes it - the "guest_hz" setting, or
+   PS2HOST_GUEST_HZ over it, or SetGuestHz at any time (God of War II's 120 Hz mode, a game run at twice its
+   blanks with its step halved, 2026-11-26). 30-240. GuestBlankNs: its period. */
+double GuestHz();
+/* Virtual time: how far the slice under way has got (its loop iterations so far x their time) - the clock
+   itself moves a whole slice (1 ms) at a time. Deterministic; 0 in real time. EE timer reads add it with the
+   "virtual_timer_fine" setting (God of War II: Timer0 per picture in whole milliseconds, its blank clamp made
+   game time 3.7 % fast at 120 Hz, P1 2026-11-26). */
+u64 VirtualSliceNs();
+/* Whether EE timer reads add VirtualSliceNs: the "virtual_timer_fine" setting or PS2HOST_VIRTUAL_TIMER_FINE, read
+   at the first timer read - or SetVirtualTimerFine from a port at any time (over both). */
+bool VirtualTimerFine();
+void SetVirtualTimerFine(bool on);
+u64 GuestBlankNs();
+void SetGuestHz(double hz);
 /* A movie's whole-screen picture handed to the game (sdk.cpp's native sceMpegGetPicture): NoteMoviePicture marks
    it, LastMoviePictureNs says when (LastVblankNs's clock; 0 never) - a port showing movies alone 4:3. */
 void NoteMoviePicture();
@@ -285,6 +326,12 @@ u64 LastMoviePictureNs();
    processor, not to park it on an efficiency core) and to run it above
    normal priority. */
 void FastThread();
+/* The "core_hints" setting (CORE HINTS on PERFORMANCE, off by default, at the next start; PS2HOST_CORE_HINTS=1/0 over
+   it): the calling busy thread asks for a physical core of its own -
+   `slot` 0 the EE, 1 the GS thread, 2 VIF1's worker, 3 the renderer's - so that two of them do not share one core's
+   two logical ones (SMT: on 4 cores / 8 threads God of War II ran 3-4 pictures a second slower than on 4 / 4, P1's
+   deck_threads, 2026-12-02). A hint (ps2platform::PreferPhysicalCore). */
+void HintCore(int slot);
 bool Vif1Async();
 bool OnVif1Worker();
 bool Vif1Busy();
@@ -322,6 +369,8 @@ u64 FrameEndedNs(u64 frame);
 u64 FrameDue(u64 frame);
 /* How long the GS thread has worked, in all (microseconds). */
 u64 GsBusyMicroseconds();
+/* ...of it in the frame handler (the GPU bridge's frame end, its picture's present and pacing included). */
+u64 GsFrameHandlerMicroseconds();
 /* How long the GPU has worked on what --gpu handed it, in all (microseconds;
    0 without it, or where the GPU keeps no time). */
 u64 GpuBusyMicroseconds();
@@ -354,6 +403,13 @@ double TakeLongestGamePictureGap(int reader);
 /* The pictures a second the game is made for (a port's; 59.94 unless set - a 30-FPS game sets 29.97). */
 void SetGamePictureRate(double per_second);
 double GamePictureRate();
+/* A game whose logic steps by the time its blanks tell (God of War II: dt from the blanks; under load it shows
+   every second picture, its time going on in full) is as fast as the blanks it gets, not as its pictures: the
+   overlay's SPEED then the blanks' speed against GuestHz (GameSpeed), FPS still its pictures (the maintainer's
+   catapult session 2026-12-01: 30 FPS / 50 % felt as 60 / 100 %). Off: SPEED from the pictures (ZOE: a step a
+   picture). devices.cpp. */
+void SetGameSpeedFromBlanks(bool on);
+bool GameSpeedFromBlanks();
 /* The PERFORMANCE OVERLAY's setting ("performance_overlay": off, fps, frametime, speed, fps+frametime,
    fps+speed, frametime+speed, all - unset, the old "fps_counter"'s: on = fps, both = fps+frametime), and
    whether it shows a part ("fps", "frametime", "speed"). window.cpp. */
@@ -657,6 +713,11 @@ InputDevice LastInputDevice(u64* frame = nullptr);
    each time the pad is read (once a frame, on the EE's thread, at the
    vertical blank): what the mouse means, say. */
 void SetPadHook(u16 (*hook)());
+/* The game's pad held neutral (true) - no button, sticks centred, no pressure - while the port's own page is
+   over a game menu that goes on reading the pad (RECOMP OPTIONS over God of War II's PAUSE > Options).
+   PadButtonsHeld and BoundButtonsNow still give the real buttons, --press and a replay's included. */
+void HoldGameInput(bool hold);
+bool GameInputHeld();
 /* --press: hold `button` (cross, start, up, ...) for 6 frames from `frame` -
    the player's, on port 0; `padN:button` scripted controller N's (from 1), a
    device of its own (HostDevices) a game can give a port (SetPortDevices). */
@@ -776,6 +837,12 @@ void ClearIntcStat(u32 bits);
 /* Sound (audio.cpp): opened with --audio; the SPU2 hands it 16-bit stereo
    frames at 48 kHz. */
 bool OpenAudio();
+/* The game's own surround mode (ps2host/surround.h): `on` says whether the game encodes its matrix surround right now
+   (God of War II: its "Sound Mode: Surround"), asked on the audio thread every block - a plain read of the game's
+   setting, nothing else. Given before the sound opens (the port's start): on a 5.1 device the sound then goes out as
+   six channels - the game's surround taken apart while `on`, its stereo on the front pair otherwise. No source (every
+   port without one): stereo, as ever. Nothing of our own: the game's option, joined to today's devices. */
+void SetSurroundSource(bool (*on)());
 /* Stops the sound and finishes the WAV recording (--audio-wav), before the
    process ends. */
 void CloseAudio();

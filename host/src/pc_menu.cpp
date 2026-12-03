@@ -181,6 +181,16 @@ const std::vector<Choice>& Choices() {
          [](const std::string& v) { SetOverlayPart("speed", v == "on"); },
          "GAME SPEED", {"OFF", "ON"}, "The game's own speed in a corner: 100 % as on the console, below it slowed.",
          kRate},
+        // CORE HINTS (the maintainer 2026-12-02: a switch, off by default): the busy threads - EE, GS, VIF1's worker,
+        // the renderer's - each ask for a physical core of their own (HintCore), so that two do not share one core's
+        // two logical ones (God of War II at 120 Hz on 4 cores / 8 threads: 58.4 -> 62.2 pictures a second). Taken
+        // at the next start (RESTART NEEDED). Windows only (no hint elsewhere: PreferPhysicalCore).
+        {"Core hints", {"off", "on"}, {"Off", "On"},
+         [] { return OnOff(SettingOn("core_hints", false)); },
+         [](const std::string& v) { SetSettingOn("core_hints", v == "on"); },
+         "CORE HINTS", {"OFF", "ON"},
+         "The busy threads each ask for a CPU core of their own. Can help on 4 cores / 8 threads. At the next start.",
+         kRate},
         // SHADER COMPILE (4b, option-c's four): while a kind of draw's pipeline is made - OFF the frame waits for
         // it, SKIP the draw is left out, WAIT the frame waits up to 2.5 ms then leaves it out, HYBRID the whole
         // shader draws it meanwhile (the same picture). At once; SHADER NOTICE says so on the screen.
@@ -300,6 +310,9 @@ bool Shown(const Choice& c) {
     // Android: always the whole screen - no window, fullscreen or borderless to choose (the maintainer 2026-11-22).
     if (label == "Display mode") return false;
 #endif
+#ifndef _WIN32
+    if (label == "Core hints") return false;        // no hint there (PreferPhysicalCore)
+#endif
     if (label == "Language" && Languages().size() < 2) return false;
     if (label == "Dub" && (Dubs().size() < 2 || !g_dubs_available || !g_dubs_available())) return false;
     if ((label == "Aspect ratio" || label == "Field of view" || label == "Stretch cutscenes") && !WidescreenSupported())
@@ -414,7 +427,7 @@ std::vector<std::pair<std::string, std::string>> g_snapshot;     // label, value
 
 bool NeedsRestart(const Choice& c) {
     const std::string label = c.label;
-    return label == "Language" || label == "Dub";
+    return label == "Language" || label == "Dub" || label == "Core hints";
 }
 
 void TakeSnapshot() {

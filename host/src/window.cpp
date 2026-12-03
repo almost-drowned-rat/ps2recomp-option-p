@@ -608,11 +608,15 @@ void RefreshOverlay() {
         // picture is that much slower), FRAME TIME the longest wait between two (a wait going on counts).
         static int pictures = -1;
         static double frame_ms = -1;
+        // SPEED from the blanks instead (SetGameSpeedFromBlanks: a game stepping by time), over the same windows.
+        static GameSpeedMark blank_mark;
+        static double blank_speed = -1;
         static auto measured = std::chrono::steady_clock::time_point{};
         static auto started = std::chrono::steady_clock::now();
         const auto now = std::chrono::steady_clock::now();
         if (now - measured >= std::chrono::milliseconds(450)) {
             measured = now;
+            if (double percent = 0; GameSpeedFromBlanks() && GameSpeed(&blank_mark, &percent)) blank_speed = percent;
             const bool whole_second = now - started >= std::chrono::seconds(1) && GamePictures() > 0;
             pictures = whole_second ? GamePicturesInLast(1'000'000'000ull) : -1;
             frame_ms = GamePictures() > 1 ? TakeLongestGamePictureGap(0) : -1;
@@ -628,8 +632,14 @@ void RefreshOverlay() {
             add(part);
         }
         if (speed_on) {
-            if (pictures >= 0) std::snprintf(part, sizeof part, "SPEED %.0f %%", 100.0 * pictures / GamePictureRate());
-            else std::snprintf(part, sizeof part, "SPEED --");
+            if (GameSpeedFromBlanks()) {
+                if (blank_speed >= 0) std::snprintf(part, sizeof part, "SPEED %.0f %%", blank_speed);
+                else std::snprintf(part, sizeof part, "SPEED --");
+            } else if (pictures >= 0) {
+                std::snprintf(part, sizeof part, "SPEED %.0f %%", 100.0 * pictures / GamePictureRate());
+            } else {
+                std::snprintf(part, sizeof part, "SPEED --");
+            }
             add(part);
         }
         if (!text.empty()) lines.push_back(text);

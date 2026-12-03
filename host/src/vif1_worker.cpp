@@ -65,6 +65,7 @@ struct Worker {
     void Run() {
         t_on_worker = true;
         FastThread();
+        HintCore(2);
         if (SampleVif1Thread()) StartSampler();
         for (;;) {
             std::function<void()> command;

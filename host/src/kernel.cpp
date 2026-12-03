@@ -11,9 +11,11 @@
 
 #include <atomic>
 #include <cstdio>
+#include <ctime>
 #include <map>
 #include <string>
 
+#include "ps2platform/platform.h"
 #include "ps2host/disc.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
@@ -46,7 +48,7 @@ struct Kernel {
     // The console's settings, as Get/SetOsdConfigParam pass them: bit 0 S/PDIF,
     // 1-2 screen (0 4:3), 3 video output, 4 non-Japanese language, 5-12 PS1
     // driver settings, 13-15 version, 16-20 language (1 English), 21-31 time
-    // zone offset in minutes. A US console in English, at GMT.
+    // zone offset in minutes (GetOsdConfigParam: the PC's). A US console in English.
     u32 osd_config = (1u << 4) | (1u << 13) | (1u << 16);
     u8 osd_config2[16] = {};                         // Get/SetOsdConfigParam2's bytes
     u32 vsync_flag = 0, vsync_csr = 0;               // SetVSyncFlag's, until the next blank
@@ -318,6 +320,12 @@ void KernelSyscall(lifted::Context& c) {
                 k.osd_config = (k.osd_config & ~(0x1Fu << 16)) | (u32(language) << 16);
                 k.osd_config = language ? (k.osd_config | (1u << 4)) : (k.osd_config & ~(1u << 4));
             }
+            // The time zone: the PC's offset from UTC now, its summer time in it (the summer-time bit of the
+            // second block stays 0). The clock and card times are Japan's (ps2platform::ConsoleTime), so a game
+            // that shows local time - God of War II's save list - showed it 9 hours early at GMT (P1, 2026-11-25).
+            // GMT under --virtual-time: a scripted run the same on every PC.
+            const int zone = VirtualClock() ? 0 : ps2platform::UtcOffsetMinutes(std::time(nullptr));
+            k.osd_config = (k.osd_config & 0x1FFFFFu) | (u32(zone) & 0x7FFu) << 21;
             GuestMemory().Write(Arg(c, 0), k.osd_config, 4);
             Return(c, 0);
             return;

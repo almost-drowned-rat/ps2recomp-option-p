@@ -62,25 +62,49 @@ bool RunWasapi(const AudioOutput& a) {
                   SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                              reinterpret_cast<void**>(&client)));
         UINT32 buffer_frames = 0;
-        if (ok) {
-            // The rate in float stereo, the system converting to its mix format
-            // (another rate, more channels) where that differs.
+        unsigned channels = 2;
+        if (ok && a.render_six) {
+            // Six channels where the system mixes for 5.1 or more (a surround set-up, a soundbar taking 5.1, virtual
+            // surround headphones): a game's matrix surround out on its own speakers (ps2host/surround.h).
+            WAVEFORMATEX* mix = nullptr;
+            if (SUCCEEDED(client->GetMixFormat(&mix)) && mix) {
+                if (mix->nChannels >= 6) channels = 6;
+                CoTaskMemFree(mix);
+            }
+        }
+        const auto initialize = [&](unsigned count) {
+            // The rate in float, the system converting to its mix format (another rate, more channels) where that
+            // differs.
             WAVEFORMATEXTENSIBLE f = {};
             f.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-            f.Format.nChannels = 2;
+            f.Format.nChannels = WORD(count);
             f.Format.nSamplesPerSec = DWORD(a.rate);
             f.Format.wBitsPerSample = 32;
-            f.Format.nBlockAlign = 8;
-            f.Format.nAvgBytesPerSec = DWORD(a.rate) * 8;
+            f.Format.nBlockAlign = WORD(4 * count);
+            f.Format.nAvgBytesPerSec = DWORD(a.rate) * 4 * count;
             f.Format.cbSize = sizeof f - sizeof f.Format;
             f.Samples.wValidBitsPerSample = 32;
-            f.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+            f.dwChannelMask = count == 6 ? DWORD(SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER |
+                                                 SPEAKER_LOW_FREQUENCY | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT)
+                                         : DWORD(SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT);
             f.SubFormat = kFloatFormat;
             const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            ok = SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000 /* 20 ms */, 0,
-                                              &f.Format, nullptr)) &&
-                 SUCCEEDED(client->SetEventHandle(event)) && SUCCEEDED(client->GetBufferSize(&buffer_frames)) &&
+            return SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000 /* 20 ms */, 0, &f.Format,
+                                                nullptr));
+        };
+        if (ok && channels == 6 && !initialize(6)) {
+            // (refused: stereo, on a client of its own - one that failed Initialize takes no second)
+            Release(client);
+            channels = 2;
+            ok = SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                            reinterpret_cast<void**>(&client)));
+            ok = ok && initialize(2);
+        } else if (ok && channels == 2) {
+            ok = initialize(2);
+        }
+        if (ok) {
+            ok = SUCCEEDED(client->SetEventHandle(event)) && SUCCEEDED(client->GetBufferSize(&buffer_frames)) &&
                  SUCCEEDED(client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&render)));
         }
         if (ok) {
@@ -92,9 +116,10 @@ bool RunWasapi(const AudioOutput& a) {
                 float level = 1;
                 volume->GetMasterVolume(&level);
                 if (!ever)
-                    std::fprintf(stderr, "[audio] playing (WASAPI, %.0f ms buffer, %u ms target); this program's "
+                    std::fprintf(stderr, "[audio] playing (WASAPI, %s, %.0f ms buffer, %u ms target); this program's "
                                          "volume in the system's mixer %.0f%%\n",
-                                 1000.0 * buffer_frames / a.rate, a.target_ms, 100.0 * level);
+                                 channels == 6 ? "5.1" : "stereo", 1000.0 * buffer_frames / a.rate, a.target_ms,
+                                 100.0 * level);
             }
             ever = true;
             a.opened->store(1);
@@ -111,7 +136,8 @@ bool RunWasapi(const AudioOutput& a) {
             if (!room) continue;
             BYTE* out = nullptr;
             if (FAILED(render->GetBuffer(room, &out))) break;
-            a.render(a.user, reinterpret_cast<float*>(out), room);
+            if (channels == 6) a.render_six(a.user, reinterpret_cast<float*>(out), room);
+            else a.render(a.user, reinterpret_cast<float*>(out), room);
             render->ReleaseBuffer(room, 0);
         }
         if (client) client->Stop();

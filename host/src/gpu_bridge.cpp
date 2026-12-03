@@ -43,6 +43,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <utility>
@@ -67,11 +68,13 @@
 #include "xxhash.h"
 
 #include "ps2host/gs.h"
+#include "ps2host/gs_aa1.h"
 #include "ps2host/profile.h"
 #include "ps2host/run.h"
 #include "ps2host/timeline.h"
 #include "ps2host/settings.h"
 #include "ps2host/texture_pack.h"
+#include "ps2rt/fp_mode.h"          // (ps2rt::Ticks: PS2HOST_GS_STATS)
 
 #if PS2HOST_VULKAN
 #include "ps2gpu/display.h"
@@ -149,6 +152,18 @@ struct Owned {
     bool stale_beyond = false;      // ...in rows past `end`: stale when it grows into them
     int why = 0;                    // what made it stale: 0 new, 1 memory written, 2 a draw over it, 3 another's write-back
     bool by16 = false;              // ...only ever a 16-bit view's drawing (Burnout 3's depth into the frame's alpha)
+    // ...only ever one other image's drawing (stale_from: its key in Bridge::owned), or not (stale_mixed: memory
+    // written, more than one image, or not known): from that image alone it can come at the internal resolution
+    // (ConvertTarget), not through memory.
+    bool stale_mixed = true;
+    std::tuple<u32, u32, u32, bool> stale_from{};
+    // Stale from several images' drawing and nothing else (no memory write, not new), and of those the one that drew
+    // last (its key, its drawn_serial then): that one is up to date over all its rows (its own Use merged every
+    // drawing before its last), so it can stand for memory as one source would (God of War II's glow views, each
+    // stale from two or more: P1's count on cd9f248).
+    bool stale_views_only = false;
+    std::tuple<u32, u32, u32, bool> stale_newest{};
+    u64 stale_newest_serial = 0;
     // The rows a reload brings back (stale ones), [stale_row0, stale_row1):
     // a reload was the whole image, and the race's blur passes, drawn into
     // the first rows of its depth buffer's memory, had its 640x448 reloaded
@@ -323,6 +338,7 @@ struct Bridge {
     u64 patched_words = 0, patches = 0;
     std::map<u32, u64> texture_downloads;   // by the texture's TEX0 PSM << 16 | TBW
     u64 write_backs = 0, reloads = 0, decodes = 0;
+    u64 converts = 0;                   // reloads made from another view at the internal resolution (ConvertTarget)
     // GPU decodes (tier N's partial ones among them): count, texels decoded, texels a whole decode would take.
     u64 partial_texels[3] = {};
     u64 unchanged = 0;              // textures invalidated whose texels proved the same
@@ -367,12 +383,20 @@ double g_game_picture_rate = 1e9 / 16683333.0;   // SetGamePictureRate (59.94)
 // 0 none to repeat, 1 only CLUT loads since and the same registers, 2 only CLUT loads and TEX0 differing only in
 // its CLUT fields (CBP, CPSM, CSM, CSA, CLD), 3 other mutations, 4 other registers, 5 the rest.
 u64 g_clut_mutations = 0;
+u64 g_palette_epoch = 0;        // bumped by ResetEachFrame (PS2HOST_GPU_RESET_EACH_FRAME): the palette caches cleared
 u64 g_fast_hits = 0, g_fast_misses[6] = {};
+u64 g_run_able = 0;     // fast-path primitives a run could take (OnDrawOne)
+u64 g_run_not[4] = {};  // ...and those it could not: sampling a target, DATE, two passes, blended in the shader
 // Diagnosis 2: per register index of OnDraw's regs[12] (prim, frame, scissor, tex0, tex1, clamp, alpha, test, zbuf,
 // texa, fogcol|pabe, miptbp) how often it differed in an "other registers" miss; misses with one register only;
 // misses a ring of the last eight cacheable states would have hit; "the rest" by cause (context, more rows,
 // dumping, stale source, partial texture).
-u64 g_miss_reg[12] = {}, g_miss_single = 0, g_miss_ring_hit = 0, g_miss_rest[5] = {};
+u64 g_miss_reg[12] = {}, g_miss_single = 0, g_miss_ring_hit = 0, g_miss_rest[6] = {};
+// Slow-path draws that left a fast state (7), or not, by why: 0 Z as colour, 1 an x offset, 2 dumping, 3 sampling
+// its own target, 4 the texture over the colour rows drawn, 5 over the depth buffer's, 6 wrapping into either.
+u64 g_slow_cache[8] = {};
+// Reloads through memory not converted from another view, by why (Use's reload: why_not).
+u64 g_convert_not[8] = {};
 struct FastRingEntry { u64 mutations = ~0ull; const void* context = nullptr; u64 regs[12] = {}; };
 FastRingEntry g_fast_ring[8];
 unsigned g_fast_ring_next = 0;
@@ -415,12 +439,16 @@ namespace {
    reads (with the transfer), write-backs, blocks sent either way, image reloads
    - one line each on stderr, 4,000 at most. Off by default (M3 2026-11-12: ZOE's
    title logo, whose texture wraps past the end of memory into the frame buffer's
-   first blocks, drawn wrong under --gpu). */
+   first blocks, drawn wrong under --gpu).
+   PS2HOST_GPU_BLOCK_TRACE_MAX=<n>: n lines at most instead. PS2HOST_GPU_BLOCK_TRACE_SKIP=<text>[|<text>...]: lines
+   holding one of the texts are left out, not counted - God of War II's Z buffer, read as a 1024x1024 Z16 texture
+   every frame ("tbp 100 tbw 8 psm 32"), filled the 4,000 lines by frame 779 over its HUD texture's blocks. */
 struct BlockTrace {
     bool on = false;
     u32 lo = 0, hi = 0;
     unsigned long long f0 = 0, f1 = ~0ull;
-    int lines = 0;
+    long long lines = 0, max = 4000;
+    std::vector<std::string> skip;
 };
 BlockTrace& Trace() {
     static BlockTrace t = [] {
@@ -433,21 +461,31 @@ BlockTrace& Trace() {
                 made.hi = hi;
             }
         }
+        if (const char* m = std::getenv("PS2HOST_GPU_BLOCK_TRACE_MAX")) made.max = std::atoll(m);
+        if (const char* s = std::getenv("PS2HOST_GPU_BLOCK_TRACE_SKIP")) {
+            for (std::string all = s; !all.empty();) {
+                const std::size_t bar = all.find('|');
+                if (bar) made.skip.push_back(all.substr(0, bar));
+                all = bar == std::string::npos ? std::string() : all.substr(bar + 1);
+            }
+        }
         return made;
     }();
     return t;
 }
 void TraceBlocks(const Bridge& b, u32 begin, u32 end, const char* format, ...) {
     BlockTrace& t = Trace();
-    if (!t.on || b.frame < t.f0 || b.frame > t.f1 || end <= t.lo || begin > t.hi || t.lines >= 4000) return;
-    ++t.lines;
-    std::fprintf(stderr, "[blocks] f%llu p%llu ", (unsigned long long)b.frame,
-                 (unsigned long long)gs::TheGs().primitives());
+    if (!t.on || b.frame < t.f0 || b.frame > t.f1 || end <= t.lo || begin > t.hi || t.lines >= t.max) return;
+    char text[512];
     va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    std::vsnprintf(text, sizeof text, format, args);
     va_end(args);
-    std::fputc('\n', stderr);
+    for (const std::string& s : t.skip)
+        if (std::strstr(text, s.c_str())) return;
+    ++t.lines;
+    std::fprintf(stderr, "[blocks] f%llu p%llu %s\n", (unsigned long long)b.frame,
+                 (unsigned long long)gs::TheGs().primitives(), text);
 }
 
 /* Blocks [begin, end) whose copy on one side is behind the other's brought up
@@ -499,8 +537,26 @@ void Coherent(Bridge& b, u32 begin, u32 end, bool to_gpu) {
 
 /* `o` stale for `why`, in the rows over blocks [b0, b1) (all of it, past its
    blocks or by default). */
-void MarkStale(Owned& o, int why, u32 b0 = 0, u32 b1 = ~0u, const Pages* pages = nullptr, bool by16 = false) {
+void MarkStale(Owned& o, int why, u32 b0 = 0, u32 b1 = ~0u, const Pages* pages = nullptr, bool by16 = false,
+               const Owned* from = nullptr) {
     Mutate(kMutMarkStale);
+    // Where from: one image's drawing alone, or not (Owned::stale_mixed).
+    const auto from_key = from ? std::make_tuple(from->fbp, from->fbw, from->psm, from->depth)
+                               : std::tuple<u32, u32, u32, bool>{};
+    if (!o.stale) {
+        o.stale_mixed = !from;
+        o.stale_from = from_key;
+        o.stale_views_only = from != nullptr;
+        o.stale_newest = from_key;
+        o.stale_newest_serial = from ? from->drawn_serial : 0;
+    } else {
+        if (!from || o.stale_from != from_key) o.stale_mixed = true;
+        if (!from) o.stale_views_only = false;
+        else if (from->drawn_serial >= o.stale_newest_serial) {
+            o.stale_newest = from_key;
+            o.stale_newest_serial = from->drawn_serial;
+        }
+    }
     if (pages) {
         o.stale_pages |= *pages;
     } else if (b1 != ~0u && b0 < b1) {
@@ -701,14 +757,25 @@ void ApplyPatch(Bridge& b) {
     blocks.swap(b.patch.blocks);
     std::sort(blocks.begin(), blocks.end());
     blocks.erase(std::unique(blocks.begin(), blocks.end()), blocks.end());
-    u32 bytes = 0, base_mask = 0;
+    u32 bytes = 0, base_mask = 0, fixed = 0;
     switch (t.psm) {
         case 0x00: case 0x30: bytes = 4; base_mask = 0xFFFFFFFFu; break;          // CT32, Z32
         case 0x01: case 0x31: bytes = 3; base_mask = 0x00FFFFFFu; break;          // CT24, Z24
         case 0x02: case 0x0A: case 0x32: case 0x3A: bytes = 2; base_mask = 0xFFFFu; break;
         case 0x13: bytes = 1; base_mask = 0xFFu; break;                           // T8
         case 0x14: bytes = 0; base_mask = 0xFu; break;                            // T4
-        default: return;                    // (Touch sends no others here)
+        // The top byte / nibble of a CT32 word (Memory::Address gives the word): God of War II uploads its HUD's
+        // PSMT8H indices under a CT24 target and a Z24 buffer the GPU draws (fbp / zbp 8) - every block written in
+        // part, so patched, and dropped here before: the HUD a flat brown box, the soldiers magenta, whenever the
+        // upload met those blocks the GPU's (P1's R6-R8, 2026-11-26).
+        case 0x1B: bytes = 4; fixed = 0xFF000000u; break;                         // T8H
+        case 0x24: bytes = 4; fixed = 0x0F000000u; break;                         // T4HL
+        case 0x2C: bytes = 4; fixed = 0xF0000000u; break;                         // T4HH
+        default: {
+            static int told = 0;
+            if (told++ < 5) std::fprintf(stderr, "[gpu] a transfer's patch in format %02X dropped\n", unsigned(t.psm));
+            return;
+        }
     }
     const u8* memory = gs::TheGs().memory.data();
     std::map<u32, u32> masks;               // word -> its mask
@@ -718,7 +785,7 @@ void ApplyPatch(Bridge& b) {
             const u32 address = gs::Memory::Address(t.bp, t.bw, x % 2048, y % 2048, t.psm, &nibble);
             if (!std::binary_search(blocks.begin(), blocks.end(), address / 256)) continue;
             const u32 shift = bytes ? (address % 4) * 8 : (address % 4) * 8 + 4 * nibble;
-            masks[address / 4] |= base_mask << shift;
+            masks[address / 4] |= fixed ? fixed : base_mask << shift;
         }
     std::vector<u32> words;
     words.reserve(masks.size() * 3);
@@ -732,9 +799,22 @@ void ApplyPatch(Bridge& b) {
     ++b.patches;
 }
 
+/* The pixels a draw about to be made writes whole, every bit the image keeps (Use's `cover`): a sprite's corners
+   (OverwriteOf). Stale rows inside them need not come back first - the draw replaces them. */
+struct Cover {
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    int no = 0;                 // why it writes nothing whole (g_cover_no's index), 0: it does
+};
+u64 g_overwrites = 0;           // reloads not made: the draw that asked covered them (summary)
+// Reloads made though a draw asked, by why its cover did not do (summary): 0 not a draw (a texture read, a
+// shuffle's), 1 not a sprite, 2 blending, 3 alpha test, 4 DATE, 5 depth test, 6 FBMSK / ZMSK, 7 it samples the
+// image's own memory, 8 not the whole width, 9 not every stale row.
+u64 g_cover_no[10] = {};
+
 /* A target or depth buffer about to be drawn into or sampled: up to date with
    memory and whatever else the GPU drew over its blocks. */
-Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 height, u32 rows) {
+Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 height, u32 rows,
+           const Cover* cover = nullptr) {
     // Tens of thousands of draws a frame go to the same target as the one
     // before: that one, without the map (its elements stay put).
     static Owned* last = nullptr;
@@ -778,13 +858,35 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
         if (&other != &o && other.gpu_newer && other.dirty_begin < o.end && o.begin < other.dirty_end) {
             const u32 b0 = other.dirty_begin, b1 = other.dirty_end;
             WriteBack(b, other);
-            MarkStale(o, 3, b0, b1, nullptr, Is16(other.psm));
+            MarkStale(o, 3, b0, b1, nullptr, Is16(other.psm), &other);
         }
     o.checked = b.newer_epoch;
     if (o.stale) {
         // Loaded from the GPU's local memory, the CPU's writes there first -
         // and its own drawing not yet there: an image goes stale for rows
         // another drew over while newer than memory in rows of its own.
+        // The draw asking covers every stale row, all its width, writing every bit kept: nothing to bring back
+        // (PCSX2 likewise skips a target's preload where the draw overwrites it). Its own newer drawing elsewhere
+        // stays; the rows covered are the draw's next. PS2HOST_GPU_OVERWRITE=0: reloaded as before.
+        static const bool overwrite_skip = [] {
+            const char* e = std::getenv("PS2HOST_GPU_OVERWRITE");
+            return !(e && *e == '0');
+        }();
+        const u32 s0 = std::min(o.stale_row0, o.height), s1 = std::min(o.stale_row1, o.height);
+        const bool wide = cover && cover->x0 <= 0.0f && cover->x1 >= float(o.width);
+        const bool tall = cover && cover->y0 <= float(s0) && cover->y1 >= float(s1);
+        const int cover_no = !cover ? 0 : cover->no ? cover->no : !wide ? 8 : !tall ? 9 : -1;
+        if (cover_no >= 0) ++g_cover_no[cover_no];
+        if (cover_no < 0 && overwrite_skip) {
+            {
+                ++g_overwrites;
+                o.stale_row0 = 0;
+                o.stale_row1 = ~0u;
+                o.stale_pages.reset();
+                o.stale = o.stale_beyond = false;
+                return o;
+            }
+        }
         if (o.gpu_newer) WriteBack(b, o);
         Timed timed(Section::GpuSync);
         const TimelineStep step("sync: an image reloaded");
@@ -800,10 +902,152 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
         // race's depth into the frame's alpha): its own colour kept where only
         // alpha changed (ReloadKeepsColour) - not a picture as memory holds it.
         b.renderer->ReloadKeepsColour(o.by16 && !Is16(o.psm));
-        // Depth buffers come back whole: the renderer keeps one a target
-        // size over the same memory, and a part of one reloaded left the
-        // race's garage a few pixels off the software GS.
-        if ((r0 == 0 && r1 >= o.height) || depth) {
+        // Stale from one other view of the same memory alone (a 16-bit view of a 32-bit target, or the target from
+        // its view: the same FBP and FBW), that view up to date: from it at the internal resolution
+        // (ConvertTarget), not through memory's GS pixels - God of War II's picture came back in PS2 pixels every
+        // frame, from its RG-into-BA comb through a 16-bit view (the maintainer's 1920x1080 capture, 2026-11-27).
+        // Memory holds what that view does there (written back above, nothing newer: else not one view alone).
+        // PS2HOST_GPU_NO_CONVERT: through memory, as before.
+        // Or the same format at another width (God of War II's scratch buffer, drawn at FBW 1, read at TBW 8).
+        // Stale from several views and nothing else: from the one that drew last (Owned::stale_views_only), where its
+        // used rows (not only what it could hold) reach every page needed. PS2HOST_GPU_MULTI_CONVERT=0: one view only.
+        static const bool multi_convert = [] {
+            const char* e = std::getenv("PS2HOST_GPU_MULTI_CONVERT");
+            return !(e && *e == '0');
+        }();
+        const bool views = !o.stale_mixed || (multi_convert && o.stale_views_only);
+        const auto key = o.stale_mixed ? o.stale_newest : o.stale_from;
+        // (Its place in Bridge::owned: a depth buffer's Z24 and Z32 are one image there, under Z32 - Use's z_alias.
+        // Looked up by its own PSM, a Z24 depth buffer was never found: P1's GPU_LOG on 74ee534, "view gone" for
+        // God of War II's Z24-as-colour view from its Z24 buffer, ~2 a frame.)
+        auto lookup = key;
+        if (std::get<3>(lookup) && (std::get<2>(lookup) == gs::PSMZ24 || std::get<2>(lookup) == gs::PSMZ32))
+            std::get<2>(lookup) = gs::PSMZ32;
+        const auto covered = [&](const Owned& src) {
+            if (!o.stale_mixed) return true;
+            const u32 rows_end = r0 < r1 ? r1 : o.height;
+            return !src.stale_beyond && Blocks(o.fbp, o.fbw, o.psm, rows_end).second <= src.end;
+        };
+        const Owned* from = nullptr;
+        if (!depth && views && !std::get<3>(key) && std::get<0>(key) == o.fbp && b.renderer->CanConvert()) {
+            const u32 from_psm = std::get<2>(key), from_fbw = std::get<1>(key);
+            const bool c16 = o.psm == gs::PSMCT16 || o.psm == gs::PSMCT16S;
+            const bool from16 = from_psm == gs::PSMCT16 || from_psm == gs::PSMCT16S;
+            // (The same format at another width as well, 7c46b87: taken out again with the GPU hang in the
+            // maintainer's session on ed144fe, 2026-11-27 - not proven its cause, but new behaviour since the last
+            // good session.)
+            bool pair = from_fbw == o.fbw && ((c16 && from_psm == gs::PSMCT32) || (o.psm == gs::PSMCT32 && from16));
+            // The same format at another width, where the source image holds every page the rows asked for (all its
+            // FBW's columns, and blocks up to the last of those rows): each pixel's address in the other layout
+            // (convert.comp) - God of War II draws its glow chain as views of one memory at FBW 1, 2, 4 and 8 (the
+            // depth buffer's blocks), ~11 whole-image reloads through memory a frame, 15 % of the GPU at 5x (P1's
+            // PS2HOST_GPU_LOG on 281f153, 2026-12-03). PS2HOST_GPU_WIDTH_CONVERT=0: through memory.
+            static const bool width_convert = [] {
+                const char* e = std::getenv("PS2HOST_GPU_WIDTH_CONVERT");
+                return !(e && *e == '0');
+            }();
+            // And 32-bit words between the colour formats' block order and a Z format's taken as colour (CT24 views
+            // over a Z24-as-colour one, at any widths: convert.comp through zviews.glsl). Not a 32-bit image from a
+            // 24-bit one: its top byte is memory's, which the 24-bit image need not hold.
+            const Owned* other = nullptr;
+            if (auto it = b.owned.find(lookup); it != b.owned.end()) other = &it->second;
+            const auto words = [](u32 psm) { return psm == gs::PSMCT32 || psm == gs::PSMCT24 || psm == gs::PSMZ32 ||
+                                                    psm == gs::PSMZ24; };
+            const auto is24 = [](u32 psm) { return psm == gs::PSMCT24 || psm == gs::PSMZ24; };
+            const bool same = from_psm == o.psm;
+            const bool cross32 = words(from_psm) && words(o.psm) && (is24(o.psm) || !is24(from_psm));
+            if (!pair && width_convert && other && (from_fbw != o.fbw || from_psm != o.psm) && (same || cross32) &&
+                other->width >= 64 * other->fbw) {
+                const u32 rows_end = r0 < r1 ? r1 : o.height;
+                pair = Blocks(o.fbp, o.fbw, o.psm, rows_end).second <=
+                       Blocks(other->fbp, other->fbw, other->psm, other->height).second;
+            }
+            if (pair && other && other->width && !other->stale && other != &o && covered(*other)) from = other;
+        }
+        // A depth buffer read as a colour target, or that target's drawing back in the depth buffer (the same base
+        // and FBW, 32-bit formats), stale from the other alone: from it at the internal resolution as well - God of
+        // War II takes its Z buffer through a CT24 (or Z24-as-colour) target and back several times a frame, and
+        // through memory each trip left the depth in PS2 pixels and cost two full-size passes (P, 2026-12-01).
+        // PS2HOST_GPU_NO_ZCONVERT: through memory, as before.
+        const Owned* zfrom = nullptr;
+        static const bool no_zconvert = std::getenv("PS2HOST_GPU_NO_ZCONVERT") != nullptr;
+        // At another FBW as well (each one's own layout, zconvert.comp / zload.frag), where the other holds every page
+        // the rows need, as the colour views above (God of War II's CT24 glow views at FBW 1-8 over its Z24 buffer at
+        // FBW 8: P1's PS2HOST_GPU_LOG on 69bd495). PS2HOST_GPU_WIDTH_CONVERT=0: the same FBW only.
+        if (!from && !no_zconvert && views && std::get<3>(key) != depth && std::get<0>(key) == o.fbp &&
+            b.renderer->CanConvertDepth()) {
+            const u32 from_psm = std::get<2>(key), from_fbw = std::get<1>(key);
+            const u32 colour_psm = depth ? from_psm : o.psm, z_psm = depth ? o.psm : from_psm;
+            const bool z_ok = z_psm == gs::PSMZ32 || z_psm == gs::PSMZ24;
+            const bool colour_ok = colour_psm == gs::PSMCT32 || colour_psm == gs::PSMCT24 || colour_psm == gs::PSMZ32 ||
+                                   colour_psm == gs::PSMZ24;
+            static const bool width_convert = [] {
+                const char* e = std::getenv("PS2HOST_GPU_WIDTH_CONVERT");
+                return !(e && *e == '0');
+            }();
+            if (auto it = b.owned.find(lookup); z_ok && colour_ok && it != b.owned.end() && it->second.width &&
+                                             !it->second.stale && &it->second != &o && covered(it->second)) {
+                const Owned& other = it->second;
+                bool ok = from_fbw == o.fbw;
+                if (!ok && width_convert && other.width >= 64 * other.fbw) {
+                    const u32 rows_end = r0 < r1 ? r1 : o.height;
+                    ok = Blocks(o.fbp, o.fbw, o.psm, rows_end).second <=
+                         Blocks(other.fbp, other.fbw, other.psm, other.height).second;
+                }
+                if (ok) zfrom = &other;
+            }
+        }
+        if (!from && !zfrom) {
+            // Why not from another view (summary line; PS2HOST_GPU_LOG: the first 60 with both images): 0 stale from
+            // several, 1 from another base, 2 that view gone, 3 that view stale / empty / itself, 4 not its whole
+            // FBW's columns, 5 not the pages the rows need, 6 the formats (no rule), 7 new (nothing to convert from).
+            int why_not = 7;
+            const Owned* src = nullptr;
+            if (auto it = b.owned.find(lookup); it != b.owned.end()) src = &it->second;
+            const u32 rows_end = r0 < r1 ? r1 : o.height;
+            if (o.why == 0) why_not = 7;
+            else if (!views) why_not = 0;
+            else if (std::get<0>(key) != o.fbp) why_not = 1;
+            else if (!src) why_not = 2;
+            else if (!src->width || src->stale || src == &o) why_not = 3;
+            else if (src->width < 64 * src->fbw) why_not = 4;
+            else if (Blocks(o.fbp, o.fbw, o.psm, rows_end).second > Blocks(src->fbp, src->fbw, src->psm, src->height).second ||
+                     !covered(*src))
+                why_not = 5;
+            else why_not = 6;
+            ++g_convert_not[why_not];
+            static const bool gpu_log = std::getenv("PS2HOST_GPU_LOG") != nullptr;
+            static int lines = 0;
+            if (gpu_log && lines < 60 && why_not != 7) {
+                ++lines;
+                std::fprintf(stderr, "[gpu] reload %s %X/%u/%02X %ux%u rows %u-%u (why %d) not converted (%d) from %s "
+                             "%X/%u/%02X%s\n", depth ? "Z" : "C", unsigned(o.fbp), unsigned(o.fbw), unsigned(o.psm),
+                             unsigned(o.width), unsigned(o.height), unsigned(r0 < r1 ? r0 : 0), unsigned(rows_end),
+                             o.why, why_not, std::get<3>(key) ? "Z" : "C", unsigned(std::get<0>(key)),
+                             unsigned(std::get<1>(key)), unsigned(std::get<2>(key)),
+                             src ? (" " + std::to_string(src->width) + "x" + std::to_string(src->height)).c_str() : "");
+            }
+        }
+        if (from) {
+            if (gs::TheGs().trace)
+                std::fprintf(gs::TheGs().trace_out, "[gpu]   (converted from %X/%u/%02X at the internal resolution)\n",
+                             unsigned(from->fbp), unsigned(from->fbw), unsigned(from->psm));
+            ++b.converts;
+            b.renderer->ConvertTarget(o.fbp, o.fbw, o.psm, o.width, o.height, r0 < r1 ? r0 : 0,
+                                      r0 < r1 ? r1 - r0 : o.height, from->psm, from->fbw);
+        } else if (zfrom) {
+            if (gs::TheGs().trace)
+                std::fprintf(gs::TheGs().trace_out, "[gpu]   (converted from %s %X/%u/%02X at the internal resolution)\n",
+                             zfrom->depth ? "Z" : "C", unsigned(zfrom->fbp), unsigned(zfrom->fbw), unsigned(zfrom->psm));
+            ++b.converts;
+            const u32 row0 = r0 < r1 ? r0 : 0, nrows = r0 < r1 ? r1 - r0 : o.height;
+            if (depth)
+                b.renderer->ConvertTargetToDepth(o.fbp, o.width, o.height, o.fbw, o.psm, row0, nrows, zfrom->psm,
+                                                 zfrom->fbw);
+            else
+                b.renderer->ConvertDepthToTarget(o.fbp, o.fbw, o.psm, o.width, o.height, row0, nrows, zfrom->psm,
+                                                 zfrom->width, zfrom->height, zfrom->fbw);
+        } else if ((r0 == 0 && r1 >= o.height) || depth) {
             if (depth) b.renderer->DepthFromMemory(o.fbp, o.width, o.height, o.fbw, o.psm);
             else b.renderer->TargetFromMemory(o.fbp, o.fbw, o.psm, o.width, o.height);
         } else if (r0 < r1) {
@@ -900,11 +1144,92 @@ void Drew(Bridge& b, Owned& o, u32 x0, u32 x1, u32 y1, u32 y0) {
     for (auto& [key, other] : b.owned) {
         if (&other == &o || de <= other.begin || other.full_end <= db) continue;
         if (db < other.end) {
-            MarkStale(other, 2, db, de, &pages, Is16(o.psm));
+            MarkStale(other, 2, db, de, &pages, Is16(o.psm), &o);
         } else {
             other.stale_beyond = true;
         }
     }
+}
+
+/* Whether Drew(b, o, x0, x1, y1, y0) would take its quick way: the pages inside the rectangle the last draw outside
+   it marked - then it changes only what was drawn so far and the serials, nothing another image or the fast path
+   looks at (no stale marks, no mutation), and is the same done later for a union of such rectangles (Run). */
+bool DrewInRect(const Owned& o, u32 x0, u32 x1, u32 y1, u32 y0) {
+    if (!o.rect_dirty) return false;
+    const u32 shift = Is16(o.psm) ? 6 : 5, fbw = std::max(1u, o.fbw);
+    y1 = std::min(std::max(y1, y0 + 1), o.height);
+    y0 = std::min(y0, y1 - 1);
+    const u32 cx1 = std::min(x1, fbw * 64);
+    const u32 cx0 = std::min(x0, cx1 ? cx1 - 1 : 0);
+    const u32 r[4] = {cx0 / 64, (std::max(cx1, cx0 + 1) - 1) / 64, y0 >> shift, (y1 - 1) >> shift};
+    return r[0] >= o.rect[0] && r[1] <= o.rect[1] && r[2] >= o.rect[2] && r[3] <= o.rect[3];
+}
+
+/* Whether Drew(b, o, x0, x1, y1, y0) would be quiet: inside the marked rectangle (DrewInRect), or outside it but over
+   blocks and pages already dirty - Drew's `inside`, which moves the rectangle and the extents and marks nothing stale,
+   no mutation either (P1's counts on f920bfc: 10.8 M of the fast path's primitives fell outside the rectangle, and
+   each such ended the run kept back). A union of quiet ones is quiet too (inside the same dirty blocks and pages). */
+bool DrewQuiet(const Owned& o, u32 x0, u32 x1, u32 y1, u32 y0) {
+    if (DrewInRect(o, x0, x1, y1, y0)) return true;
+    if (!o.gpu_newer) return false;
+    const u32 shift = Is16(o.psm) ? 6 : 5, fbw = std::max(1u, o.fbw), row_blocks = fbw * 32;
+    y1 = std::min(std::max(y1, y0 + 1), o.height);
+    y0 = std::min(y0, y1 - 1);
+    const u32 db = o.begin + (y0 >> shift) * row_blocks;
+    const u32 de = o.begin + (((y1 - 1) >> shift) + 1) * row_blocks;
+    return db >= o.dirty_begin && de <= o.dirty_end && (PagesOf(o, x0, x1, y0, y1) & ~o.dirty_pages).none();
+}
+
+/* PS2HOST_GPU_RUNS=1 (step 1 of gow2 docs/gs_bulk_vertices_design_2026-12-02.md; the maintainer's OK 2026-12-02):
+   the fast path's primitives of one state, each drawn right after the one before and each inside its images'
+   marked rectangles (DrewInRect), kept back - their vertices copied - and handed over as one DrawTrianglesRun, the
+   images' Drew once for their union. Handed over (FlushRun) before anything else reaches the renderer or the
+   images: every other way through OnDrawOne, the GS's hooks into the bridge, and Gs::on_flush (SIGNAL / FINISH /
+   LABEL, privileged writes, a frame's end, the GS ring going empty). Only with the GS on its own thread.
+   Default ON since 2026-12-03 (God of War II night series: 63/63 exact, no variant loses, 1080p +18 %;
+   ZOE 168/168); PS2HOST_GPU_RUNS=0 turns it off. */
+struct PendingRun {
+    bool active = false;
+    const void* key = nullptr;                      // the fast path's state it is of
+    bool gouraud = false;                           // ...its gouraud then
+    Owned* target = nullptr;
+    Owned* depth = nullptr;
+    u32 x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+    // (Its primitives go straight into the renderer's run - RunBegin / RunAdd / RunEnd: copied once.)
+};
+PendingRun g_run;
+bool RunsOn() {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_RUNS");
+        return !(e && *e == '0');
+    }();
+    return on;
+}
+// PS2HOST_GPU_RUNS's counts (GpuShadowSummary): primitives kept in runs, runs handed over, and the fast path's
+// primitives not kept: 0 a target sampled, 1 outside the marked rectangles, 2 not right after the last draw.
+u64 g_run_kept = 0, g_run_flushes = 0, g_run_refused[3] = {};
+// Why runs were handed over: 0-3 Gs::on_flush's (SIGNAL/FINISH/LABEL, privileged, frame, the GS ring's end), 4 the
+// next primitive of another state or image, 5 OnDrawOne's other ways (a miss, a shuffle, one not kept), 6 the
+// bridge's GS hooks (memory, writes, CLUT, transfer patch), 7 the display wait.
+enum RunWhy { kRunNewState = 4, kRunOtherWay = 5, kRunHook = 6, kRunPresent = 7, kRunWhys = 8 };
+u64 g_run_why[kRunWhys] = {};
+
+void LeanOff();                                     // (the lean fast path ends with its run: Lean)
+/* What last left the lean way off (counted per GS batch draw that found it off, PS2HOST_GS_STATS=3): 0-7 FlushRun's
+   why (RunWhy, Gs::on_flush's), 8 an AA1 triangle's inside and edge points, 9 a kept draw of generation 0 (or a
+   shuffle sprite, a texture dump). And AA1 triangles and their edge points drawn (OnDrawTimed). */
+int g_lean_off_cause = 0;
+u64 g_aa1_triangles = 0, g_aa1_points = 0;
+void FlushRun(Bridge& b, int why) {
+    if (!g_run.active) return;
+    g_run.active = false;
+    LeanOff();
+    g_lean_off_cause = why;
+    ++g_run_flushes;
+    ++g_run_why[why];
+    b.renderer->RunEnd();
+    if (g_run.target) Drew(b, *g_run.target, g_run.x0, g_run.x1, g_run.y1, g_run.y0);
+    if (g_run.depth) Drew(b, *g_run.depth, g_run.x0, g_run.x1, g_run.y1, g_run.y0);
 }
 
 /* The pages of target `o` a primitive sampling it as a TW x TH texture can
@@ -1016,13 +1341,107 @@ bool LoadClut(Bridge& b, u64 tex0, u64 texa) {
     const bool csm2 = Bits(tex0, 55, 1);
     const u32 csa = csm2 ? 0 : Bits(tex0, 56, 5);
     const u32 rows = ClutRowsOf(psm, csa);
-    if (csm2 || !GpuHolds(b, cbp, cbp + 8)) {
+    // PS2HOST_GPU_CPU_CLUT=1 (diagnosis): every load by the GS model, the GPU's blocks brought back first (the
+    // model's on_memory) - no CLUT only the GPU holds (God of War II's brown HUD / magenta soldiers, 2026-11-26).
+    // =8 / =4: only the 8-bit / only the 4-bit loads so (halving what is suspect).
+    static const char* const cpu_clut_value = std::getenv("PS2HOST_GPU_CPU_CLUT");
+    // (=0 or empty: off, as unset - a port's default can be overridden by the environment.)
+    static const int cpu_clut = !cpu_clut_value || !cpu_clut_value[0] || cpu_clut_value[0] == '0' ? 0
+                              : cpu_clut_value[0] == '8' ? 8 : cpu_clut_value[0] == '4' ? 4 : 1;
+    const bool eight_bit = psm == gs::PSMT8 || psm == gs::PSMT8H;
+    const bool forced = cpu_clut == 1 || (cpu_clut == 8 && eight_bit) || (cpu_clut == 4 && !eight_bit);
+    // Only the blocks the load reads (Gs::ClutSourceBlocks; PS2HOST_GPU_CLUT_ALL_BLOCKS=1: all 8, as before).
+    static const bool all_blocks = std::getenv("PS2HOST_GPU_CLUT_ALL_BLOCKS") != nullptr;
+    const u32 source_end = cbp + (all_blocks ? 8u : gs::Gs::ClutSourceBlocks(tex0));
+    const bool cpu_way = csm2 || forced || !GpuHolds(b, cbp, source_end);
+    // A load whose blocks are the CPU's beside blocks the GPU holds newer (God of War II's glow CLUT at 3100: 0-3
+    // the EE's transfer, 4-7 target 188's, every picture): the CPU's, nothing brought back - and the GPU's
+    // recording ended here. Without the end the HUD turned brown and the soldiers magenta: some state a recording
+    // keeps goes wrong across such a load (P1's R1-R5, 2026-11-26: a full wait or a recording's end makes it
+    // right, a drain of the renderer thread or no renderer thread does not; which state is still open). Its cost:
+    // a submission a picture, where bringing blocks 4-7 back was a wait for the GPU, 5.6 ms a picture.
+    // PS2HOST_GPU_CLUT_NO_KICK=1 (diagnosis, 2026-11-27): the blocks as above, no recording's end - whether the end
+    // is still needed now the renamed textures are fixed (3104ec5: the magenta soldiers were those).
+    // =flush (diagnosis, 2026-11-27): only the renderer's pending batches recorded there (Flush), the recording not
+    // handed over - NO_KICK alone turned the HUD brown again: is it the batches' order, or the submission's end?
+    static const char* const no_kick_value = std::getenv("PS2HOST_GPU_CLUT_NO_KICK");
+    static const bool no_kick = no_kick_value != nullptr, flush_only = no_kick && std::strcmp(no_kick_value, "flush") == 0;
+    if (cpu_way && !csm2 && !all_blocks && GpuHolds(b, cbp, cbp + 8)) {
+        if (flush_only) b.renderer->Flush();
+        else if (!no_kick) b.renderer->Kick();
+    }
+    // PS2HOST_GPU_CLUT_DRAIN=1 (diagnosis, 2026-11-26): a load over blocks the GPU holds newer waits for all the GPU
+    // has queued first - nothing read into the CPU's copy, nothing else changed. With PS2HOST_GPU_CLUT_SOURCE_ONLY
+    // (God of War II's HUD brown without the wait): clean = the wait's timing hides it; brown = the CPU's copy of
+    // the blocks the load does not read is what mattered.
+    // =2: only the renderer thread's queue played to here (HasTarget: a drain, a map lookup) - no GPU wait. Clean
+    // with 2 = the GS thread and the renderer thread race; brown with 2, clean with 1 = the GPU's own timing.
+    static const char* const clut_drain = std::getenv("PS2HOST_GPU_CLUT_DRAIN");
+    if (clut_drain && clut_drain[0] && GpuHolds(b, cbp, cbp + 8)) {
+        if (clut_drain[0] == '2') {
+            (void)b.renderer->HasTarget(0, 0, 0);
+        } else if (clut_drain[0] == '3') {
+            // =3: the recording handed to the GPU here (Kick: a submission's boundary), nothing waited for - R3 and
+            // R4 (no renderer thread) brown, deterministic: the extra boundary of =1's wait, or its waiting?
+            b.renderer->Kick();
+        } else {
+            static std::vector<u8> scratch(256);
+            b.renderer->MemoryRead(0, 1, scratch.data());   // (a read-back's wait, its block 0 thrown away)
+        }
+    }
+    // PS2HOST_GPU_CLUT_LOG=<from frame> (diagnosis): a load's way and what lies over its blocks, 400 lines
+    // (PS2HOST_GPU_CLUT_LOG_MAX: more, for [clutuse] too - the brown HUD's onset varies by run).
+    static const char* const clut_log = std::getenv("PS2HOST_GPU_CLUT_LOG");
+    static const unsigned long long clut_log_from = clut_log ? std::strtoull(clut_log, nullptr, 10) : 0;
+    static const int clut_log_max = std::getenv("PS2HOST_GPU_CLUT_LOG_MAX")
+                                    ? std::atoi(std::getenv("PS2HOST_GPU_CLUT_LOG_MAX")) : 400;
+    static int clut_log_lines = 0;
+    // The GPU-way loads, and model-way loads while rows are the GPU's only (the way back) - GoW II makes ~130
+    // model-way loads a picture, 400 lines gone in three (P1, 2026-11-26).
+    if (clut_log && b.frame >= clut_log_from && clut_log_lines < clut_log_max &&
+        (!cpu_way || (b.clut_gpu & ~b.clut_cpu))) {
+        ++clut_log_lines;
+        std::string over;
+        for (const auto& [key, o] : b.owned)
+            if (o.begin < cbp + 8 && cbp < o.full_end) {
+                char one[96];
+                std::snprintf(one, sizeof one, " [%s %X/%u/%02X %s dirty %X-%X]", o.depth ? "Z" : "C",
+                              unsigned(o.fbp), unsigned(o.fbw), unsigned(o.psm), o.gpu_newer ? "gpu-newer" : "",
+                              unsigned(o.dirty_begin), unsigned(o.dirty_end));
+                over += one;
+            }
+        std::string states;
+        for (u32 i = 0; i < 8; ++i) {
+            const u8 st = b.blocks[(cbp + i) & 0x3FFF];
+            states += st == Bridge::kCpuNewer ? 'C' : st == Bridge::kGpuNewer ? 'G' : '.';
+        }
+        std::fprintf(stderr, "[clutload] frame %llu prim %llu: psm %02X cbp %X cpsm %02X csa %u cld %u texa %llX -> "
+                     "%s; rows %04X model %04X gpu %04X; blocks %s%s\n",
+                     (unsigned long long)b.frame, (unsigned long long)gs::TheGs().primitives(), unsigned(psm),
+                     unsigned(cbp), unsigned(cpsm), unsigned(csa), unsigned(Bits(tex0, 61, 3)),
+                     (unsigned long long)texa, cpu_way ? "CPU" : "GPU", unsigned(rows), unsigned(b.clut_cpu),
+                     unsigned(b.clut_gpu), states.c_str(), over.c_str());
+    }
+    if (cpu_way) {
         b.clut_cpu |= rows;
         b.clut_gpu &= ~rows;
         return false;
     }
     Timed timed(Section::GpuSync);
     const TimelineStep step("sync: a CLUT load");
+    // A transfer's pending patch first (as Sync does): the load reads the GPU's memory copy, which has the
+    // transfer's bytes over blocks the GPU drew only once patched. Without it a CLUT loaded the GPU way missed them
+    // (God of War II under --gpu: brown HUD box, magenta soldiers; right with every load the GS model's, 2026-11-26).
+    if (!b.patch.blocks.empty()) {
+        static int told = 0;
+        if (told < 20) {
+            ++told;
+            std::fprintf(stderr, "[gpu] a CLUT load (cbp %X) with a transfer's patch pending (%zu blocks): applied "
+                         "first (frame %llu)\n", unsigned(cbp), b.patch.blocks.size(),
+                         (unsigned long long)b.frame);
+        }
+        ApplyPatch(b);
+    }
     for (auto& [key, o] : b.owned)
         if (o.gpu_newer && o.dirty_begin < cbp + 8 && cbp < o.dirty_end) WriteBack(b, o);
     Coherent(b, cbp, cbp + 8, true);
@@ -1034,6 +1453,86 @@ bool LoadClut(Bridge& b, u64 tex0, u64 texa) {
     load.texa_lo = u32(texa & 0x80FF);
     load.ta1 = Bits(texa, 32, 8);
     b.renderer->ClutFromMemory(load);
+    // PS2HOST_GPU_CLUT_CHECK=1 (diagnosis, 2026-11-26): the CLUT the GPU loaded, read back, against the entries
+    // the GS model's load makes of the same blocks of the GPU's memory copy (read back too; nothing else changes).
+    // Mismatches logged, 60 at most. God of War II's brown HUD / magenta soldiers go away with no GPU-way loads
+    // (PS2HOST_GPU_CPU_CLUT): a wrong load here, or a right one used wrongly after.
+    static const bool clut_check = std::getenv("PS2HOST_GPU_CLUT_CHECK") != nullptr;
+    if (clut_check && (cpsm == gs::PSMCT32 || cpsm == gs::PSMCT24 || cpsm == gs::PSMCT16 || cpsm == gs::PSMCT16S ||
+                       cpsm == 0)) {
+        static gs::Memory scratch;
+        static u64 checks = 0, bad = 0;
+        static int lines = 0;
+        ++checks;
+        for (u32 i = 0; i < 8; ++i) {
+            const u32 block = (cbp + i) & 0x3FFF;
+            b.renderer->MemoryRead(block, block + 1, scratch.data() + std::size_t(block) * 256);
+        }
+        u32 gpu[256];
+        if (b.renderer->ReadClut(gpu)) {
+            const bool eight = load.eight;
+            const u32 count = eight ? 256 : 16;
+            const u32 read_psm = cpsm == 0 ? u32(gs::PSMCT32) : cpsm;
+            u32 first = ~0u, wrong = 0, want_first = 0, got_first = 0;
+            for (u32 i = 0; i < count; ++i) {
+                u32 x, y;
+                if (eight) {
+                    const u32 p = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
+                    x = p % 16, y = p / 16;
+                } else {
+                    x = i % 8, y = i / 8;
+                }
+                const u32 raw = scratch.Read(cbp, 1, x, y, read_psm);
+                u32 want;
+                if (read_psm == gs::PSMCT32) {
+                    want = raw;
+                } else if (read_psm == gs::PSMCT24) {
+                    const u32 rgb = raw & 0xFFFFFF;
+                    want = rgb | ((Bits(texa, 15, 1) && !rgb) ? 0 : Bits(texa, 0, 8)) << 24;
+                } else {
+                    const u32 r = (raw & 31) << 3, g = ((raw >> 5) & 31) << 3, bl = ((raw >> 10) & 31) << 3;
+                    const u32 a = (raw & 0x8000) ? Bits(texa, 32, 8)
+                                                 : ((Bits(texa, 15, 1) && !(raw & 0x7FFF)) ? 0 : Bits(texa, 0, 8));
+                    want = r | g << 8 | bl << 16 | a << 24;
+                }
+                const u32 slot = eight ? i : (csa * 16 + i) % 256;
+                if (gpu[slot] != want) {
+                    if (first == ~0u) first = slot, want_first = want, got_first = gpu[slot];
+                    ++wrong;
+                }
+            }
+            if (wrong) {
+                ++bad;
+                if (lines < 60) {
+                    ++lines;
+                    std::fprintf(stderr, "[clutcheck] frame %llu prim %llu: cbp %X cpsm %02X csa %u %s: %u of %u "
+                                 "entries wrong, first [%u] GPU %08X want %08X (check %llu, bad %llu)\n",
+                                 (unsigned long long)b.frame, (unsigned long long)gs::TheGs().primitives(),
+                                 unsigned(cbp), unsigned(cpsm), unsigned(csa), eight ? "8-bit" : "4-bit",
+                                 unsigned(wrong), unsigned(count), unsigned(first), unsigned(got_first),
+                                 unsigned(want_first), (unsigned long long)checks, (unsigned long long)bad);
+                }
+            }
+            if ((checks & 0xFFF) == 0)
+                std::fprintf(stderr, "[clutcheck] %llu GPU-way loads checked, %llu wrong (frame %llu)\n",
+                             (unsigned long long)checks, (unsigned long long)bad, (unsigned long long)b.frame);
+        }
+    }
+    // PS2HOST_GPU_CLUT_BOTH=1 (diagnosis): the GS model loads it too (its way, on_memory first) and the rows count
+    // as both's - the bookkeeping of a model-way load, the GPU's CLUT the GPU-way load's (no ClutRows upload over
+    // it): brown with it = what the GPU loaded or when; clean = the bookkeeping after a GPU-way load (2026-11-26).
+    static const bool clut_both = std::getenv("PS2HOST_GPU_CLUT_BOTH") != nullptr;
+    // PS2HOST_GPU_CLUT_SYNC=1 (diagnosis): a GPU-way load as ever, but its blocks then brought back to the CPU as
+    // the model's load would (Sync): CLUT_BOTH clean, a GPU-way load brown - the blocks' states and the CPU's copy,
+    // or the model's CLUT state (id, changes, made CLUTs)?
+    static const bool clut_sync = std::getenv("PS2HOST_GPU_CLUT_SYNC") != nullptr;
+    if (clut_sync && !clut_both) Sync(b, cbp, cbp + 8, false);
+    if (clut_both) {
+        b.clut_gpu |= rows;
+        b.clut_cpu |= rows;
+        ++b.gpu_clut_loads;
+        return false;
+    }
     b.clut_gpu |= rows;
     b.clut_cpu &= ~rows;
     for (u32 r = 0; r < 16; ++r)
@@ -1414,7 +1913,10 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
             u32 exact = 0, wrap = 0;
             if (!no_wrap) TextureBlocks(mips.tbp[n], mips.tbw[n], psm, w, h, &exact, &wrap);
             t.begin = std::min(t.begin, mips.tbp[n]);
-            t.end = std::max(t.end, std::min(16384u, std::max(plain, exact)));
+            // The exact blocks where known, not the old range's page more: God of War II's 128x128 PSMT8H at
+            // TBP 0 (blocks 0-FF) reached to 0x120, into its Z buffer at block 0x100, and every Z draw had it
+            // decoded again - ~250 times a frame, most of the GPU's decode time (P, 2026-12-01).
+            t.end = std::max(t.end, std::min(16384u, no_wrap ? plain : exact));
             t.wrap_full = std::max(t.wrap_full, wrap);
             // PS2HOST_GPU_RANGE_LOG: each new texture whose range the wrap fix widened (once per shape).
             static const bool range_log = std::getenv("PS2HOST_GPU_RANGE_LOG") != nullptr;
@@ -1525,9 +2027,30 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
     const bool was_valid = t.valid;
     bool main_drawn = false, wrap_unknown = false;
     u32 wrap_drawn_pages = 0;
+    // A texture of the words' top bytes alone (PSMT8H, PSMT4HL, PSMT4HH) is not drawn over by a CT24 target's
+    // drawing: it never writes them, and its write-back keeps them (swizzle.comp). God of War II keeps an 8-bit
+    // texture (TBP 0, 128x128 PSMT8H) under a CT24 target it draws (FBP 0, FBW 2) - decoded again after each of
+    // its sprites, ~260 times a frame, most of the GPU's decode time (P, 2026-12-01). (Not a depth buffer's:
+    // Z24 and Z32 are one image, its format the last drawn.) PS2HOST_GPU_TOP_BYTE_OVER=1: drawn over, as before.
+    static const bool top_byte_over = std::getenv("PS2HOST_GPU_TOP_BYTE_OVER") != nullptr;
+    const bool top_bytes = !top_byte_over && (psm == gs::PSMT8H || psm == gs::PSMT4HL || psm == gs::PSMT4HH);
     for (const Owned* o : t.over)
-        if (o->drawn_serial > t.decoded_serial && ((o->begin < t.end && t.begin < o->drawn_end) || wrap_drawn(o))) {
+        if (top_bytes && !o->depth && o->psm == gs::PSMCT24) {
+            continue;
+        } else if (o->drawn_serial > t.decoded_serial &&
+                   ((o->begin < t.end && t.begin < o->drawn_end) || wrap_drawn(o))) {
             const bool main = o->begin < t.end && t.begin < o->drawn_end;
+            // PS2HOST_GPU_OVER_LOG=<tbp, hex>: which image's drawing puts that texture out of date (200 lines).
+            static const char* const over_log = std::getenv("PS2HOST_GPU_OVER_LOG");
+            static int over_lines = 0;
+            if (over_log && t.valid && tbp == u32(std::strtoul(over_log, nullptr, 16)) && over_lines < 200) {
+                ++over_lines;
+                std::fprintf(stderr, "[over] frame %llu prim %llu: tex psm %02X tbp %X drawn over by %s %X/%u/%02X "
+                             "blocks %X-%X (drawn to %X)%s\n", (unsigned long long)b.frame,
+                             (unsigned long long)gs::TheGs().primitives(), unsigned(psm), unsigned(tbp),
+                             o->depth ? "Z" : "C", unsigned(o->fbp), unsigned(o->fbw), unsigned(o->psm),
+                             unsigned(o->begin), unsigned(o->full_end), unsigned(o->drawn_end), main ? "" : " (wrap)");
+            }
             if (t.valid) why = main ? 2 : 3;
             t.valid = false;
             if (main) {
@@ -1667,7 +2190,9 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
             b.clut_gpu |= b.clut_cpu;
         }
         Mutate(kMutClutRows);
-        TraceBlocks(b, 0, 16384, "texture decoded on the GPU: tbp %X tbw %u psm %02X %ux%u (blocks %X-%X)%s",
+        // Its own blocks (one wrapping past the end of memory: from 0 on too) - not every decode under the trace.
+        TraceBlocks(b, t.wrap_end ? 0 : t.begin, t.end,
+                    "texture decoded on the GPU: tbp %X tbw %u psm %02X %ux%u (blocks %X-%X)%s",
                     unsigned(tbp), unsigned(tbw), unsigned(psm), unsigned(tw), unsigned(th), unsigned(t.begin),
                     unsigned(t.end), tbp >= 0x3F00 ? " <- near the end of memory" : "");
         b.renderer->TextureFromMemory(t.renderer_key, d);
@@ -1675,18 +2200,31 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
         // GPU has it, to gpu_tex_<n>_<primitive>.bmp (the CPU's beside it as
         // cpu_tex_<n>.bmp) - what a draw sampled, against the GS model.
         // (The switches read once: a decode is dozens of times a frame.)
+        // PS2HOST_GPU_TEXDUMP_FROM=<frame>: none before that frame; each with its frame, the CLUT the draw
+        // reads (palette: indices decoded, the CLUT looked up in the draw; else baked) and the GS model's first
+        // entries there (God of War II's HUD under --gpu, a flat brown box every other picture, 2026-11-25).
         static const char* const texdump = std::getenv("PS2HOST_GPU_TEXDUMP");
+        static const unsigned long long texdump_from =
+            std::getenv("PS2HOST_GPU_TEXDUMP_FROM") ? std::strtoull(std::getenv("PS2HOST_GPU_TEXDUMP_FROM"), nullptr, 10) : 0;
         static const bool count_decodes = std::getenv("PS2HOST_GPU_COUNT") != nullptr;
         if (const char* want = texdump) {
             static int dumped = 0;
-            if (tbp == u32(std::strtoul(want, nullptr, 16)) && dumped < 64) {
+            if (tbp == u32(std::strtoul(want, nullptr, 16)) && dumped < 64 && b.frame >= texdump_from) {
                 std::vector<u32> pixels;
                 u32 w = 0, h = 0;
                 if (b.renderer->ReadTexture(t.renderer_key, &pixels, &w, &h)) {
                     const std::string n = std::to_string(dumped) + "_" + std::to_string(gs::TheGs().primitives());
                     if (std::FILE* raw = std::fopen(("gpu_tex_" + n + ".rgba").c_str(), "wb")) { std::fwrite(pixels.data(), 4, pixels.size(), raw); std::fclose(raw); }
-                    std::fprintf(stderr, "[texdump] %s: %ux%u psm %02X, %s\n", n.c_str(), unsigned(w), unsigned(h),
-                                 unsigned(psm), gpu_holds_now ? "from the GPU's memory" : "from the CPU's");
+                    std::fprintf(stderr, "[texdump] %s: frame %llu %ux%u psm %02X, %s\n", n.c_str(),
+                                 (unsigned long long)b.frame, unsigned(w), unsigned(h), unsigned(psm),
+                                 gpu_holds_now ? "from the GPU's memory" : "from the CPU's");
+                    const auto& clut = gs::TheGs().Clut();
+                    const u32 csa = Bits(c.tex0, 56, 5) % 16;
+                    std::fprintf(stderr, "[texdump]   cbp %X csa %u cld %u %s; rows %04X, model's %04X, GPU's %04X; "
+                                 "model's entries %08X %08X %08X %08X\n", unsigned(Bits(c.tex0, 37, 14)), unsigned(csa),
+                                 unsigned(Bits(c.tex0, 61, 3)), palette ? "palette" : "baked", unsigned(clut_rows),
+                                 unsigned(b.clut_cpu), unsigned(b.clut_gpu), unsigned(clut[csa * 16]),
+                                 unsigned(clut[csa * 16 + 1]), unsigned(clut[csa * 16 + 2]), unsigned(clut[csa * 16 + 3]));
                     // Where its blocks stand: its range, the state of the first 0x60 blocks (where a
                     // texture past the end of memory wraps to), the GPU images over them.
                     std::string states;
@@ -1723,6 +2261,33 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
         Timed timed(Section::GpuSync);
         const TimelineStep step("sync: a texture decoded on the GPU");
         gpu_holds_now = true;
+        // PS2HOST_GPU_CLUT_LOG: a decode through CLUT rows only the GPU has (a GPU-way load's), 200 lines.
+        static const char* const clut_log = std::getenv("PS2HOST_GPU_CLUT_LOG");
+        static const unsigned long long clut_log_from = clut_log ? std::strtoull(clut_log, nullptr, 10) : 0;
+        static int clut_use_lines = 0;
+        static const int clut_use_max = std::getenv("PS2HOST_GPU_CLUT_LOG_MAX")
+                                        ? std::atoi(std::getenv("PS2HOST_GPU_CLUT_LOG_MAX")) : 200;
+        if (clut_log && b.frame >= clut_log_from && (clut_rows & ~b.clut_cpu) && clut_use_lines < clut_use_max) {
+            ++clut_use_lines;
+            std::fprintf(stderr, "[clutuse] frame %llu prim %llu: psm %02X blocks %X-%X %ux%u cbp %X csa %u; rows %04X "
+                         "model %04X gpu %04X; key %llX\n", (unsigned long long)b.frame,
+                         (unsigned long long)gs::TheGs().primitives(), unsigned(psm), unsigned(t.begin),
+                         unsigned(t.end), unsigned(tw), unsigned(th), unsigned(Bits(c.tex0, 37, 14)),
+                         unsigned(Bits(c.tex0, 56, 5)), unsigned(clut_rows), unsigned(b.clut_cpu),
+                         unsigned(b.clut_gpu), (unsigned long long)t.renderer_key);
+        }
+        // A transfer's pending patch first, as for a CLUT load the GPU way (LoadClut): the decode reads the
+        // GPU's memory copy.
+        if (!b.patch.blocks.empty()) {
+            static int told = 0;
+            if (told < 20) {
+                ++told;
+                std::fprintf(stderr, "[gpu] a texture decoded on the GPU (tbp %X) with a transfer's patch pending "
+                             "(%zu blocks): applied first (frame %llu)\n", unsigned(t.begin),
+                             b.patch.blocks.size(), (unsigned long long)b.frame);
+            }
+            ApplyPatch(b);
+        }
         gpu_decode();
         t.replaced = t.pack_pending = false;
         b.Validated(&t);
@@ -1775,6 +2340,11 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
         } else {
             ++b.unchanged;
             t.decoded_serial = b.serial;
+            static const char* const kept_dump = std::getenv("PS2HOST_GPU_TEXDUMP");
+            if (kept_dump && tbp == u32(std::strtoul(kept_dump, nullptr, 16)))
+                std::fprintf(stderr, "[texdump] frame %llu prim %llu: memory the same, the decode kept (%s)\n",
+                             (unsigned long long)b.frame, (unsigned long long)gs::TheGs().primitives(),
+                             palette ? "palette" : "baked");
         }
         b.Validated(&t);
         t.decoded = true;
@@ -1981,10 +2551,73 @@ struct WordPixels {
    DrawTrianglesAgain: its state the last one drawn only if nothing has
    drawn since. */
 u64 g_draws = 0;
+// Which draw came last (DrawOn's `site`), and for the fast-path primitives whose state was not the renderer's last
+// draw, which one came between (the run count's split, 2026-12-02): 0 the fast path, 1/2 COLCLAMP 0 wrapped (up,
+// down), 3 a shuffle's depth quad, 4 the slow path, 5 the slow path's depth copy.
+int g_last_draw_site = 0;
+u64 g_run_broken_by[8] = {};
 
-void DrawOn(Bridge& s, const ps2gpu::GsDrawState& state, const ps2gpu::GsVertex* v, std::size_t n) {
+void DrawOn(Bridge& s, const ps2gpu::GsDrawState& state, const ps2gpu::GsVertex* v, std::size_t n, int site) {
     ++g_draws;
+    g_last_draw_site = site;
     s.renderer->DrawTriangles(state, v, n);
+}
+
+/* COLCLAMP 0 - the blend's result taken modulo 256 - for an additive blend (Cs * FIX / 128 + Cd, FIX at most
+   0x80) the blender cannot do: it clamps. Where every channel written adds 128 or more (k), the GS's sum wraps
+   to Cd - (256 - k) whenever Cd >= 256 - k: drawn as that subtraction (Cd - Cs', the blender's REVERSE_SUBTRACT;
+   Cs' = 256 - k), the rest as they are - God of War II's shadow volumes count in G, front faces +1, back faces
+   +0xFF (= -1); clamped, every back face left its pixel in shadow and the shadows were the volumes' whole
+   outlines, coarse blocks (the maintainer's session 2026-12-01; the software GS and PCSX2 right). Exact but where
+   a count would go below 0 or past 255 (then the GS wraps, the blender clamps). False where it does not apply
+   (other blends, a partly masked channel, not triangles): drawn as before. */
+bool DrawWrapped(Bridge& s, const ps2gpu::GsDrawState& state, const ps2gpu::GsVertex* v, std::size_t n) {
+    using ps2gpu::BlendAlpha;
+    using ps2gpu::BlendColour;
+    if (!state.blend || state.a != BlendColour::Source || state.b != BlendColour::Zero ||
+        state.c != BlendAlpha::Fix || state.d != BlendColour::Dest || state.fix > 0x80 || n % 3 != 0 ||
+        Is16(state.psm) || state.textured || state.fog)         // (Cs the vertex colour as it is)
+        return false;
+    // The channels written: each byte of FBMSK all kept or all written.
+    bool written[3];
+    for (int ch = 0; ch < 3; ++ch) {
+        const u32 bits = (state.fbmsk >> (8 * ch)) & 0xFFu;
+        if (bits != 0 && bits != 0xFFu) return false;
+        written[ch] = bits == 0 && !(state.psm == gs::PSMCT24 && ch > 2);
+    }
+    const auto add = [&](u8 c) { return (u32(c) * state.fix) >> 7; };
+    static thread_local std::vector<ps2gpu::GsVertex> up, down;
+    up.clear();
+    down.clear();
+    for (std::size_t t = 0; t < n; t += 3) {
+        bool wraps = true, any = false;
+        for (std::size_t i = t; i < t + 3 && wraps; ++i)
+            for (int ch = 0; ch < 3; ++ch) {
+                if (!written[ch]) continue;
+                any = true;
+                const u8 c = ch == 0 ? v[i].r : ch == 1 ? v[i].g : v[i].b;
+                if (add(c) < 128) wraps = false;
+            }
+        if (!wraps || !any) {
+            up.insert(up.end(), v + t, v + t + 3);
+            continue;
+        }
+        for (std::size_t i = t; i < t + 3; ++i) {
+            ps2gpu::GsVertex w = v[i];
+            if (written[0]) w.r = u8(256u - add(v[i].r));
+            if (written[1]) w.g = u8(256u - add(v[i].g));
+            if (written[2]) w.b = u8(256u - add(v[i].b));
+            down.push_back(w);
+        }
+    }
+    if (down.empty()) return false;
+    if (!up.empty()) DrawOn(s, state, up.data(), up.size(), 1);
+    ps2gpu::GsDrawState sub = state;            // (0 - Cs') * 0x80 / 128 + Cd
+    sub.a = BlendColour::Zero;
+    sub.b = BlendColour::Source;
+    sub.fix = 0x80;
+    DrawOn(s, sub, down.data(), down.size(), 2);
+    return true;
 }
 
 /* A sprite's Z into its own colour target's memory (OnDraw's z_as_colour),
@@ -2093,9 +2726,182 @@ bool ZIntoColour(Bridge& s, Owned& target, const ps2gpu::GsDrawState& state, u32
         quad[3].x = bx, quad[3].y = ay;
         quad[4].x = bx, quad[4].y = by;
         quad[5].x = ax, quad[5].y = by;
-        DrawOn(s, zs, quad, 6);
+        DrawOn(s, zs, quad, 6, 3);
         Drew(s, target, u32(q.x0 + q.dx), u32(q.x1 + q.dx), u32(q.y1 + q.dy), u32(q.y0 + q.dy));
     }
+    return true;
+}
+
+/* A sprite's pixels (FST coordinates), as the software GS draws it (gs_draw.cpp DrawSprite): [ceil x0, ceil x1) x
+   [ceil y0, ceil y1) inside the scissor, into q*; and whether each one's nearest texel - floor of u and v, stepped
+   from the first vertex in float as DrawSprite steps them - is the pixel plus one (du, dv) for all of them. Checked
+   along a row and down a column (u depends on x alone, v on y alone); kept for the sprite's place. */
+bool SpriteOneToOne(const gs::Vertex& a, const gs::Vertex& b, const gs::Context& c, int* qx0, int* qx1, int* qy0,
+                    int* qy1, int* du, int* dv) {
+    const float ua = float(a.u) / 16.0f, va = float(a.v) / 16.0f, ub = float(b.u) / 16.0f, vb = float(b.v) / 16.0f;
+    const float x0 = std::min(a.x, b.x), x1 = std::max(a.x, b.x), y0 = std::min(a.y, b.y), y1 = std::max(a.y, b.y);
+    if (x0 < 0.0f || y0 < 0.0f) return false;
+    *qx0 = std::max(int(std::ceil(x0)), int(Bits(c.scissor, 0, 11)));
+    *qx1 = std::min(int(std::ceil(x1)), int(Bits(c.scissor, 16, 11)) + 1);
+    *qy0 = std::max(int(std::ceil(y0)), int(Bits(c.scissor, 32, 11)));
+    *qy1 = std::min(int(std::ceil(y1)), int(Bits(c.scissor, 48, 11)) + 1);
+    if (*qx1 <= *qx0 || *qy1 <= *qy0) return true;
+    // Stepped as the software GS steps them, by default since the maintainer's play check (2026-12-02, "alles
+    // korrekt"; 63 of 63 pictures identical, God of War II at 1080p 47 -> 55 pictures a second: its comb on the
+    // 32-bit picture, no 16-bit round trips). PS2HOST_GPU_SHUFFLE_RELAXED=0: whole corners and 16 texel units a
+    // pixel only, as before.
+    static const bool relaxed = [] {
+        const char* e = std::getenv("PS2HOST_GPU_SHUFFLE_RELAXED");
+        return !(e && *e == '0');
+    }();
+    if (!relaxed) {
+        const gs::Vertex& lo = a.x <= b.x ? a : b;
+        const gs::Vertex& hi = a.x <= b.x ? b : a;
+        const gs::Vertex& top = a.y <= b.y ? a : b;
+        const gs::Vertex& bottom = a.y <= b.y ? b : a;
+        if (lo.x != std::floor(lo.x) || hi.x != std::floor(hi.x) || top.y != std::floor(top.y) ||
+            bottom.y != std::floor(bottom.y))
+            return false;
+        const int ix0 = int(lo.x), ix1 = int(hi.x), iy0 = int(top.y), iy1 = int(bottom.y);
+        if ((lo.u & 15) != 8 || (top.v & 15) != 8 || int(hi.u) - int(lo.u) != (ix1 - ix0) * 16 ||
+            int(bottom.v) - int(top.v) != (iy1 - iy0) * 16)
+            return false;
+        *du = int(lo.u >> 4) - ix0;
+        *dv = int(top.v >> 4) - iy0;
+        return true;
+    }
+    static std::map<std::tuple<float, float, float, float, u32, u32, u32, u32, u64>, std::pair<bool, std::pair<int, int>>>
+        known;
+    const auto key = std::make_tuple(a.x, a.y, b.x, b.y, u32(a.u), u32(a.v), u32(b.u), u32(b.v), c.scissor);
+    if (auto it = known.find(key); it != known.end()) {
+        *du = it->second.second.first;
+        *dv = it->second.second.second;
+        return it->second.first;
+    }
+    const float sx = x1 > x0 ? (ub - ua) / (b.x - a.x) : 0.0f, sy = y1 > y0 ? (vb - va) / (b.y - a.y) : 0.0f;
+    const int ou = int(std::floor(ua + (float(*qx0) - a.x) * sx)) - *qx0;
+    const int ov = int(std::floor(va + (float(*qy0) - a.y) * sy)) - *qy0;
+    bool ok = true;
+    for (int x = *qx0; x < *qx1 && ok; ++x) ok = int(std::floor(ua + (float(x) - a.x) * sx)) - x == ou;
+    for (int y = *qy0; y < *qy1 && ok; ++y) ok = int(std::floor(va + (float(y) - a.y) * sy)) - y == ov;
+    if (known.size() > 4096) known.clear();
+    known.emplace(key, std::make_pair(ok, std::make_pair(ou, ov)));
+    *du = ou;
+    *dv = ov;
+    return ok;
+}
+
+/* The image to shuffle in for a 16-bit view at (FBP, FBW): the 32-bit target there or the view's own 16-bit image,
+   whichever the GPU drew into last (the other one comes from it when it is next used: ConvertTarget) - so that a run
+   of shuffles, some done here and some drawn as they are, stays on one image and never trips between the two. */
+Owned* ShuffleImage(Bridge& s, u32 fbp, u32 fbw, u32 psm16, bool* is16) {
+    Owned* wide = nullptr;
+    Owned* narrow = nullptr;
+    if (auto at = s.owned.find(std::make_tuple(fbp, fbw, u32(gs::PSMCT32), false)); at != s.owned.end() && at->second.width)
+        wide = &at->second;
+    if (auto at = s.owned.find(std::make_tuple(fbp, fbw, psm16, false)); at != s.owned.end() && at->second.width)
+        narrow = &at->second;
+    *is16 = narrow && (!wide || narrow->drawn_serial > wide->drawn_serial);
+    return *is16 ? narrow : wide;
+}
+
+/* Shuffle's other kind (2026-12-02, God of War II's comb: three CT32 -> CT16 -> CT32 round trips of its picture a
+   frame, ~12 % of the GPU at 1080p): the texels a 16-bit view of a colour image - a 32-bit target's (CT16 / CT16S
+   over it), or a 16-bit image's own - and the sprite's view a 32-bit target's or a 16-bit image's own
+   (ShuffleImage: whichever is newer, each side). Done as the GS would through memory (shuffle16.comp), checked
+   once for each sprite's place: every pixel and texel inside its image; and where texture and target are one
+   image, each texel in its pixel's own word (God of War II's G into A: a word's low half into its high half) -
+   else drawn as it is. Q: the pixels drawn [qx0, qx1) x [qy0, qy1); the texel the pixel plus (du, dv).
+   PS2HOST_GPU_NO_SHUFFLE16: never. */
+bool ShuffleFromColour(Bridge& s, const gs::Gs::DrawCall& call, const gs::Context& c, u32 frame_psm,
+                       const std::array<int, 4>& q, int du, int dv, u32 fbp, u32 fbw, u32 tbp, u32 tbw, u32 tex_psm,
+                       Owned* colour_over_depth = nullptr) {
+    if (!s.renderer->CanShuffle16()) return false;
+    bool dst16 = false, src16 = false;
+    Owned* target = ShuffleImage(s, fbp, fbw, frame_psm, &dst16);
+    // (A Z16 texture: the colour image over the depth buffer that holds its memory now - Shuffle's choice.)
+    Owned* source = colour_over_depth ? colour_over_depth : ShuffleImage(s, tbp / 32, tbw, tex_psm, &src16);
+    if (!target || !source) return false;
+    Owned& t = *target;
+    Owned& o = *source;
+    const int qx0 = q[0], qx1 = q[1], qy0 = q[2], qy1 = q[3];
+    // Each pixel's and texel's word (or 16-bit pixel) in its image; one image: the texel in the pixel's own word.
+    static std::map<std::tuple<u32, u32, u32, u32, u32, u32, int, int, int, int, int, int, u32, u32>, bool> verdicts;
+    const auto key = std::make_tuple(fbp | t.fbp << 16 | u32(dst16) << 31, fbw, frame_psm,
+                                     tbp | o.fbp << 16 | u32(src16) << 31, tbw, tex_psm, qx0, qy0, qx1, qy1, du, dv,
+                                     t.width | t.height << 16, o.width | o.height << 16);
+    auto known = verdicts.find(key);
+    if (known == verdicts.end()) {
+        static WordPixels target_words, source_words;
+        const std::vector<u32>* tw32 = dst16 ? nullptr : &target_words.For(t.fbp * 32, t.fbw, gs::PSMCT32, t.width, t.height);
+        const std::vector<u32>* sw32 = src16 ? nullptr : &source_words.For(o.fbp * 32, o.fbw, gs::PSMCT32, o.width, o.height);
+        const bool one = &t == &o;
+        bool ok = true;
+        for (int y = qy0; y < qy1 && ok; ++y)
+            for (int x = qx0; x < qx1 && ok; ++x) {
+                const int tx = x + du, ty = y + dv;
+                u32 nibble = 0, dst_word = 0, src_word = 0;
+                if (dst16) {
+                    ok = u32(x) < t.width && u32(y) < t.height;
+                } else {
+                    dst_word = (gs::Memory::Address(fbp * 32, fbw, u32(x), u32(y), frame_psm, &nibble) >> 2) & ((1u << 20) - 1);
+                    ok = (*tw32)[dst_word] != 0;
+                }
+                if (!ok) break;
+                if (src16) {
+                    ok = tx >= 0 && ty >= 0 && u32(tx) < o.width && u32(ty) < o.height;
+                } else {
+                    const u32 src = gs::Memory::Address(tbp, tbw, u32(tx), u32(ty), tex_psm, &nibble);
+                    src_word = (src >> 2) & ((1u << 20) - 1);
+                    // (A CT24 image's top byte is not memory's: a texel in a word's upper half not read from it.)
+                    ok = tx >= 0 && ty >= 0 && (*sw32)[src_word] != 0 && !(o.psm == gs::PSMCT24 && (src & 2));
+                }
+                if (ok && one) ok = dst16 ? (tx == x && ty == y) : src_word == dst_word;
+            }
+        if (verdicts.size() > 4096) verdicts.clear();
+        known = verdicts.emplace(key, ok).first;
+    }
+    if (!known->second) return false;
+    const u32 fbmsk = u32(c.frame >> 32);
+    u32 write16 = 0;
+    for (u32 k = 0; k < 5; ++k) {
+        if (!((fbmsk >> (3 + k)) & 1)) write16 |= 1u << k;
+        if (!((fbmsk >> (11 + k)) & 1)) write16 |= 1u << (5 + k);
+        if (!((fbmsk >> (19 + k)) & 1)) write16 |= 1u << (10 + k);
+    }
+    if (!(fbmsk >> 31)) write16 |= 0x8000;
+    if (!write16) return true;
+    Use(s, o.fbp, o.fbw, o.psm, false, o.width, o.height, 1);       // (growing neither)
+    Use(s, t.fbp, t.fbw, t.psm, false, t.width, t.height, 1);
+    ps2gpu::GsShuffle sh;
+    sh.fbp = t.fbp;
+    sh.fbw = t.fbw;
+    sh.view_fbp = fbp;
+    sh.view_psm = frame_psm;
+    sh.x0 = qx0;
+    sh.y0 = qy0;
+    sh.x1 = qx1;
+    sh.y1 = qy1;
+    sh.du = du;
+    sh.dv = dv;
+    sh.tbp = tbp;
+    sh.tbw = tbw;
+    sh.tex_psm = tex_psm;
+    sh.write16 = write16;
+    sh.ta0 = Bits(call.texa, 0, 8);
+    sh.ta1 = Bits(call.texa, 32, 8);
+    sh.aem = Bits(call.texa, 15, 1) != 0;
+    sh.fba = Bits(c.fba, 0, 1) != 0;
+    sh.src_kind = src16 ? 2 : 1;
+    sh.img_fbp = o.fbp;
+    sh.img_fbw = o.fbw;
+    sh.img_psm = o.psm;
+    sh.img_width = o.width;
+    sh.img_height = o.height;
+    sh.dst16 = dst16;
+    s.renderer->ChannelShuffle(sh);
+    if (dst16) Drew(s, t, u32(qx0), u32(qx1), u32(qy1), u32(qy0));
+    else Drew(s, t, u32(qx0) / 64 * 64, (u32(qx1) + 63) / 64 * 64, (u32(qy1) + 63) / 64 * 32, u32(qy0) / 64 * 32);
     return true;
 }
 
@@ -2117,7 +2923,8 @@ bool Shuffle(Bridge& s, const gs::Gs::DrawCall& call, const gs::Context& c, u32 
     static const bool off = std::getenv("PS2HOST_GPU_NO_SHUFFLE") != nullptr;
     if (off || call.count < 2 || !s.renderer->CanShuffle()) return false;
     const u32 tex_psm = Bits(c.tex0, 20, 6);
-    if (tex_psm != gs::PSMZ16 && tex_psm != gs::PSMZ16S) return false;
+    const bool colour = tex_psm == gs::PSMCT16 || tex_psm == gs::PSMCT16S;     // ShuffleFromColour, below
+    if (tex_psm != gs::PSMZ16 && tex_psm != gs::PSMZ16S && !colour) return false;
     if (!Bits(c.tex0, 34, 1) || Bits(c.tex0, 35, 2) != 1) return false;          // TCC, DECAL
     if ((call.prim >> 5) & 1 || !((call.prim >> 8) & 1)) return false;          // no fog; UV
     if (((call.prim >> 6) & 1) && !(Bits(c.alpha, 0, 2) == Bits(c.alpha, 2, 2) && Bits(c.alpha, 6, 2) == 0))
@@ -2129,29 +2936,21 @@ bool Shuffle(Bridge& s, const gs::Gs::DrawCall& call, const gs::Context& c, u32 
     if (Bits(test, 16, 1) && Bits(test, 17, 2) != 1) return false;              // ZTST ALWAYS
     if (!Bits(c.zbuf, 32, 1)) return false;                                     // ZMSK
     if (Bits(c.tex1, 5, 4)) return false;                                       // MMAG, MMIN nearest
-    const gs::Vertex& a = call.vertices[0];
-    const gs::Vertex& b = call.vertices[1];
-    const gs::Vertex& lo = a.x <= b.x ? a : b;
-    const gs::Vertex& hi = a.x <= b.x ? b : a;
-    const gs::Vertex& top = a.y <= b.y ? a : b;
-    const gs::Vertex& bottom = a.y <= b.y ? b : a;
-    if (lo.x != std::floor(lo.x) || hi.x != std::floor(hi.x) || top.y != std::floor(top.y) ||
-        bottom.y != std::floor(bottom.y) || lo.x < 0 || top.y < 0)
-        return false;
-    const int x0 = int(lo.x), x1 = int(hi.x), y0 = int(top.y), y1 = int(bottom.y);
-    if ((lo.u & 15) != 8 || (top.v & 15) != 8 || int(hi.u) - int(lo.u) != (x1 - x0) * 16 ||
-        int(bottom.v) - int(top.v) != (y1 - y0) * 16)
-        return false;
-    const int du = int(lo.u >> 4) - x0, dv = int(top.v >> 4) - y0;
-    // The pixels drawn: the sprite inside the scissor.
-    const int qx0 = std::max(x0, int(Bits(c.scissor, 0, 11))), qx1 = std::min(x1, int(Bits(c.scissor, 16, 11)) + 1);
-    const int qy0 = std::max(y0, int(Bits(c.scissor, 32, 11))), qy1 = std::min(y1, int(Bits(c.scissor, 48, 11)) + 1);
+    // The pixels drawn - the sprite's [ceil x0, ceil x1) x [ceil y0, ceil y1) inside the scissor - and each one's
+    // texel as the software GS takes it (gs_draw.cpp's DrawSprite, the nearest: floor of u and v, stepped in float):
+    // the pixel plus (du, dv) for all of them, or not done here. (Whole corners only until 2026-12-02: God of War
+    // II's comb sprites end at y 1023.375 - rows 0-1023, each its own texel row - and were drawn through 16-bit
+    // images, three round trips of the picture a frame.)
+    int qx0 = 0, qx1 = 0, qy0 = 0, qy1 = 0, du = 0, dv = 0;
+    if (!SpriteOneToOne(call.vertices[0], call.vertices[1], c, &qx0, &qx1, &qy0, &qy1, &du, &dv)) return false;
     if (qx1 <= qx0 || qy1 <= qy0) return true;                                  // nothing drawn
     const int tw = 1 << std::min(Bits(c.tex0, 26, 4), 10u), th = 1 << std::min(Bits(c.tex0, 30, 4), 10u);
     if (qx0 + du < 0 || qy0 + dv < 0 || qx1 + du > tw || qy1 + dv > th) return false;
     const u32 fbp = Bits(c.frame, 0, 9), fbw = std::max(1u, Bits(c.frame, 16, 6));
     const u32 tbp = Bits(c.tex0, 0, 14), tbw = std::max(1u, Bits(c.tex0, 14, 6));
     if (tbp % 32) return false;
+    if (colour)
+        return ShuffleFromColour(s, call, c, frame_psm, {qx0, qx1, qy0, qy1}, du, dv, fbp, fbw, tbp, tbw, tex_psm);
     Owned* target = nullptr;
     if (auto at = s.owned.find(std::make_tuple(fbp, fbw, u32(gs::PSMCT32), false)); at != s.owned.end())
         target = &at->second;
@@ -2166,6 +2965,32 @@ bool Shuffle(Bridge& s, const gs::Gs::DrawCall& call, const gs::Context& c, u32 
             (!depth || o.fbp > depth->fbp))
             depth = &o;
     if (!depth) return false;
+    // The depth buffer's memory drawn into since through another image (God of War II draws a CT24 view over its Z
+    // just before its depth comb): the depth image is not what memory holds there - its blocks came out wrong
+    // (P1's software-GS check, 2026-12-02). A CT24 / CT32 view at the same base and width: from that image
+    // (ShuffleFromColour, its 16-bit view as Z16 addresses it); any other newer image over those blocks: drawn as
+    // it is.
+    {
+        // A CT24 / CT32 view at the same base and width: always from it - Use() brings it to what memory holds (the
+        // depth buffer written back first where that is newer), which the depth image itself need not be: in God of
+        // War II the view was written back after its drawing and the depth image, not marked stale, kept the old
+        // bits (P1's diagnosis, 5a8b871 / d676af1: with the view 63 of 63 identical, by serials or by unwritten
+        // drawing never chosen). Any other image drawn over the blocks and not written back: drawn as it is.
+        Owned* newer_colour = nullptr;
+        for (auto& [k, o] : s.owned) {
+            if (&o == depth || !o.width) continue;
+            const bool view = !o.depth && o.fbp == depth->fbp && o.fbw == tbw &&
+                              (o.psm == gs::PSMCT24 || o.psm == gs::PSMCT32);
+            if (view) {
+                if (!newer_colour || o.drawn_serial > newer_colour->drawn_serial) newer_colour = &o;
+                continue;
+            }
+            if (o.gpu_newer && o.dirty_begin < depth->full_end && depth->begin < o.dirty_end) return false;
+        }
+        if (newer_colour)
+            return ShuffleFromColour(s, call, c, frame_psm, {qx0, qx1, qy0, qy1}, du, dv, fbp, fbw, tbp, tbw, tex_psm,
+                                     newer_colour);
+    }
     Owned& t = *target;
     Owned& z = *depth;
     const u32 zpsm = z.psm;
@@ -2233,11 +3058,491 @@ bool Shuffle(Bridge& s, const gs::Gs::DrawCall& call, const gs::Context& c, u32 
     return true;
 }
 
+void OnDrawOne(const gs::Gs::DrawCall& call);
+
+/* A primitive (Gs::on_draw). AA1 (PRIM bit 7) on an untextured triangle as the software GS draws it (gs_aa1.h):
+   its inside with alpha 0x80 (without ABE every pixel's; blended either way), then each edge pixel as a point,
+   its coverage the alpha (with ABE only where the alpha is 0x80), no depth written - God of War II's button
+   icons, outlines under a pixel wide (2026-11-26). Textured AA1 triangles still drawn without it. */
+/* PS2HOST_GS_STATS=1 (P, 2026-12-02): the GS thread's time in the bridge by its own clock (the time-stamp counter;
+   the sampler's split of that thread did not hold: taking ~20 % of it away by its account changed nothing) - every
+   primitive's OnDraw, and of it the fast path's misses; a line every 60 frames (GpuShadowFrame). */
+const bool kGsStats = [] {
+    const char* e = std::getenv("PS2HOST_GS_STATS");
+    return e && *e && *e != '0';
+}();
+u64 g_stats_draw_ticks = 0, g_stats_draws = 0, g_stats_slow_ticks = 0, g_stats_slows = 0;
+// PS2HOST_GS_STATS=2: OnDrawOne's fast path in three: to the triangles made (Triangles), to the fast path's choice,
+// its body - each from the stamp before (g_stats_mark).
+const bool kGsStatsSplit = [] {
+    const char* e = std::getenv("PS2HOST_GS_STATS");
+    return e && *e == '2';
+}();
+u64 g_stats_split[3] = {}, g_stats_mark = 0;
+// PS2HOST_GS_STATS=3: LeanDraw alone (the lean fast path's own time), against OnDraw's.
+const bool kGsStatsLean = [] {
+    const char* e = std::getenv("PS2HOST_GS_STATS");
+    return e && *e == '3';
+}();
+u64 g_stats_lean_ticks = 0, g_stats_leans = 0;
+inline void StatsStep(int i) {
+    if (!kGsStatsSplit) return;
+    const u64 now = ps2rt::Ticks();
+    if (i >= 0) g_stats_split[i] += now - g_stats_mark;
+    g_stats_mark = now;
+}
+struct TicksInto {
+    u64& sum;
+    u64 began;
+    explicit TicksInto(u64& into) : sum(into), began(ps2rt::Ticks()) {}
+    TicksInto(const TicksInto&) = delete;
+    TicksInto& operator=(const TicksInto&) = delete;
+    ~TicksInto() { sum += ps2rt::Ticks() - began; }
+};
+
+void OnDrawTimed(const gs::Gs::DrawCall& call);
 void OnDraw(const gs::Gs::DrawCall& call) {
+    if (!kGsStats) return OnDrawTimed(call);
+    ++g_stats_draws;
+    TicksInto timed{g_stats_draw_ticks};
+    OnDrawTimed(call);
+}
+
+void OnDrawTimed(const gs::Gs::DrawCall& call) {
+    const u32 type = u32(call.prim & 7);
+    if (!((call.prim >> 7) & 1) || type < 3 || type > 5 || call.count < 3) return OnDrawOne(call);
+    if ((call.prim >> 4) & 1) {
+        static bool told = false;
+        if (!told) {
+            told = true;
+            std::fprintf(stderr, "[gpu] AA1 on a textured triangle: drawn without its edges (frame %llu)\n",
+                         (unsigned long long)g_bridge->frame);
+        }
+        return OnDrawOne(call);
+    }
+    const bool abe = (call.prim >> 6) & 1, iip = (call.prim >> 3) & 1;
+    const u64 aa1 = u64(1) << 7, abe_bit = u64(1) << 6;
+    ++g_aa1_triangles;
+    struct Cause {
+        ~Cause() { g_lean_off_cause = 8; }
+    } cause;
+    gs::Vertex inside[3] = {call.vertices[0], call.vertices[1], call.vertices[2]};
+    if (!abe)
+        for (gs::Vertex& v : inside) v.a = 0x80;
+    gs::Gs::DrawCall in = call;
+    in.generation = 0;                  // other registers than the GS's: compared
+    in.prim = (call.prim & ~aa1) | abe_bit;
+    in.vertices = inside;
+    in.count = 3;
+    OnDrawOne(in);
+    // The edge pixels: points, no depth written (ZBUF.ZMSK in a copy of the context).
+    static gs::Context edge_context;
+    edge_context = *call.context;
+    edge_context.zbuf |= u64(1) << 32;
+    const gs::Context& c = *call.context;
+    const gs::Vertex& a = call.vertices[0];
+    const gs::Vertex& b = call.vertices[1];
+    const gs::Vertex& d = call.vertices[2];
+    const double area = (double(b.x) - a.x) * (double(d.y) - a.y) - (double(b.y) - a.y) * (double(d.x) - a.x);
+    if (area == 0) return;
+    const float vx[3] = {a.x, b.x, d.x}, vy[3] = {a.y, b.y, d.y};
+    gs::AaTriangleEdges(vx, vy, int(Bits(c.scissor, 0, 11)), int(Bits(c.scissor, 32, 11)),
+                        int(Bits(c.scissor, 16, 11)), int(Bits(c.scissor, 48, 11)),
+                        [&](int x, int y, double px, double py, int cov) {
+        // The attributes at the edge's point (barycentric, as the software GS's).
+        const double w1 = ((px - a.x) * (double(d.y) - a.y) - (py - a.y) * (double(d.x) - a.x)) / area;
+        const double w2 = ((double(b.x) - a.x) * (py - a.y) - (double(b.y) - a.y) * (px - a.x)) / area;
+        const double c1 = std::clamp(w1, 0.0, 1.0), c2 = std::clamp(w2, 0.0, 1.0 - c1), c0 = 1.0 - c1 - c2;
+        const auto mix = [&](double p, double q, double r) { return p * c0 + q * c1 + r * c2; };
+        gs::Vertex p = d;
+        if (iip) {
+            p.r = u8(mix(a.r, b.r, d.r));
+            p.g = u8(mix(a.g, b.g, d.g));
+            p.b = u8(mix(a.b, b.b, d.b));
+            p.a = u8(mix(a.a, b.a, d.a));
+        }
+        p.fog = u8(mix(a.fog, b.fog, d.fog));
+        p.z = u32(std::clamp(mix(a.z, b.z, d.z), 0.0, 4294967295.0));
+        if (!abe || p.a == 0x80) p.a = u8(cov);
+        p.x = float(x);
+        p.y = float(y);
+        gs::Gs::DrawCall e = call;
+        e.generation = 0;
+        e.prim = (call.prim & ~(aa1 | 7)) | abe_bit;       // a point
+        e.context = &edge_context;
+        e.vertices = &p;
+        e.count = 1;
+        ++g_aa1_points;
+        OnDrawOne(e);
+    });
+}
+
+/* OnDrawOne's fast path: the registers of the primitive before, and nothing changed since - its state, target and
+   depth buffer again (most of a frame's tens of thousands of primitives; the lookups and checks were half the GS
+   thread's time). */
+struct FastState {
+    bool valid = false;
+    u64 mutations = 0, clut_mutations = 0;
+    const gs::Context* context = nullptr;
+    u64 regs[12] = {};
+    u32 rows = 0, zmax = 0;
+    ps2gpu::GsDrawState state;
+    Owned* target = nullptr;
+    Owned* depth = nullptr;
+    Owned* source = nullptr;    // a target sampled as the texture: fast only while it is not stale
+    bool draws_colour = false;
+    u32 y_offset = 0, t_offset = 0, th = 1;     // Containing's: the target's rows, the texture's
+    u64 last_draw = ~0ull;      // g_draws after the last draw of this state
+    // The GS's register generation the registers were last found the same in (DrawCall::generation; 0 none):
+    // the same again, they are - no comparison (2026-12-02).
+    u64 generation = 0;
+    const Cached* partial = nullptr;    // its texture decoded in part: fast only inside that part
+};
+FastState g_fast;
+
+/* The lean fast path (PS2HOST_GPU_RUNS, 2026-12-03): a primitive of the run kept back's own generation, context and
+   PRIM, with nothing mutated since - everything OnDrawOne decides per state (the register array and its compare,
+   frame and scissor fields, the fast path's condition, the run's checks) is as it was for the one before, so only
+   what is its own is done: its triangles, its bounds and scissor test, DrewQuiet for its images, its vertices into
+   the run. Anything else (rows past the state's, a partly decoded texture, offsets, another gouraud, a Drew that
+   would not be quiet): false before anything is changed, and OnDrawOne takes it the whole way. */
+struct Lean {
+    bool on = false;
+    u64 generation = 0, prim = 0, mutations = 0;
+    const gs::Context* context = nullptr;
+    bool fst = false;
+    u32 tw = 1, th = 1, frame_width = 0, frame_height = 0;
+    int sx0 = 0, sx1 = 0, sy0 = 0, sy1 = 0;
+};
+Lean g_lean;
+void LeanOff() { g_lean.on = false; }
+/* Why a GS batch's draw went to OnDraw, not the lean way (counted, in the summary): [0] lean off, [1] no run open,
+   [2] another generation (or none), [3] another PRIM or context, [4] a display wait or a dump, [5] LeanDraw said no.
+   And LeanDraw's no: [0] partial / offsets / mutations, [1] more rows, [2] another gouraud, [3] target not quiet,
+   [4] depth not quiet. */
+u64 g_batch_slow[6] = {}, g_lean_no[5] = {};
+u64 g_lean_off_by[10] = {};     // [0]'s draws by g_lean_off_cause
+/* A GS batch's draw that LeanDraw (or RawLean) just declined: OnDrawOne does not try the lean way again for it (the
+   same Triangles and checks twice - P1's counts on d440b4a, God of War II: each "more rows" counted twice). */
+bool g_lean_tried = false;
+/* The fast state's rows, or more of them in the same rows of pages of the target and the depth buffer (OnDrawOne's
+   same_pages: every check by rows goes through Blocks, so it decides the same) - then those rows become the fast
+   state's, so that the lean ways take the next such primitive too (P1, d440b4a at 1080p: ~3,500 of God of War II's
+   batch draws a frame went to OnDrawOne for "more rows" alone). PS2HOST_GPU_FAST_ROWS=0: rows <= the fast state's. */
+bool FastRowsCover(FastState& fast, const gs::Context& c, u32 rows) {
+    if (rows <= fast.rows) return true;
+    static const bool fast_rows = [] {
+        const char* e = std::getenv("PS2HOST_GPU_FAST_ROWS");
+        return !(e && e[0] == '0');
+    }();
+    if (!fast_rows || fast.y_offset) return false;
+    const ps2gpu::GsDrawState& fs = fast.state;
+    const u32 zpsm = 0x30 | Bits(c.zbuf, 24, 4);
+    if (Blocks(fs.fbp, fs.fbw, fs.psm, rows) != Blocks(fs.fbp, fs.fbw, fs.psm, fast.rows) ||
+        Blocks(fs.zbp, fs.fbw, zpsm, rows) != Blocks(fs.zbp, fs.fbw, zpsm, fast.rows))
+        return false;
+    fast.rows = rows;
+    return true;
+}
+
+bool LeanDraw(Bridge& s, const gs::Gs::DrawCall& call) {
+    FastState& fast = g_fast;
+    if (fast.y_offset || fast.t_offset || fast.mutations != g_mutations) return ++g_lean_no[0], false;
+    ps2gpu::GsVertex v[6];
+    bool gouraud = (call.prim >> 3) & 1;
+    const std::size_t n = Triangles(call, g_lean.fst, g_lean.tw, g_lean.th, v, &gouraud);
+    if (!n) return true;                            // (as OnDrawOne: nothing drawn)
+    // A texture decoded in part: inside that part, as OnDrawOne's fast path checks (inside_decoded) - God of War II's
+    // fight, P1 on 8bb3626: ~950 batch draws a frame went to OnDrawOne for it alone, where its fast path took them.
+    if (fast.partial) {
+        u32 w = g_lean.tw, h = g_lean.th;
+        DecodeExtent(*call.context, g_lean.tw, g_lean.th, 1, v, n, &w, &h);
+        if (w > fast.partial->dec_w || h > fast.partial->dec_h) return ++g_lean_no[0], false;
+    }
+    float lo_x = v[0].x, lo_y = v[0].y, hi_x = v[0].x, hi_y = v[0].y;
+    for (std::size_t i = 1; i < n; ++i) {
+        lo_x = std::min(lo_x, v[i].x);
+        lo_y = std::min(lo_y, v[i].y);
+        hi_x = std::max(hi_x, v[i].x);
+        hi_y = std::max(hi_y, v[i].y);
+    }
+    const float fw = float(g_lean.frame_width), fh = float(g_lean.frame_height);
+    const float low_x = std::min(fw, lo_x), high_x = std::max(0.0f, hi_x);
+    const float low_y = std::min(fh, lo_y), high_y = std::max(0.0f, hi_y);
+    u32 x0 = u32(std::clamp(std::floor(low_x), 0.0f, fw));
+    u32 x1 = u32(std::clamp(std::ceil(high_x), 0.0f, fw));
+    u32 y0 = u32(std::clamp(std::floor(low_y), 0.0f, fh));
+    u32 y1 = u32(std::clamp(std::ceil(high_y), 0.0f, fh));
+    y0 = std::max(y0, u32(std::max(g_lean.sy0, 0)));
+    x0 = std::max(x0, u32(std::max(g_lean.sx0, 0)));
+    x1 = std::min(x1, u32(g_lean.sx1 + 1));
+    y1 = std::min(y1, u32(g_lean.sy1 + 1));
+    {
+        const float left = float(std::max(g_lean.sx0, 0)), top = float(std::max(g_lean.sy0, 0));
+        const float right = float(std::min(g_lean.sx1, int(g_lean.frame_width) - 1));
+        const float bottom = float(std::min(g_lean.sy1, int(g_lean.frame_height) - 1));
+        if (std::floor(hi_x) < left || std::ceil(lo_x) > right || std::floor(hi_y) < top || std::ceil(lo_y) > bottom)
+            return true;                            // (as OnDrawOne: wholly outside the scissor)
+    }
+    if (!FastRowsCover(fast, *call.context, std::max(1u, y1))) return ++g_lean_no[1], false;
+    if (gouraud != g_run.gouraud) return ++g_lean_no[2], false;
+    if (g_run.target && !DrewQuiet(*g_run.target, x0, x1, y1, y0)) return ++g_lean_no[3], false;
+    if (g_run.depth && !DrewQuiet(*g_run.depth, x0, x1, y1, y0)) return ++g_lean_no[4], false;
+    for (std::size_t i = 0; i < n; ++i) v[i].z = std::min(v[i].z, fast.zmax);
+    ++g_run_kept;
+    s.renderer->RunAdd(v, n);
+    g_run.x0 = std::min(g_run.x0, x0), g_run.x1 = std::max(g_run.x1, x1);
+    g_run.y0 = std::min(g_run.y0, y0), g_run.y1 = std::max(g_run.y1, y1);
+    ++g_draws;
+    g_last_draw_site = 0;
+    fast.last_draw = g_draws;
+    ++g_fast_hits;
+    return true;
+}
+
+/* PS2HOST_GPU_RAW=1 (step R1 of gow2 docs/gs_raw_vertex_design_2026-12-03.md, the maintainer's OK 2026-12-03 07:17):
+   the lean way for the rest of a GS batch with no vertex work on the GS thread - each primitive's bounds straight from
+   the GS's vertices (a triangle's three, a sprite's two: the same bounds as its triangles'), its scissor test, its
+   rows and the images' quiet check as LeanDraw's, and its vertices handed over as they are (RunAddRaw); the renderer's
+   thread makes the triangles (RawTriangles: Triangles itself, the Z clamp after) and draws them as RunAdd's. Not
+   points or lines (their quads reach past their vertices). Returns how many of `calls` it took (0: none) - the rest
+   goes the usual way, from the first it would not take. */
+// Default on since 2026-12-03 (P1, d440b4a at 1080p with ALPHA TEST FAST, two pairs: 52.4 -> 60.4 pictures a second,
+// GS thread -0.8 ms a frame, 63/63 in both alpha test modes; ZOE 168/168). PS2HOST_GPU_RAW=0: off.
+bool RawOn() {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_RAW");
+        return !(e && *e == '0');
+    }();
+    return on;
+}
+// RunAddRaw's convert: words[0] PRIM, [1] the vertices of a primitive, [2] TW | TH << 32, [3] FST | Z's clamp << 32.
+std::size_t RawTriangles(const void* primitive, const ps2gpu::GsRenderer::RawParams& p, ps2gpu::GsVertex* v) {
+    gs::Gs::DrawCall call{};
+    call.prim = p.words[0];
+    call.vertices = static_cast<const gs::Vertex*>(primitive);
+    call.count = u32(p.words[1]);
+    bool gouraud = (call.prim >> 3) & 1;
+    const std::size_t n = Triangles(call, (p.words[3] & 1) != 0, u32(p.words[2]), u32(p.words[2] >> 32), v, &gouraud);
+    const u32 zmax = u32(p.words[3] >> 32);
+    for (std::size_t i = 0; i < n; ++i) v[i].z = std::min(v[i].z, zmax);
+    return n;
+}
+u64 g_raw_kept = 0, g_raw_spans = 0, g_raw_quiet_cached = 0;
+std::size_t RawLean(Bridge& s, const gs::Gs::DrawCall* calls, std::size_t count) {
+    FastState& fast = g_fast;
+    if (fast.partial || fast.y_offset || fast.t_offset || fast.mutations != g_mutations) return 0;
+    const u32 type = u32(calls[0].prim & 7);
+    const u32 per = type == 6 ? 2 : type >= 3 && type <= 5 ? 3 : 0;
+    if (!per) return 0;
+    // (Triangles' gouraud: a sprite's always, the others' PRIM.IIP.)
+    if ((type == 6 || ((calls[0].prim >> 3) & 1)) != g_run.gouraud) return 0;
+    const float fw = float(g_lean.frame_width), fh = float(g_lean.frame_height);
+    const float left = float(std::max(g_lean.sx0, 0)), top = float(std::max(g_lean.sy0, 0));
+    const float right = float(std::min(g_lean.sx1, int(g_lean.frame_width) - 1));
+    const float bottom = float(std::min(g_lean.sy1, int(g_lean.frame_height) - 1));
+    ps2gpu::GsRenderer::RawParams params{};
+    params.words[0] = calls[0].prim;
+    params.words[1] = per;
+    params.words[2] = u64(g_lean.tw) | u64(g_lean.th) << 32;
+    params.words[3] = (g_lean.fst ? 1u : 0u) | u64(fast.zmax) << 32;
+    // The images' pages a primitive found quiet (DrewQuiet depends only on the pages and rows of pages a rectangle
+    // reaches - a rectangle inside those reaches no others): the next inside them needs no check. 64 by 32 pixels,
+    // as fine as a page of any format.
+    struct Quiet { bool valid = false; u32 x0 = 0, x1 = 0, y0 = 0, y1 = 0; } quiet;
+    const auto quiet_pages = [&](u32 x0, u32 x1, u32 y1, u32 y0) {
+        const u32 qx0 = x0 / 64, qx1 = (std::max(x1, x0 + 1) - 1) / 64;
+        const u32 qy0 = y0 / 32, qy1 = (std::max(y1, y0 + 1) - 1) / 32;
+        if (quiet.valid && qx0 >= quiet.x0 && qx1 <= quiet.x1 && qy0 >= quiet.y0 && qy1 <= quiet.y1) {
+            ++g_raw_quiet_cached;
+            return true;
+        }
+        if (g_run.target && !DrewQuiet(*g_run.target, x0, x1, y1, y0)) return false;
+        if (g_run.depth && !DrewQuiet(*g_run.depth, x0, x1, y1, y0)) return false;
+        quiet = {true, qx0, qx1, qy0, qy1};
+        return true;
+    };
+    u32 ux0 = ~0u, ux1 = 0, uy0 = ~0u, uy1 = 0;
+    std::size_t span = 0, i = 0, kept = 0;
+    const auto hand_over = [&](std::size_t to) {
+        if (to > span) {
+            s.renderer->RunAddRaw(calls[span].vertices, per * sizeof(gs::Vertex), to - span, RawTriangles, params);
+            ++g_raw_spans;
+        }
+    };
+    for (; i < count; ++i) {
+        const gs::Vertex* v = calls[i].vertices;
+        // (A GS batch's vertices lie one draw after another; anything else ends the span.)
+        if (calls[i].count != per) break;
+        if (i > span && v != calls[i - 1].vertices + per) hand_over(i), span = i;
+        float lo_x = v[0].x, lo_y = v[0].y, hi_x = v[0].x, hi_y = v[0].y;
+        for (u32 k = 1; k < per; ++k) {
+            lo_x = std::min(lo_x, v[k].x);
+            lo_y = std::min(lo_y, v[k].y);
+            hi_x = std::max(hi_x, v[k].x);
+            hi_y = std::max(hi_y, v[k].y);
+        }
+        if (std::floor(hi_x) < left || std::ceil(lo_x) > right || std::floor(hi_y) < top || std::ceil(lo_y) > bottom) {
+            hand_over(i);                           // (as OnDrawOne: wholly outside the scissor, nothing drawn)
+            span = i + 1;
+            continue;
+        }
+        u32 x0 = u32(std::clamp(std::floor(std::min(fw, lo_x)), 0.0f, fw));
+        u32 x1 = u32(std::clamp(std::ceil(std::max(0.0f, hi_x)), 0.0f, fw));
+        u32 y0 = u32(std::clamp(std::floor(std::min(fh, lo_y)), 0.0f, fh));
+        u32 y1 = u32(std::clamp(std::ceil(std::max(0.0f, hi_y)), 0.0f, fh));
+        y0 = std::max(y0, u32(std::max(g_lean.sy0, 0)));
+        x0 = std::max(x0, u32(std::max(g_lean.sx0, 0)));
+        x1 = std::min(x1, u32(g_lean.sx1 + 1));
+        y1 = std::min(y1, u32(g_lean.sy1 + 1));
+        if (!FastRowsCover(fast, *calls[i].context, std::max(1u, y1)) || !quiet_pages(x0, x1, y1, y0)) break;
+        ux0 = std::min(ux0, x0), ux1 = std::max(ux1, x1), uy0 = std::min(uy0, y0), uy1 = std::max(uy1, y1);
+        ++kept;
+    }
+    hand_over(i);
+    if (kept) {
+        g_run_kept += kept;
+        g_raw_kept += kept;
+        g_draws += kept;
+        g_fast_hits += kept;
+        g_run.x0 = std::min(g_run.x0, ux0), g_run.x1 = std::max(g_run.x1, ux1);
+        g_run.y0 = std::min(g_run.y0, uy0), g_run.y1 = std::max(g_run.y1, uy1);
+        g_last_draw_site = 0;
+        fast.last_draw = g_draws;
+    }
+    return i;
+}
+
+void OnDraw(const gs::Gs::DrawCall& call);
+/* The GS's batch (Gs::on_draw_batch, PS2HOST_GPU_RUNS): each draw in order - the run kept back's own straight the
+   lean way (no call through the GS's std::function, no OnDraw on the way: half of a lean primitive's ~95 ns, P1's
+   GS_STATS=3 on 84b19a8), the rest as OnDraw takes them. */
+/* LeanDraw for the rest of a GS batch at once (its draws share generation, PRIM and context): each one's triangles,
+   bounds and scissor test in one loop, DrewQuiet once on their union (quiet there, quiet for each - the same marks
+   later), their vertices into the run. False before any change where a draw needs more (its rows past the state's,
+   another gouraud) or the union is not quiet: then one by one. P1's --sample-gs on 0b2f9fd: LeanDraw, Triangles and
+   DrewQuiet each primitive ~24 % of the GS thread. */
+bool LeanBatch(Bridge& s, const gs::Gs::DrawCall* calls, std::size_t count) {
+    FastState& fast = g_fast;
+    if (fast.partial || fast.y_offset || fast.t_offset || fast.mutations != g_mutations) return false;
+    static std::vector<ps2gpu::GsVertex> vertices;
+    static std::vector<u32> sizes;
+    vertices.resize(count * 6);
+    sizes.clear();
+    const float fw = float(g_lean.frame_width), fh = float(g_lean.frame_height);
+    const float left = float(std::max(g_lean.sx0, 0)), top = float(std::max(g_lean.sy0, 0));
+    const float right = float(std::min(g_lean.sx1, int(g_lean.frame_width) - 1));
+    const float bottom = float(std::min(g_lean.sy1, int(g_lean.frame_height) - 1));
+    u32 ux0 = ~0u, ux1 = 0, uy0 = ~0u, uy1 = 0;
+    std::size_t used = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        ps2gpu::GsVertex* v = vertices.data() + used;
+        bool gouraud = (calls[i].prim >> 3) & 1;
+        const std::size_t n = Triangles(calls[i], g_lean.fst, g_lean.tw, g_lean.th, v, &gouraud);
+        if (!n) {
+            sizes.push_back(0);
+            continue;
+        }
+        float lo_x = v[0].x, lo_y = v[0].y, hi_x = v[0].x, hi_y = v[0].y;
+        for (std::size_t k = 1; k < n; ++k) {
+            lo_x = std::min(lo_x, v[k].x);
+            lo_y = std::min(lo_y, v[k].y);
+            hi_x = std::max(hi_x, v[k].x);
+            hi_y = std::max(hi_y, v[k].y);
+        }
+        if (std::floor(hi_x) < left || std::ceil(lo_x) > right || std::floor(hi_y) < top || std::ceil(lo_y) > bottom) {
+            sizes.push_back(0);                     // (as OnDrawOne: wholly outside the scissor, nothing drawn)
+            continue;
+        }
+        u32 x0 = u32(std::clamp(std::floor(std::min(fw, lo_x)), 0.0f, fw));
+        u32 x1 = u32(std::clamp(std::ceil(std::max(0.0f, hi_x)), 0.0f, fw));
+        u32 y0 = u32(std::clamp(std::floor(std::min(fh, lo_y)), 0.0f, fh));
+        u32 y1 = u32(std::clamp(std::ceil(std::max(0.0f, hi_y)), 0.0f, fh));
+        y0 = std::max(y0, u32(std::max(g_lean.sy0, 0)));
+        x0 = std::max(x0, u32(std::max(g_lean.sx0, 0)));
+        x1 = std::min(x1, u32(g_lean.sx1 + 1));
+        y1 = std::min(y1, u32(g_lean.sy1 + 1));
+        if (std::max(1u, y1) > fast.rows || gouraud != g_run.gouraud) return false;
+        ux0 = std::min(ux0, x0), ux1 = std::max(ux1, x1), uy0 = std::min(uy0, y0), uy1 = std::max(uy1, y1);
+        for (std::size_t k = 0; k < n; ++k) v[k].z = std::min(v[k].z, fast.zmax);
+        sizes.push_back(u32(n));
+        used += n;
+    }
+    if (used) {
+        if (g_run.target && !DrewQuiet(*g_run.target, ux0, ux1, uy1, uy0)) return false;
+        if (g_run.depth && !DrewQuiet(*g_run.depth, ux0, ux1, uy1, uy0)) return false;
+    }
+    // Committed: each drawn one as LeanDraw would have it.
+    const ps2gpu::GsVertex* v = vertices.data();
+    for (u32 n : sizes) {
+        if (!n) continue;
+        s.renderer->RunAdd(v, n);
+        v += n;
+        ++g_run_kept;
+        ++g_draws;
+        ++g_fast_hits;
+    }
+    if (used) {
+        g_run.x0 = std::min(g_run.x0, ux0), g_run.x1 = std::max(g_run.x1, ux1);
+        g_run.y0 = std::min(g_run.y0, uy0), g_run.y1 = std::max(g_run.y1, uy1);
+        g_last_draw_site = 0;
+        fast.last_draw = g_draws;
+    }
+    return true;
+}
+
+void OnDrawBatch(const gs::Gs::DrawCall* calls, std::size_t count) {
+    Bridge& s = *g_bridge;
+    for (std::size_t i = 0; i < count; ++i) {
+        const gs::Gs::DrawCall& call = calls[i];
+        if (g_lean.on && g_run.active && call.generation && call.generation == g_lean.generation &&
+            call.context == g_lean.context && call.prim == g_lean.prim && !g_present_waits && !s.Dumping()) {
+            // (The rest of the batch shares this one's generation, PRIM and context: up to 64 of it at once - a chunk
+            // that fails costs no more than its own (the whole rest each time was quadratic: 14c19ad at 1080p, 3-5
+            // pictures a second, P1), and a smaller union is quiet more often.)
+            // (LeanBatch: off - P1's A/B on cee0fe9, 1080p in the fight: the unions were often not quiet, every
+            // failed chunk made its triangles twice, RUNS=1 -18 %. One by one, as on fa2fa08.)
+            static const bool lean_batch = std::getenv("PS2HOST_GPU_LEAN_BATCH") != nullptr;
+            const std::size_t chunk = std::min<std::size_t>(64, count - i);
+            if (lean_batch && LeanBatch(s, calls + i, chunk)) {
+                i += chunk - 1;
+                continue;
+            }
+            // (PS2HOST_GPU_RAW: the rest without vertex work here, as far as it goes - RawLean.)
+            if (RawOn()) {
+                const std::size_t took = RawLean(s, calls + i, count - i);
+                if (took) {
+                    i += took - 1;
+                    continue;
+                }
+            }
+            if (LeanDraw(s, call)) continue;
+            ++g_batch_slow[5];
+            g_lean_tried = true;
+        } else {
+            if (!g_lean.on) ++g_lean_off_by[g_lean_off_cause];
+            ++g_batch_slow[!g_lean.on ? 0 : !g_run.active ? 1 : !call.generation || call.generation != g_lean.generation ? 2
+                           : call.context != g_lean.context || call.prim != g_lean.prim ? 3 : 4];
+        }
+        OnDraw(call);
+        g_lean_tried = false;
+    }
+}
+
+void OnDrawOne(const gs::Gs::DrawCall& call) {
     // Timed only past the fast path below: two clock reads a primitive were
     // a twentieth of the GS thread.
     std::optional<Timed> timed;
+    StatsStep(-1);                                  // (PS2HOST_GS_STATS=2)
     Bridge& s = *g_bridge;
+    // The lean fast path: one more of the run kept back's own (Lean) - not again for a batch's draw it just declined.
+    if (!g_lean_tried && g_lean.on && g_run.active && call.generation && call.generation == g_lean.generation &&
+        call.context == g_lean.context && call.prim == g_lean.prim && !g_present_waits && !s.Dumping()) {
+        // (PS2HOST_GS_STATS=3: LeanDraw's own time, against OnDraw's - where a lean primitive's ~80 ns go.)
+        std::optional<TicksInto> lean_timed;
+        if (kGsStatsLean) ++g_stats_leans, lean_timed.emplace(g_stats_lean_ticks);
+        if (LeanDraw(s, call)) return;
+    }
     const u32 type = u32(call.prim & 7);
     if (type == 7) return;
     if (!s.primary && type < 3) return;                 // the shadow compares what it has always drawn
@@ -2264,15 +3569,19 @@ void OnDraw(const gs::Gs::DrawCall& call) {
     bool gouraud = (call.prim >> 3) & 1;
     const std::size_t n = Triangles(call, fst, tw, th, v, &gouraud);
     if (!n) return;
+    StatsStep(0);
     // The vertices' extremes, then rounded once (floor, ceil and the clamp
     // keep order: the same bounds as rounding each vertex).
-    float low_x = float(frame_width), high_x = 0, low_y = float(frame_height), high_y = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        low_x = std::min(low_x, v[i].x);
-        high_x = std::max(high_x, v[i].x);
-        low_y = std::min(low_y, v[i].y);
-        high_y = std::max(high_y, v[i].y);
+    // (The vertices' own extremes once - the scissor check below wants them unclamped.)
+    float lo_x = v[0].x, lo_y = v[0].y, hi_x = v[0].x, hi_y = v[0].y;
+    for (std::size_t i = 1; i < n; ++i) {
+        lo_x = std::min(lo_x, v[i].x);
+        lo_y = std::min(lo_y, v[i].y);
+        hi_x = std::max(hi_x, v[i].x);
+        hi_y = std::max(hi_y, v[i].y);
     }
+    const float low_x = std::min(float(frame_width), lo_x), high_x = std::max(0.0f, hi_x);
+    const float low_y = std::min(float(frame_height), lo_y), high_y = std::max(0.0f, hi_y);
     u32 x0 = u32(std::clamp(std::floor(low_x), 0.0f, float(frame_width)));
     // Exclusive: the GS draws the pixels whose centres lie before the far edge.
     u32 x1 = u32(std::clamp(std::ceil(high_x), 0.0f, float(frame_width)));
@@ -2286,13 +3595,6 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         // Wholly outside the scissor (or the buffer): nothing to draw, and no
         // image to bring up to date for it. Burnout 3's garage sends thousands
         // a frame to FRAME 0, FBW 1, whose colour and Z alias the same page.
-        float lo_x = v[0].x, lo_y = v[0].y, hi_x = v[0].x, hi_y = v[0].y;
-        for (std::size_t i = 1; i < n; ++i) {
-            lo_x = std::min(lo_x, v[i].x);
-            lo_y = std::min(lo_y, v[i].y);
-            hi_x = std::max(hi_x, v[i].x);
-            hi_y = std::max(hi_y, v[i].y);
-        }
         const float left = float(std::max(scissor_x0, 0)), top = float(std::max(scissor_y0, 0));
         const float right = float(std::min(scissor_x1, int(frame_width) - 1));
         const float bottom = float(std::min(scissor_y1, int(frame_height) - 1));
@@ -2300,31 +3602,46 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             return;
         if (Bits(c.test, 16, 1) && Bits(c.test, 17, 2) == 0) return;    // ZTST NEVER: every pixel fails
     }
-    if (s.primary && type == 6 && Is16(frame_psm) && ((call.prim >> 4) & 1) && Shuffle(s, call, c, frame_psm))
-        return;
+    if (s.primary && type == 6 && Is16(frame_psm) && ((call.prim >> 4) & 1)) {
+        FlushRun(s, kRunOtherWay);                  // (a run kept back goes first: PendingRun)
+        if (Shuffle(s, call, c, frame_psm)) return;
+    }
     const u32 rows = std::max(1u, y1);
     // The registers of the primitive before, and nothing changed since: its
     // state, target and depth buffer again (most of a frame's tens of
     // thousands of primitives; the lookups and checks were half the GS
     // thread's time).
-    struct Fast {
-        bool valid = false;
-        u64 mutations = 0, clut_mutations = 0;
-        const gs::Context* context = nullptr;
-        u64 regs[12] = {};
-        u32 rows = 0, zmax = 0;
-        ps2gpu::GsDrawState state;
-        Owned* target = nullptr;
-        Owned* depth = nullptr;
-        Owned* source = nullptr;    // a target sampled as the texture: fast only while it is not stale
-        bool draws_colour = false;
-        u32 y_offset = 0, t_offset = 0, th = 1;     // Containing's: the target's rows, the texture's
-        u64 last_draw = ~0ull;      // g_draws after the last draw of this state
-        const Cached* partial = nullptr;    // its texture decoded in part: fast only inside that part
+    FastState& fast = g_fast;       // (FastState, above OnDrawOne: the lean fast path reads it too)
+    // The registers compared; found the same, their generation is remembered so that the next draw of it skips this.
+    const auto SameRegs = [&](const u64* now, const u64* before, u64 generation) {
+        if (std::memcmp(now, before, 12 * sizeof(u64)) != 0) return false;
+        fast.generation = generation;
+        return true;
     };
-    static Fast fast;
     const u64 regs[12] = {call.prim, c.frame, c.scissor, c.tex0, c.tex1, c.clamp, c.alpha, c.test, c.zbuf,
                           call.texa, call.fogcol | (u64(call.pabe) << 63), c.miptbp1 ^ (c.miptbp2 * 31)};
+    // PS2HOST_GPU_TEXDUMP's texture (from PS2HOST_GPU_TEXDUMP_FROM's frame): each draw of it, the fast path's
+    // too - what it sampled (the key, a target, the format), the CLUT the draw named (palette: its version) beside
+    // the GS model's CLUT then (id, hash), 400 lines at most (God of War II's HUD under --gpu, 2026-11-25).
+    const auto log_draw = [&](const char* path, const ps2gpu::GsDrawState& st) {
+        static const char* const want = std::getenv("PS2HOST_GPU_TEXDUMP");
+        static const unsigned long long from =
+            std::getenv("PS2HOST_GPU_TEXDUMP_FROM") ? std::strtoull(std::getenv("PS2HOST_GPU_TEXDUMP_FROM"), nullptr, 10) : 0;
+        static int lines = 0;
+        if (!want || !st.textured || Bits(c.tex0, 0, 14) != u32(std::strtoul(want, nullptr, 16)) || s.frame < from ||
+            lines >= 400)
+            return;
+        ++lines;
+        const auto& clut = gs::TheGs().Clut();
+        const u64 model = Hash(reinterpret_cast<const unsigned char*>(clut.data()), 1024) | 1;
+        std::fprintf(stderr, "[texdraw] frame %llu prim %llu %s: tex0 %016llX key %llu target %d format %u %s "
+                     "version %016llX; model's CLUT id %llu hash %016llX %s\n", (unsigned long long)s.frame,
+                     (unsigned long long)gs::TheGs().primitives(), path, (unsigned long long)c.tex0,
+                     (unsigned long long)st.texture, int(st.texture_target), unsigned(st.tex_format),
+                     st.palette ? "palette" : "baked", (unsigned long long)st.clut_version,
+                     (unsigned long long)gs::TheGs().clut_id(), (unsigned long long)model,
+                     st.palette && st.clut_version != model ? "<- NOT THE MODEL'S" : "");
+    };
     const auto inside_decoded = [&](const Cached* t) {
         u32 w = tw, h = th;
         DecodeExtent(c, tw, th, 1, v, n, &w, &h);
@@ -2346,9 +3663,15 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         return Blocks(fs.fbp, fs.fbw, fs.psm, rows) == Blocks(fs.fbp, fs.fbw, fs.psm, fast.rows) &&
                Blocks(fs.zbp, fs.fbw, zpsm_fast, rows) == Blocks(fs.zbp, fs.fbw, zpsm_fast, fast.rows);
     };
-    if (s.primary && fast.valid && fast.mutations == g_mutations && fast.context == call.context &&
-        (rows <= fast.rows || same_pages()) && std::memcmp(regs, fast.regs, sizeof regs) == 0 && !s.Dumping() &&
+    if (s.primary && call.colclamp && fast.valid && fast.mutations == g_mutations && fast.context == call.context &&
+        (rows <= fast.rows || same_pages()) &&
+        ((call.generation && call.generation == fast.generation) || SameRegs(regs, fast.regs, call.generation)) &&
+        !s.Dumping() &&
         (!fast.source || !fast.source->stale) && (!fast.partial || inside_decoded(fast.partial))) {
+        StatsStep(1);
+        // (Taken for the same rows of pages: those rows the fast state's from now, so the lean ways take the next
+        // such primitive too - FastRowsCover.)
+        if (rows > fast.rows) fast.rows = rows;
         ps2gpu::GsDrawState& st = fast.state;      // (the renderer copies what it keeps)
         st.gouraud = gouraud;
         for (std::size_t i = 0; i < n; ++i) v[i].z = std::min(v[i].z, fast.zmax);
@@ -2361,18 +3684,106 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             for (std::size_t i = 0; i < n; ++i) v[i].t += float(fast.t_offset) * v[i].q / float(fast.th);
         // The renderer's last draw this state's (but for gouraud) when
         // nothing has drawn since the one before this.
+        log_draw("fast", st);
+        // Primitive runs (a measure first, 2026-12-02): the renderer's last draw again, of a state a run of
+        // primitives could be drawn in one call - not sampling a target (feedback), no alpha test the renderer
+        // draws in two passes (its two_pass: AFAIL FB_ONLY/ZB_ONLY with depth written, or RGB_ONLY), no DATE, no
+        // blend the renderer does in the shader (ShaderBlend's cases, near enough for a count). `run` tells the
+        // renderer (DrawTrianglesAgain; PS2HOST_GPU_RUN_STATS times those draws on its thread).
+        bool run = false;
+        if (fast.last_draw == g_draws) {
+            const bool depth_written = st.depth && st.depth_write;
+            const bool two_pass = st.alpha_test && st.atst != 1 &&
+                                  (((st.afail == 1 || st.afail == 2) && depth_written) || st.afail == 3);
+            // (ShaderBlend's rule but its soft DATE: 16-bit target; A != B with C = Ad on a tiny target or a sprite, or
+            // C = FIX over 0x80.)
+            const bool shader_blend =
+                st.blend && (Is16(st.psm) || (st.a != st.b && ((st.c == ps2gpu::BlendAlpha::Dest &&
+                                                                 (st.fbw <= 2 || st.sprite_prim)) ||
+                                                                (st.c == ps2gpu::BlendAlpha::Fix && st.fix > 0x80))));
+            if (st.texture_target) ++g_run_not[0];
+            else if (st.date) ++g_run_not[1];
+            else if (two_pass) ++g_run_not[2];
+            else if (shader_blend) ++g_run_not[3];
+            else ++g_run_able, run = true;
+        }
+        // PS2HOST_GPU_RUNS (PendingRun): kept back with the run's others where it is right after the last and inside
+        // the marked rectangles; not sampling a target (whose staleness the next primitive's fast path reads).
+        const bool runs = RunsOn();
+        Owned* const run_target = fast.draws_colour ? fast.target : nullptr;
+        // (Not a state sampling a target: its feedback copies grew with the runs - P1's GPU profile on 1382d86,
+        // "draws into 108 from target 108" 1.4 -> 4.4 %, feedback copies 1.5 -> 4.0 %.)
+        bool keep = runs && fast.last_draw == g_draws && !fast.source && !st.texture_target && GsThreadRunning() &&
+                    (!run_target || DrewQuiet(*run_target, x0, x1, y1, y0)) &&
+                    (!fast.depth || DrewQuiet(*fast.depth, x0, x1, y1, y0));
+        if (keep) {
+            if (g_run.active && (g_run.key != &st || g_run.gouraud != st.gouraud || g_run.target != run_target ||
+                                 g_run.depth != fast.depth))
+                FlushRun(s, kRunNewState);
+            if (!g_run.active && s.renderer->RunBegin(st)) {
+                g_run.active = true;
+                g_run.key = &st;
+                g_run.gouraud = st.gouraud;
+                g_run.target = run_target;
+                g_run.depth = fast.depth;
+                g_run.x0 = x0, g_run.x1 = x1, g_run.y0 = y0, g_run.y1 = y1;
+            }
+            keep = g_run.active;
+        }
+        if (keep) {
+            ++g_run_kept;
+            s.renderer->RunAdd(v, n);
+            // The next of this generation, context and PRIM the lean way (Lean) - not sprites into a 16-bit view
+            // (Shuffle's choice is the sprite's own), not where the texture dump logs each draw.
+            static const bool texdump = std::getenv("PS2HOST_GPU_TEXDUMP") != nullptr;
+            g_lean.on = call.generation != 0 && !texdump && !(type == 6 && Is16(frame_psm) && ((call.prim >> 4) & 1));
+            if (!g_lean.on) g_lean_off_cause = 9;
+            g_lean.generation = call.generation;
+            g_lean.prim = call.prim;
+            g_lean.mutations = g_mutations;
+            g_lean.context = call.context;
+            g_lean.fst = fst;
+            g_lean.tw = tw, g_lean.th = th;
+            g_lean.frame_width = frame_width, g_lean.frame_height = frame_height;
+            g_lean.sx0 = scissor_x0, g_lean.sx1 = scissor_x1, g_lean.sy0 = scissor_y0, g_lean.sy1 = scissor_y1;
+            g_run.x0 = std::min(g_run.x0, x0), g_run.x1 = std::max(g_run.x1, x1);
+            g_run.y0 = std::min(g_run.y0, y0), g_run.y1 = std::max(g_run.y1, y1);
+            ++g_draws;
+            g_last_draw_site = 0;
+            fast.last_draw = g_draws;
+            ++g_fast_hits;
+            StatsStep(2);
+            return;
+        }
+        if (runs) ++g_run_refused[fast.last_draw != g_draws ? 2 : fast.source ? 0 : 1];
+        FlushRun(s, kRunOtherWay);
         if (fast.last_draw == g_draws) {
             ++g_draws;
-            s.renderer->DrawTrianglesAgain(st, v, n);
+            g_last_draw_site = 0;
+            s.renderer->DrawTrianglesAgain(st, v, n, run);
         } else {
-            DrawOn(s, st, v, n);
+            ++g_run_broken_by[fast.last_draw == ~0ull ? 7 : g_last_draw_site];
+            DrawOn(s, st, v, n, 0);
         }
         fast.last_draw = g_draws;
         if (fast.draws_colour) Drew(s, *fast.target, x0, x1, y1, y0);
         if (fast.depth) Drew(s, *fast.depth, x0, x1, y1, y0);
         ++g_fast_hits;
+        StatsStep(2);
         return;
     }
+    // The rest - a fast-path miss: the state made, images found and brought up to date - out of line, so that the
+    // fast path above (most primitives) does not pay its prologue: a 1.6 KB frame and nine vector registers saved
+    // on every call were a few % of God of War II's GS thread at 1080p (P1's --sample-gs, 2026-12-02).
+#if defined(__clang__) || defined(__GNUC__)
+#define PS2HOST_OUT_OF_LINE __attribute__((noinline))
+#else
+#define PS2HOST_OUT_OF_LINE
+#endif
+    [&]() PS2HOST_OUT_OF_LINE {
+    std::optional<TicksInto> slow_timed;            // (PS2HOST_GS_STATS)
+    if (kGsStats) ++g_stats_slows, slow_timed.emplace(g_stats_slow_ticks);
+    FlushRun(s, kRunOtherWay);                      // (a run kept back goes first: PendingRun)
     if (s.primary) {
         int why = 5;
         const bool clut_only = g_mutations - fast.mutations == g_clut_mutations - fast.clut_mutations;
@@ -2404,6 +3815,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             else if (rows > fast.rows) ++g_miss_rest[1];
             else if (s.Dumping()) ++g_miss_rest[2];
             else if (fast.source && fast.source->stale) ++g_miss_rest[3];
+            else if (!call.colclamp) ++g_miss_rest[5];  // (COLCLAMP 0: never the fast path)
             else ++g_miss_rest[4];
         }
     }
@@ -2484,16 +3896,64 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             draw_rows = std::max(1u, y1);
         }
     }
-    if (s.primary) target = &Use(s, state.fbp, state.fbw, state.psm, false, state.width, state.height, draw_rows);
+    // A sprite writing every bit kept over all it covers (Use's cover: its stale rows need not come back first): no
+    // blending, alpha test off or ALWAYS, no DATE, depth test off or ALWAYS, FBMSK over no stored bit (colour) / ZMSK
+    // off (depth), not sampling the image's own memory; its corners inside the scissor. God of War II's glow chain
+    // redraws whole views that were stale from each other (P1, 2026-12-03: ~11 conversions a frame, 10 % of the GPU
+    // at 2880x2160).
+    const auto sprite_cover = [&](bool for_depth, u32 bp, u32 bw, u32 psm, u32 height, Cover* out) {
+        if (type != 6 || !n) return out->no = 1, true;
+        const u64 test = c.test;
+        // Blending refuses only where its equation reads the target: (A - B) * C + D with Cd in A, B or D, or Ad as
+        // C - A == B leaves D alone (P1's c5cd77b counts, 2026-12-03: 78 % of the refused were "blending").
+        if ((call.prim >> 6) & 1) {
+            const u32 a = Bits(c.alpha, 0, 2), bb = Bits(c.alpha, 2, 2), cc = Bits(c.alpha, 4, 2), d = Bits(c.alpha, 6, 2);
+            const bool same = a == bb;
+            if (d == 1 || (!same && (a == 1 || bb == 1 || cc == 1))) return out->no = 2, true;
+        }
+        if (Bits(test, 0, 1) && Bits(test, 1, 3) != 1) return out->no = 3, true;
+        if (Bits(test, 14, 1)) return out->no = 4, true;
+        if (for_depth) {
+            if (!Bits(test, 16, 1) || Bits(test, 17, 2) != 1) return out->no = 5, true;
+            if (Bits(c.zbuf, 32, 1)) return out->no = 6, true;
+        } else {
+            const u32 stored = psm == gs::PSMCT24 ? 0xFFFFFFu : Is16(psm) ? 0x80F8F8F8u : 0xFFFFFFFFu;
+            if (Bits(test, 16, 1) && Bits(test, 17, 2) != 1) return out->no = 5, true;
+            if (state.fbmsk & stored) return out->no = 6, true;
+        }
+        if ((call.prim >> 4) & 1) {
+            const u32 tbp = Bits(c.tex0, 0, 14), tbw = Bits(c.tex0, 14, 6), tpsm = Bits(c.tex0, 20, 6);
+            const u32 tend = std::min(16384u, tbp + std::max(1u, tbw * 64 * th * PixelBits(tpsm) / 8 / 256 + 32));
+            const auto ib = Blocks(bp, bw, psm, height);
+            if (tbp < ib.second && ib.first < tend) return out->no = 7, true;
+        }
+        float lx = v[0].x, ly = v[0].y, hx = v[0].x, hy = v[0].y;
+        for (std::size_t i = 1; i < n; ++i) {
+            lx = std::min(lx, v[i].x), ly = std::min(ly, v[i].y);
+            hx = std::max(hx, v[i].x), hy = std::max(hy, v[i].y);
+        }
+        out->x0 = std::max(lx, float(state.scissor_x0));
+        out->y0 = std::max(ly, float(state.scissor_y0));
+        out->x1 = std::min(hx, float(state.scissor_x1 + 1));
+        out->y1 = std::min(hy, float(state.scissor_y1 + 1));
+        return true;
+    };
+    Cover colour_cover;
+    if (s.primary) {
+        sprite_cover(false, state.fbp, state.fbw, state.psm, state.height, &colour_cover);
+        target = &Use(s, state.fbp, state.fbw, state.psm, false, state.width, state.height, draw_rows, &colour_cover);
+    }
     if (state.textured) {
         const u32 tex_psm = Bits(c.tex0, 20, 6), tbp_blocks = Bits(c.tex0, 0, 14);
         // A target read as PSMT8H (Burnout 3's glow and blur passes, ~900 a
         // picture in a race) indexes the GPU's CLUT by its alpha byte in the
         // shader (4): it was swizzled into GPU memory and decoded again each
-        // time.
+        // time. PS2HOST_GPU_NO_8H_TARGET=1: not so - swizzled into memory and decoded, as any texture
+        // (diagnosis: God of War II's glow reads its frame as PSMT8H through a CLUT the GPU drew, 2026-11-25).
+        static const bool no_8h_target = std::getenv("PS2HOST_GPU_NO_8H_TARGET") != nullptr;
         const u32 tex_format = tex_psm == gs::PSMCT32 ? 0 : tex_psm == gs::PSMCT24 ? 1
                              : (tex_psm == gs::PSMCT16 || tex_psm == gs::PSMCT16S) ? 2
-                             : (tex_psm == gs::PSMT8H && s.primary) ? 4 : 3;
+                             : (tex_psm == gs::PSMT8H && s.primary && !no_8h_target) ? 4 : 3;
         state.tw = tw;
         state.th = th;
         // A texture that is a target the GPU has drawn is sampled from it
@@ -2527,6 +3987,28 @@ void OnDraw(const gs::Gs::DrawCall& call) {
                     if (SampledPages(source, c.clamp, tw, th, v, n, &sampled)) Sample(s, source, sampled);
                     else Use(s, tex_fbp, tex_fbw, psm, false, source.width, source.height, 1);   // sampling grows nothing
                     tex_source = &source;
+                    // PS2HOST_GPU_VIEW_LOG=1: a target sampled through an image of the other 32/24-bit format
+                    // than the texture's (a CT24 texture from the CT32 image first, the candidates' order), with
+                    // both images' last drawing - 200 at most (God of War II's glow buffers under --gpu,
+                    // 2026-11-25: live only, they differ from a replay's). PS2HOST_GPU_VIEW_LOG_FROM=<frame>: only
+                    // from that frame on, so the 200 lines are not used up before the point of interest.
+                    static const bool view_log = std::getenv("PS2HOST_GPU_VIEW_LOG") != nullptr;
+                    static const unsigned long long view_from = [] {
+                        const char* v = std::getenv("PS2HOST_GPU_VIEW_LOG_FROM");
+                        return v ? std::strtoull(v, nullptr, 10) : 0ull;
+                    }();
+                    static int view_lines = 0;
+                    if (view_log && s.frame >= view_from && psm != tex_psm && tex_format != 4 && view_lines < 200) {
+                        const auto other = s.owned.find(std::make_tuple(tex_fbp, tex_fbw, tex_psm, false));
+                        ++view_lines;
+                        std::fprintf(stderr, "[view] frame %llu prim %llu: tex psm %02X %X/%u sampled from the %02X "
+                                     "image (drawn %llu, %s); the %02X image %s (drawn %llu)\n",
+                                     (unsigned long long)s.frame, (unsigned long long)gs::TheGs().primitives(),
+                                     unsigned(tex_psm), unsigned(tex_fbp), unsigned(tex_fbw), unsigned(psm),
+                                     (unsigned long long)source.drawn_serial, source.stale ? "stale" : "current",
+                                     unsigned(tex_psm), other == s.owned.end() ? "none" : "exists",
+                                     other == s.owned.end() ? 0ull : (unsigned long long)other->second.drawn_serial);
+                    }
                 }
                 if (tex_format == 4 && b_clut_rows_cpu_only(s)) {
                     // The CLUT rows only the CPU has, over to the GPU's first.
@@ -2553,7 +4035,9 @@ void OnDraw(const gs::Gs::DrawCall& call) {
                     // changed (a CLUT load bumps g_mutations: no fast primitive skips this). A load that left the
                     // CLUT as it was is not sent again: hashed, 1 KB through the render thread's queue and
                     // dropped there (the same version) for every draw of ZOE's, which loads a CLUT per draw.
-                    static u64 sent_changes = ~0ull, sent_version = 0;
+                    static u64 sent_changes = ~0ull, sent_version = 0, palette_epoch = 0;
+                    const bool reset = palette_epoch != g_palette_epoch;     // (ResetEachFrame: all sent again)
+                    if (reset) palette_epoch = g_palette_epoch, sent_changes = ~0ull, sent_version = 0;
                     if (gs::TheGs().clut_changes() != sent_changes) {
                         sent_changes = gs::TheGs().clut_changes();
                         const auto& entries = gs::TheGs().Clut();
@@ -2561,6 +4045,8 @@ void OnDraw(const gs::Gs::DrawCall& call) {
                         // alternates a few CLUTs, each change hashed 1 KB again (~1 % of the GS thread, 2026-11-19).
                         struct Known { u64 id = ~0ull, version = 0; };
                         static Known known[16];
+                        if (reset)
+                            for (Known& each : known) each = Known{};
                         const u64 id = gs::TheGs().clut_id();
                         Known& k = known[id % 16];
                         if (k.id != id) {
@@ -2702,7 +4188,10 @@ void OnDraw(const gs::Gs::DrawCall& call) {
     Owned* depth = nullptr;
     if (state.depth) {
         if (s.primary) {
-            depth = &Use(s, state.zbp, state.fbw, zpsm, true, state.width, 512, rows);   // (the renderer's kDepthRows)
+            Cover depth_cover;          // (as the target's: sprite_cover above)
+            sprite_cover(true, state.zbp, state.fbw, zpsm, 512, &depth_cover);
+            depth = &Use(s, state.zbp, state.fbw, zpsm, true, state.width, 512, rows,    // (the renderer's kDepthRows)
+                         &depth_cover);
         } else if (s.depth_seeded.insert(state.zbp).second) {
             // Each depth buffer starts the frame as local memory has it, so the
             // GPU tests against what the software GS drew.
@@ -2716,9 +4205,10 @@ void OnDraw(const gs::Gs::DrawCall& call) {
     }
 
     for (std::size_t i = 0; i < n; ++i) v[i].z = std::min(v[i].z, zmax);
+    if (s.primary) log_draw("slow", state);
     // Not timed apart: tens of millions of primitives a race, and a timer's
     // two clock reads each cost as much as recording one.
-    DrawOn(s, state, v, n);
+    if (call.colclamp || !DrawWrapped(s, state, v, n)) DrawOn(s, state, v, n, 4);
     if (s.primary) {
         // FBMSK over every bit the format stores: the colour is not written.
         const u32 stored = state.psm == gs::PSMCT24 ? 0xFFFFFFu : Is16(state.psm) ? 0x80F8F8F8u : 0xFFFFFFFFu;
@@ -2729,9 +4219,10 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         // texture is a target, lies over what it draws (each primitive
         // makes it stale), or its Z goes in as colour.
         bool may = !z_as_colour && !x_offset && !s.Dumping();
+        int no_cache = z_as_colour ? 0 : x_offset ? 1 : !may ? 2 : -1;
         // A target that samples itself (feedback) sees each primitive's
         // drawing in the next: those go the whole way.
-        if (state.texture_target && tex_source == target) may = false;
+        if (may && state.texture_target && tex_source == target) may = false, no_cache = 3;
         if (may && state.textured && !state.texture_target) {
             const u32 tbp = Bits(c.tex0, 0, 14), tbw = Bits(c.tex0, 14, 6), tpsm = Bits(c.tex0, 20, 6);
             const u32 tend = std::min(16384u, tbp + std::max(1u, tbw * 64 * th * PixelBits(tpsm) / 8 / 256 + 32));
@@ -2739,15 +4230,17 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             // than this one's rows), not all the target could hold: the
             // race keeps textures past its depth buffer's 448 rows.
             const u32 colour_end = Blocks(state.fbp, state.fbw, state.psm, draw_rows).second;
-            if (target->begin < tend && tbp < colour_end) may = false;
-            if (depth && depth->begin < tend && tbp < Blocks(depth->fbp, depth->fbw, depth->psm, rows).second)
-                may = false;
+            if (target->begin < tend && tbp < colour_end) may = false, no_cache = 4;
+            if (may && depth && depth->begin < tend && tbp < Blocks(depth->fbp, depth->fbw, depth->psm, rows).second)
+                may = false, no_cache = 5;
             // A texture past the end of memory reading on from block 0 into the target or depth buffer drawn:
             // each primitive checked on its own (CachedTexture: whether the pages its texels wrap to were drawn
             // into since it was decoded) - the next with the same registers may read others (ZOE's slots at
             // 0x3E90 / 0x3F81 over its frame buffer at block 0).
-            if (tex_wrap_end && (target->begin < tex_wrap_end || (depth && depth->begin < tex_wrap_end))) may = false;
+            if (may && tex_wrap_end && (target->begin < tex_wrap_end || (depth && depth->begin < tex_wrap_end)))
+                may = false, no_cache = 6;
         }
+        ++g_slow_cache[may ? 7 : no_cache];
         if (may) {
             fast.valid = true;
             fast.mutations = g_mutations;
@@ -2760,6 +4253,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             }
             fast.context = call.context;
             std::memcpy(fast.regs, regs, sizeof regs);
+            fast.generation = call.generation;
             fast.rows = rows;
             fast.zmax = zmax;
             fast.state = state;
@@ -2802,7 +4296,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
                 zv[i].a = u8(c >> 24);
             }
             Owned& view = Use(s, zs.fbp, zs.fbw, zs.psm, false, zs.width, zs.height, rows);
-            DrawOn(s, zs, zv, n);
+            DrawOn(s, zs, zv, n, 5);
             Drew(s, view, x0 - x_offset, x1 - x_offset, y1, y0);
         }
         return;
@@ -2812,6 +4306,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
     e.y1 = std::max(e.y1, y1);
     u32& blocks = s.since_decode[state.fbp * 32];
     blocks = std::max(blocks, std::max(1u, state.fbw * 64 * e.y1 * PixelBits(state.psm) / 8 / 256));
+    }();
 }
 
 /* `alpha`: the pixels' own (else opaque). */
@@ -2934,6 +4429,15 @@ void Shown(u32* w, u32* h) {
     }
 }
 
+/* The frame buffer's lines shown (field mode's half: 224 for ZOE US): DISPLAY's, at most 448 where it is an NTSC
+   display's (480 lines or fewer: the 448 every NTSC port showed), a PAL one's all - God of War II EU's 512, the
+   bottom 64 with the Power Up screen's button legend cut away at 448 (P1 2026-11-26). */
+u32 PresentedLines() {
+    u32 w = 0, h = 0;
+    gs::TheGs().ShownSize(&w, &h);
+    return std::min(gs::TheGs().ShownLines(), h <= 480 ? 448u : 576u);
+}
+
 // A GS replay's factor (GpuSetScale): the same both ways.
 ps2gpu::GsScale ScaleFor(u32 q) { return ps2gpu::GsScale{std::max(kOne, q), std::max(kOne, q)}; }
 
@@ -2999,15 +4503,19 @@ bool StepRenderScale(int step) {
 /* A new internal resolution: what the GPU drew goes to its local memory
    first, the renderer drops its targets and depth buffers, and every image
    comes back from memory at the new size as it is next used. */
-void Rescale(Bridge& b, ps2gpu::GsScale scale) {
+// Every image's drawing into GPU memory, then each image reloaded from it when next used (Rescale's, and
+// PS2HOST_GPU_RESET_EACH_FRAME's).
+void ResetImages(Bridge& b, const ps2gpu::GsScale* scale) {
     for (auto& [key, o] : b.owned)
         if (o.gpu_newer) WriteBack(b, o);
-    b.renderer->SetScale(scale);
+    if (scale) b.renderer->SetScale(*scale);
     for (auto& [key, o] : b.owned) {
         o.stale = true;
         o.stale_beyond = false;
         o.why = 0;
         o.by16 = false;
+        o.stale_mixed = true;           // (from memory: the images are gone)
+        o.stale_views_only = false;
         o.stale_row0 = 0;
         o.stale_row1 = ~0u;
         o.stale_pages.set();
@@ -3020,7 +4528,26 @@ void Rescale(Bridge& b, ps2gpu::GsScale scale) {
     }
     ++b.newer_epoch;
     Mutate(kMutNewerEpoch);
+}
+
+void Rescale(Bridge& b, ps2gpu::GsScale scale) {
+    ResetImages(b, &scale);
     std::fprintf(stderr, "[gpu] internal resolution: %.3fx %.3fx\n", scale.x / double(kOne), scale.y / double(kOne));
+}
+
+/* PS2HOST_GPU_RESET_EACH_FRAME=1 (diagnosis): at each frame every image reloaded from memory (ResetImages) and
+   every texture decoded again - the GPU's state only what memory holds, as a replay starts (God of War II's glow
+   under --gpu: wrong from one point of a run on and staying so, right in a replay of the same frames, 2026-11-25). */
+void ResetEachFrame(Bridge& b) {
+    static const bool on = std::getenv("PS2HOST_GPU_RESET_EACH_FRAME") != nullptr;
+    if (!on) return;
+    ResetImages(b, nullptr);
+    b.InvalidateTextures(0, 16384);
+    for (auto& [key, t] : b.textures) t.decoded = false;
+    // The CLUT side too (P1, 2026-11-26): the rows the model holds uploaded again, the palette caches cleared.
+    // Rows only the GPU loaded (LoadClut's GPU way) stay - PS2HOST_GPU_CPU_CLUT=1 makes none.
+    b.clut_gpu &= ~b.clut_cpu;
+    ++g_palette_epoch;
 }
 
 /* The picture handed over without waiting for the renderer's queue (DisplayTargetThen): the target's image
@@ -3030,15 +4557,34 @@ void Rescale(Bridge& b, ps2gpu::GsScale scale) {
    over again. PS2HOST_PRESENT_WAIT: always the waiting way (agent L, 2026-11-21). */
 static std::atomic<bool> g_present_missed{false};
 
+/* The target the buffer shown is: (fbp, fbw, psm)'s, or - shown as CT24, drawn as CT32 or the other way, the same
+   layout with the alpha left out - the other one's; with both, the one drawn into last. God of War II shows its
+   FBP 0x88 as CT24 (DISPFB 0x9088) and draws it as CT32: looked up by the shown format alone the target was "not
+   the GPU's" and the stale software picture was shown, frozen, without the HUD (P1, 2026-11-24); and once a CT24
+   target stood there too (made from 2670 on), the exact match won over the one drawn into - frozen again (P1,
+   2026-11-25). `psm` becomes the target's. */
+std::map<std::tuple<u32, u32, u32, bool>, Owned>::iterator ShownTarget(Bridge& s, u32 fbp, u32 fbw, u32* psm) {
+    auto found = s.owned.find(std::make_tuple(fbp, fbw, *psm, false));
+    if (*psm != 0x00 && *psm != 0x01) return found;
+    const u32 other = *psm == 0x00 ? 0x01u : 0x00u;
+    const auto alike = s.owned.find(std::make_tuple(fbp, fbw, other, false));
+    if (alike == s.owned.end()) return found;
+    if (found == s.owned.end() || alike->second.drawn_serial > found->second.drawn_serial) {
+        *psm = other;
+        return alike;
+    }
+    return found;
+}
+
 void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
     u32 fbp = 0, fbw = 0, psm = 0;
     static const bool wait = std::getenv("PS2HOST_PRESENT_WAIT") != nullptr;
     if (g_bridge && gs::TheGs().Displayed(&fbp, &fbw, &psm)) {
-        auto found = g_bridge->owned.find(std::make_tuple(fbp, fbw, psm, false));
+        auto found = ShownTarget(*g_bridge, fbp, fbw, &psm);
         if (!wait && found != g_bridge->owned.end() && !found->second.stale && !g_present_missed.exchange(false)) {
             // What the picture's size takes of the GS's state, now; the rest on the renderer's thread.
             const ps2gpu::GsScale k = g_bridge->renderer->Scale();
-            const u32 lines = std::min(gs::TheGs().ShownLines(), 448u);
+            const u32 lines = PresentedLines();
             g_bridge->renderer->DisplayTargetThen(
                 fbp, fbw, psm, [&display, k, lines, due_ns](bool ok, std::uint64_t image, int layout, u32 w, u32 h) {
                     if (!ok) {
@@ -3058,10 +4604,10 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
         u32 w = 0, h = 0;
         if (found != g_bridge->owned.end() && !found->second.stale &&
             g_bridge->renderer->DisplayTarget(fbp, fbw, psm, &image, &layout, &w, &h)) {
-            // The target's own pixels, as many as the picture's 640x448 at the
+            // The target's own pixels, as many as the picture's (640 x 448, PAL's 512) at the
             // internal resolution.
             const ps2gpu::GsScale k = g_bridge->renderer->Scale();
-            const u32 lines = std::min(gs::TheGs().ShownLines(), 448u);    // 224 in field mode
+            const u32 lines = PresentedLines();    // 224 in field mode
             const u32 sw = std::min(w, ps2gpu::ScaleSize(640u, k.x)), sh = std::min(h, ps2gpu::ScaleSize(lines, k.y));
             // Drawn larger, the first PS2 column and row are only half drawn where a game's picture ends at 0.0
             // (ZOE: its scene's geometry stops there, the rest of the column an earlier picture - 2026-11-20
@@ -3178,7 +4724,11 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
     // Vulkan's recording on a thread of its own, beside the GS thread's
     // (PS2HOST_GPU_THREAD=0: on the GS thread, as before).
     const char* threaded = std::getenv("PS2HOST_GPU_THREAD");
-    if (SampleRenderThread()) ps2gpu::SetRenderThreadStart([] { StartSampler(); });   // --sample-render
+    // The renderer's thread: its core hint (HintCore), and --sample-render's sampler.
+    ps2gpu::SetRenderThreadStart([] {
+        HintCore(3);
+        if (SampleRenderThread()) StartSampler();
+    });
     if (!threaded || std::strcmp(threaded, "0") != 0)
         bridge.renderer = ps2gpu::MakeThreadedGsRenderer(std::move(bridge.renderer));
     g_bridge = &bridge;
@@ -3195,16 +4745,31 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
     g.on_draw = OnDraw;
     if (bridge.primary) {
         g.rasterize = false;
+        // (Each first hands over a run kept back: PendingRun.)
         g.on_memory = [](u32 begin, u32 end, bool write) {
+            FlushRun(*g_bridge, kRunHook);
             g_bridge->cause = write ? 2 : 1;
             Sync(*g_bridge, begin, end, write);
         };
         g.on_write = [](u32 begin, u32 end, const u8* cover) {
+            FlushRun(*g_bridge, kRunHook);
             g_bridge->cause = 2;
             SyncWrite(*g_bridge, begin, end, cover);
         };
-        g.on_clut_load = [](u64 tex0, u64 texa) { return LoadClut(*g_bridge, tex0, texa); };
-        g.on_transfer_done = [] { ApplyPatch(*g_bridge); };
+        g.on_clut_load = [](u64 tex0, u64 texa) {
+            FlushRun(*g_bridge, kRunHook);
+            return LoadClut(*g_bridge, tex0, texa);
+        };
+        g.on_transfer_done = [] {
+            FlushRun(*g_bridge, kRunHook);
+            ApplyPatch(*g_bridge);
+        };
+        g.on_flush = [](int why) {
+            if (g_bridge) FlushRun(*g_bridge, why);     // (gs::Gs::FlushWhy: 0-3)
+        };
+        GsKeepsBack(RunsOn());                          // (SyncGs asks for runs kept back: gs_thread.cpp)
+        if (RunsOn()) g.on_draw_batch = OnDrawBatch;    // (the GS's draws in batches: Gs::on_draw_batch)
+        g.stats = kGsStats;                             // (the GS thread's ring and batch ticks: GpuShadowFrame)
     }
     if (show || bridge.primary) {
         // The window shows the GPU's picture: the displayed buffer read back
@@ -3219,7 +4784,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             std::vector<u32> rgba;
             u32 w = 0, h = 0;
             if (!g_bridge->renderer->ReadTarget(fbp, fbw, psm, &rgba, &w, &h)) return false;
-            const u32 shown_w = std::min(w, 640u), shown_h = std::min(h, 448u);
+            const u32 shown_w = std::min(w, 640u), shown_h = std::min(h, std::max(PresentedLines(), 448u));
             pixels->resize(std::size_t(shown_w) * shown_h);
             for (u32 y = 0; y < shown_h; ++y)
                 for (u32 x = 0; x < shown_w; ++x) {
@@ -3265,14 +4830,19 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
                 g_good = g_bridge->renderer->Scale();
             }
             if (scale != g_bridge->renderer->Scale()) Rescale(*g_bridge, scale);
-            // The game's own pictures: a frame whose shown buffer differs from the last frame's is a new one (a
-            // double-buffered game's flip) - GamePictures, what the game's speed is when it moves a step a picture
-            // (the maintainer 2026-11-22: ZOE slows with its pictures while its blanks go on).
+            ResetEachFrame(*g_bridge);
+            // The game's own pictures - GamePictures, what the game's speed is when it moves a step a picture (the
+            // maintainer 2026-11-22: ZOE slows with its pictures while its blanks go on): a frame with a new one
+            // since the last by the GS model's count (gs::DisplayFlips), the one the [frames] lines read - a
+            // double-buffered game's flip, and a game that never flips drawing into the buffer shown
+            // (NoteBlankForPictures). Its own look at the shown buffer before saw no picture of God of War II's,
+            // which draws into the one buffer it shows: the overlay's FPS and SPEED stood (the maintainer's play
+            // session, 2026-11-27) while the [frames] lines counted.
             {
-                u32 shown_fbp = 0, shown_fbw = 0, shown_psm = 0;
-                static u32 last_shown = ~0u;
-                if (gs::TheGs().Displayed(&shown_fbp, &shown_fbw, &shown_psm) && shown_fbp != last_shown) {
-                    last_shown = shown_fbp;
+                static u64 last_flips = 0;
+                const u64 flips = gs::DisplayFlips();
+                if (flips != last_flips) {
+                    last_flips = flips;
                     const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                             std::chrono::steady_clock::now().time_since_epoch()).count());
                     std::lock_guard<std::mutex> hold(g_picture_times_lock);
@@ -3329,6 +4899,9 @@ void GpuSetScale(double factor) {
     if (scale != g_bridge->renderer->Scale()) Rescale(*g_bridge, scale);
 }
 
+void GpuSetSoftDate(u32 fbp, u32 radius, u32 multiply) { ps2gpu::SetSoftDate(fbp, radius, multiply); }
+void GpuSetAlphaTestFast(bool fast) { ps2gpu::SetAlphaTestFast(fast); }
+
 void ApplyShaderCompileSetting() {
     const std::string v = Setting("shader_compile", "hybrid");
     ps2gpu::SetShaderCompileMode(v == "off"    ? ps2gpu::kShaderOff
@@ -3361,6 +4934,7 @@ void ApplyTextureFilteringSetting() {
 
 void PresentWaiting() {
     if (!g_present_waits) return;
+    if (g_bridge) FlushRun(*g_bridge, kRunPresent); // (a run kept back goes first: PendingRun)
     g_present_waits = false;
     if (ps2gpu::Display* display = WindowDisplay()) {
         const bool pace = !VirtualClock() && FramePacingPaced();    // (FRAME PACING: PACED or IMMEDIATE)
@@ -3382,14 +4956,16 @@ std::string GpuCaptureScreen(const std::string& dir) {
     Bridge& s = *g_bridge;
     u32 fbp = 0, fbw = 0, psm = 0;
     gs::TheGs().Displayed(&fbp, &fbw, &psm);
+    ShownTarget(s, fbp, fbw, &psm);             // as PresentGpuPicture (CT24 shown, CT32 drawn)
     std::vector<u32> pixels;
     u32 w = 0, h = 0;
     char text[160];
     const ps2gpu::GsScale k = s.renderer->Scale();
     // The lines the picture has (224 for a game drawing fields: ZOE), each written twice then - the picture as the
     // window shows it, not squeezed into the top half of a 448-line one (his session 2026-11-20).
-    const u32 lines = std::min(gs::TheGs().ShownLines(), 448u);
+    const u32 lines = PresentedLines();
     const bool fields = lines >= 64 && lines < 300;
+    const u32 frame = fields ? lines : std::max(lines, 448u);     // PAL's 512 whole (P1 2026-11-26)
     auto write = [&](const std::string& path, u32 cw, u32 ch) {
         if (!fields) {
             WriteBmp(path, pixels, w, cw, ch);
@@ -3403,12 +4979,71 @@ std::string GpuCaptureScreen(const std::string& dir) {
     };
     if (s.renderer->ReadTargetFull(fbp, fbw, psm, &pixels, &w, &h))
         write(dir + "/screen.bmp", std::min(w, ps2gpu::ScaleSize(640u, k.x)),
-              std::min(h, ps2gpu::ScaleSize(fields ? lines : 448u, k.y)));
+              std::min(h, ps2gpu::ScaleSize(frame, k.y)));
     if (s.renderer->ReadTarget(fbp, fbw, psm, &pixels, &w, &h))
-        write(dir + "/screen_1x.bmp", std::min(w, 640u), std::min(h, fields ? lines : 448u));
+        write(dir + "/screen_1x.bmp", std::min(w, 640u), std::min(h, frame));
     std::snprintf(text, sizeof text, "shown: FBP %X FBW %u PSM %02X; internal resolution %.3fx %.3fx", unsigned(fbp),
                   unsigned(fbw), unsigned(psm), k.x / double(kOne), k.y / double(kOne));
     return text;
+}
+
+bool GpuDumpTarget(const std::string& prefix, u32 fbp, u32 fbw, u32 psm) {
+    if (!g_bridge) return false;
+    std::vector<u32> pixels;
+    u32 w = 0, h = 0;
+    if (!g_bridge->renderer->ReadTargetFull(fbp, fbw, psm, &pixels, &w, &h)) return false;
+    WriteBmp(prefix + "_target.bmp", pixels, w, w, h);
+    std::vector<u32> alpha(pixels.size());
+    for (std::size_t i = 0; i < pixels.size(); ++i) {
+        const u32 a = pixels[i] >> 24;
+        alpha[i] = a | a << 8 | a << 16 | 0xFF000000u;
+    }
+    WriteBmp(prefix + "_alpha.bmp", alpha, w, w, h);
+    return true;
+}
+
+bool GpuWriteFrame(const std::string& path) {
+    if (!g_bridge || !g_bridge->primary) return false;
+    Bridge& s = *g_bridge;
+    u32 fbp = 0, fbw = 0, psm = 0;
+    if (!gs::TheGs().Displayed(&fbp, &fbw, &psm)) return false;
+    const u32 shown_psm = psm;
+    const auto target = ShownTarget(s, fbp, fbw, &psm);                    // as PresentGpuPicture
+    // PS2HOST_GPU_DUMP_LOG: which target each dump took, and every colour target there is (P1 2026-11-25: frozen
+    // dumps of God of War II with ShownTarget).
+    if (std::getenv("PS2HOST_GPU_DUMP_LOG")) {
+        std::fprintf(stderr, "[gpu] dump: shown %X/%u/%02X -> %s psm %02X serial now %llu\n", unsigned(fbp),
+                     unsigned(fbw), unsigned(shown_psm), target == s.owned.end() ? "none" : "target", unsigned(psm),
+                     (unsigned long long)s.serial);
+        for (const auto& [key, o] : s.owned)
+            if (!o.depth)
+                std::fprintf(stderr, "[gpu]   C %X/%u/%02X drawn %llu stale %d gpu_newer %d %ux%u\n", unsigned(o.fbp),
+                             unsigned(o.fbw), unsigned(o.psm), (unsigned long long)o.drawn_serial, int(o.stale),
+                             int(o.gpu_newer), unsigned(o.x1), unsigned(o.y1));
+    }
+    if (target == s.owned.end()) return false;
+    std::vector<u32> pixels;
+    u32 w = 0, h = 0;
+    if (!s.renderer->ReadTarget(fbp, fbw, psm, &pixels, &w, &h)) return false;
+    // The picture as the display shows it, as local memory's dump (Gs::Picture) had it: DISPLAY's height, a game
+    // drawing fields (ZOE US: 224 lines of a 447-line display) each line twice - beef17c wrote the 224 at the top of
+    // a black 448 - and a PAL picture's 512 whole (P1 2026-11-26).
+    u32 sw = 0, sh = 0;
+    Shown(&sw, &sh);
+    const u32 lines = gs::TheGs().ShownLines();
+    const u32 width = std::min(w, 640u);
+    if (lines >= 64 && lines < sh && lines <= h) {
+        const u32 repeat = std::max(1u, sh / lines), out_h = sh;     // (Picture's: y / repeat, all of DISPLAY's)
+        std::vector<u32> doubled(std::size_t(width) * out_h);
+        for (u32 y = 0; y < out_h; ++y)
+            std::memcpy(&doubled[std::size_t(y) * width], &pixels[std::size_t(std::min(y / repeat, h - 1)) * w],
+                        std::size_t(width) * 4);
+        WriteBmp(path, doubled, width, width, out_h, true);
+        return true;
+    }
+    // (Alpha kept, as local memory's dump has it: the regression CRCs take the whole pixel.)
+    WriteBmp(path, pixels, w, width, std::min(h, std::max(PresentedLines(), 448u)), true);
+    return true;
 }
 
 void GpuShadowFrame(u64 frame, const std::string& dump_dir) {
@@ -3423,11 +5058,153 @@ void GpuShadowFrame(u64 frame, const std::string& dump_dir) {
             Timed timed(Section::GpuRender);
             s.renderer->Kick();
         }
+        // PS2HOST_GS_STATS: the bridge's share of the GS thread, every 60 frames (ticks to ms by the steady clock).
+        if (kGsStats && frame % 60 == 0) {
+            static u64 ticks_then = ps2rt::Ticks();
+            static auto then = std::chrono::steady_clock::now();
+            const u64 ticks_now = ps2rt::Ticks();
+            const auto now = std::chrono::steady_clock::now();
+            const double ns_per_tick =
+                std::chrono::duration<double, std::nano>(now - then).count() / double(std::max<u64>(1, ticks_now - ticks_then));
+            ticks_then = ticks_now;
+            then = now;
+            const double frames = 60.0;
+            // The GS thread's whole time at work, and of it the frame handler's (this very code's caller: the
+            // picture's present and pacing, waits included), by the steady clock.
+            static u64 busy_then = GsBusyMicroseconds(), handler_then = GsFrameHandlerMicroseconds();
+            const u64 busy_now = GsBusyMicroseconds(), handler_now = GsFrameHandlerMicroseconds();
+            std::fprintf(stderr, "[gs stats] last 60 frames: the GS thread at work %.2f ms a frame, of it the frame "
+                         "handler %.2f ms\n", double(busy_now - busy_then) / 1e3 / frames,
+                         double(handler_now - handler_then) / 1e3 / frames);
+            busy_then = busy_now;
+            handler_then = handler_now;
+            {
+                gs::Gs& gs_model = gs::TheGs();
+                std::fprintf(stderr, "[gs stats] last 60 frames: the ring's entries %.2f ms a frame, of it the "
+                             "batches handed to the bridge %.2f ms (%.0f a frame)\n",
+                             double(gs_model.stats_ring_ticks) * ns_per_tick / 1e6 / frames,
+                             double(gs_model.stats_batch_ticks) * ns_per_tick / 1e6 / frames,
+                             double(gs_model.stats_batches) / frames);
+                gs_model.stats_ring_ticks = gs_model.stats_batch_ticks = gs_model.stats_batches = 0;
+            }
+            std::fprintf(stderr,
+                         "[gs stats] last 60 frames: OnDraw %.0f a frame, %.2f ms a frame (%.0f ns each); of it the "
+                         "fast path's misses %.0f a frame, %.2f ms a frame\n",
+                         double(g_stats_draws) / frames, double(g_stats_draw_ticks) * ns_per_tick / 1e6 / frames,
+                         g_stats_draws ? double(g_stats_draw_ticks) * ns_per_tick / double(g_stats_draws) : 0.0,
+                         double(g_stats_slows) / frames, double(g_stats_slow_ticks) * ns_per_tick / 1e6 / frames);
+            if (kGsStatsSplit)
+                std::fprintf(stderr, "[gs stats] the fast path's hits: to the triangles %.2f ms a frame, to the choice "
+                             "%.2f ms, its body %.2f ms\n", double(g_stats_split[0]) * ns_per_tick / 1e6 / frames,
+                             double(g_stats_split[1]) * ns_per_tick / 1e6 / frames,
+                             double(g_stats_split[2]) * ns_per_tick / 1e6 / frames);
+            if (kGsStatsLean)
+                std::fprintf(stderr, "[gs stats] lean: %.0f a frame, %.2f ms a frame (%.0f ns each)\n",
+                             double(g_stats_leans) / frames, double(g_stats_lean_ticks) * ns_per_tick / 1e6 / frames,
+                             g_stats_leans ? double(g_stats_lean_ticks) * ns_per_tick / double(g_stats_leans) : 0.0);
+            if (kGsStatsLean) {
+                // The GS batches' draws to OnDraw by why, a frame (the summary's line, but for these 60 frames).
+                static u64 slow_then[6] = {}, no_then[5] = {}, off_then[10] = {}, aa1_then[2] = {};
+                const auto per = [&](u64 now, u64& then) {
+                    const double d = double(now - then) / frames;
+                    then = now;
+                    return d;
+                };
+                std::fprintf(stderr, "[gs stats] last 60 frames, batch draws to OnDraw a frame: lean off %.0f (by: "
+                             "SIGNAL/FINISH/LABEL %.0f, privileged %.0f, frame %.0f, ring's end %.0f, another state "
+                             "%.0f, another way %.0f, hooks %.0f, display wait %.0f, AA1 %.0f, generation 0 %.0f), "
+                             "another generation %.0f, PRIM/context %.0f, LeanDraw no %.0f (partial %.0f, rows %.0f, "
+                             "target %.0f, depth %.0f); AA1 triangles %.0f, edge points %.0f\n",
+                             per(g_batch_slow[0], slow_then[0]), per(g_lean_off_by[0], off_then[0]),
+                             per(g_lean_off_by[1], off_then[1]), per(g_lean_off_by[2], off_then[2]),
+                             per(g_lean_off_by[3], off_then[3]), per(g_lean_off_by[4], off_then[4]),
+                             per(g_lean_off_by[5], off_then[5]), per(g_lean_off_by[6], off_then[6]),
+                             per(g_lean_off_by[7], off_then[7]), per(g_lean_off_by[8], off_then[8]),
+                             per(g_lean_off_by[9], off_then[9]), per(g_batch_slow[2], slow_then[2]),
+                             per(g_batch_slow[3], slow_then[3]), per(g_batch_slow[5], slow_then[5]),
+                             per(g_lean_no[0], no_then[0]), per(g_lean_no[1], no_then[1]),
+                             per(g_lean_no[3], no_then[3]), per(g_lean_no[4], no_then[4]),
+                             per(g_aa1_triangles, aa1_then[0]), per(g_aa1_points, aa1_then[1]));
+                // The fast path's misses by why, a frame (the summary's "missed:" and "the rest:", for these frames).
+                static u64 miss_then[6] = {}, rest_then[6] = {}, reg_then[12] = {};
+                const double m[6] = {per(g_fast_misses[0], miss_then[0]), per(g_fast_misses[1], miss_then[1]),
+                                     per(g_fast_misses[2], miss_then[2]), per(g_fast_misses[3], miss_then[3]),
+                                     per(g_fast_misses[4], miss_then[4]), per(g_fast_misses[5], miss_then[5])};
+                const double r[6] = {per(g_miss_rest[0], rest_then[0]), per(g_miss_rest[1], rest_then[1]),
+                                     per(g_miss_rest[2], rest_then[2]), per(g_miss_rest[3], rest_then[3]),
+                                     per(g_miss_rest[4], rest_then[4]), per(g_miss_rest[5], rest_then[5])};
+                double g[12];
+                for (int i = 0; i < 12; ++i) g[i] = per(g_miss_reg[i], reg_then[i]);
+                std::fprintf(stderr, "[gs stats] last 60 frames, misses a frame: none to repeat %.0f, CLUT only %.0f, "
+                             "CLUT + TEX0 %.0f, other changes %.0f, other registers %.0f (prim %.0f frame %.0f tex0 "
+                             "%.0f tex1 %.0f clamp %.0f alpha %.0f test %.0f zbuf %.0f texa %.0f), the rest %.0f "
+                             "(context %.0f, more rows %.0f, dumping %.0f, stale source %.0f, partial texture %.0f, COLCLAMP 0 %.0f)\n",
+                             m[0], m[1], m[2], m[3], m[4], g[0], g[1], g[3], g[4], g[5], g[6], g[7], g[8], g[9], m[5],
+                             r[0], r[1], r[2], r[3], r[4], r[5]);
+                static u64 cache_then[8] = {};
+                double k[8];
+                for (int i = 0; i < 8; ++i) k[i] = per(g_slow_cache[i], cache_then[i]);
+                std::fprintf(stderr, "[gs stats] last 60 frames, slow draws a frame leaving a fast state %.0f, not: Z as "
+                             "colour %.0f, x offset %.0f, dumping %.0f, own target %.0f, texture over colour %.0f, "
+                             "over depth %.0f, wrap %.0f\n", k[7], k[0], k[1], k[2], k[3], k[4], k[5], k[6]);
+            }
+            g_stats_lean_ticks = g_stats_leans = 0;
+            g_stats_split[0] = g_stats_split[1] = g_stats_split[2] = 0;
+            g_stats_draw_ticks = g_stats_draws = g_stats_slow_ticks = g_stats_slows = 0;
+        }
+        // PS2HOST_GPU_WATCH=<first block>-<last block> (hex, diagnosis, 2026-11-26): at each frame's end the GPU's
+        // copy of those blocks read back (a wait for the GPU) and its words' top bytes compared with the CPU's -
+        // a line whenever a block's state or its count of differing top bytes changes. God of War II's HUD indices
+        // (PSMT8H at D1C, under 24-bit images the GPU draws) go wrong with no CPU write after their upload.
+        static const char* const watch = std::getenv("PS2HOST_GPU_WATCH");
+        if (watch) {
+            static u32 lo = 0, hi = 0;
+            static bool parsed = std::sscanf(watch, "%x-%x", &lo, &hi) == 2;
+            static std::vector<u32> last_diff, last_state;
+            if (parsed && hi >= lo && hi < 16384) {
+                last_diff.resize(hi - lo + 1, ~0u);
+                last_state.resize(hi - lo + 1, ~0u);
+                std::vector<u8> gpu(256);
+                const u8* cpu = gs::TheGs().memory.data();
+                for (u32 blk = lo; blk <= hi; ++blk) {
+                    s.renderer->MemoryRead(blk, blk + 1, gpu.data());
+                    u32 diff = 0;
+                    for (u32 i = 3; i < 256; i += 4) diff += gpu[i] != cpu[std::size_t(blk) * 256 + i];
+                    const u32 state = s.blocks[blk];
+                    if (diff != last_diff[blk - lo] || state != last_state[blk - lo])
+                        std::fprintf(stderr, "[watch] frame %llu block %X state %c: %u of 64 top bytes differ GPU/CPU\n",
+                                     (unsigned long long)frame, unsigned(blk),
+                                     state == Bridge::kCpuNewer ? 'C' : state == Bridge::kGpuNewer ? 'G' : '.',
+                                     unsigned(diff));
+                    last_diff[blk - lo] = diff;
+                    last_state[blk - lo] = state;
+                }
+            }
+        }
         if (frame % 100 == 0)
-            std::fprintf(stderr, "[gpu] frame %llu: %llu draws, %llu write-backs, %llu reloads, %llu decodes, %zu images, %zu textures\n",
+            std::fprintf(stderr, "[gpu] frame %llu: %llu draws, %llu write-backs, %llu reloads, %llu decodes, %zu images, %zu textures%s\n",
                          static_cast<unsigned long long>(frame), static_cast<unsigned long long>(s.serial),
                          static_cast<unsigned long long>(s.write_backs), static_cast<unsigned long long>(s.reloads),
-                         static_cast<unsigned long long>(s.decodes), s.owned.size(), s.textures.size());
+                         static_cast<unsigned long long>(s.decodes), s.owned.size(), s.textures.size(),
+                         s.converts ? (" (" + std::to_string(s.converts) + " of the reloads from another view)").c_str() : "");
+        if (frame % 100 == 0 && s.reloads)
+            std::fprintf(stderr, "[gpu] frame %llu: reloads not from another view: stale from several %llu, another base "
+                         "%llu, view gone %llu, view stale/empty %llu, not its whole width %llu, pages missing %llu, "
+                         "formats %llu, new %llu; not reloaded, the draw covering them %llu; reloaded though, the "
+                         "asking draw's cover not whole as: not a draw %llu, not a sprite %llu, blending %llu, alpha "
+                         "test %llu, DATE %llu, depth test %llu, FBMSK/ZMSK %llu, samples its own memory %llu, not the "
+                         "whole width %llu, not every stale row %llu\n",
+                         static_cast<unsigned long long>(frame),
+                         (unsigned long long)g_convert_not[0], (unsigned long long)g_convert_not[1],
+                         (unsigned long long)g_convert_not[2], (unsigned long long)g_convert_not[3],
+                         (unsigned long long)g_convert_not[4], (unsigned long long)g_convert_not[5],
+                         (unsigned long long)g_convert_not[6], (unsigned long long)g_convert_not[7],
+                         (unsigned long long)g_overwrites, (unsigned long long)g_cover_no[0],
+                         (unsigned long long)g_cover_no[1], (unsigned long long)g_cover_no[2],
+                         (unsigned long long)g_cover_no[3], (unsigned long long)g_cover_no[4],
+                         (unsigned long long)g_cover_no[5], (unsigned long long)g_cover_no[6],
+                         (unsigned long long)g_cover_no[7], (unsigned long long)g_cover_no[8],
+                         (unsigned long long)g_cover_no[9]);
         if (frame % 300 == 0 && std::getenv("PS2HOST_GPU_PROFILE"))
             std::fprintf(stderr, "[gpu] frame %llu: %s\n", static_cast<unsigned long long>(frame),
                          ps2gpu::GpuProfileReport().c_str());
@@ -3526,7 +5303,7 @@ void GpuShadowFrame(u64 frame, const std::string& dump_dir) {
 
 std::string GpuShadowSummary() {
     if (!g_bridge) return "";
-    char text[320];
+    char text[512];
     if (g_bridge->primary) {
         std::snprintf(text, sizeof text,
                       "gpu: %llu images into GPU local memory, %llu out of it; %llu KB to the CPU, %llu KB"
@@ -3542,13 +5319,62 @@ std::string GpuShadowSummary() {
                       static_cast<unsigned long long>(g_bridge->gpu_clut_loads));
         std::string summary = std::string(text) + "\ngpu: " + ps2gpu::SubmitStats();
         std::snprintf(text, sizeof text,
-                      "\ngpu: fast path %llu primitives; missed: %llu none to repeat, %llu CLUT loads only, %llu CLUT"
-                      " loads + TEX0's CLUT fields, %llu other changes, %llu other registers, %llu the rest",
-                      static_cast<unsigned long long>(g_fast_hits), static_cast<unsigned long long>(g_fast_misses[0]),
+                      "\ngpu: fast path %llu primitives (%llu of them a run could take); missed: %llu none to repeat,"
+                      " %llu CLUT loads only, %llu CLUT loads + TEX0's CLUT fields, %llu other changes, %llu other"
+                      " registers, %llu the rest",
+                      static_cast<unsigned long long>(g_fast_hits), static_cast<unsigned long long>(g_run_able),
+                      static_cast<unsigned long long>(g_fast_misses[0]),
                       static_cast<unsigned long long>(g_fast_misses[1]), static_cast<unsigned long long>(g_fast_misses[2]),
                       static_cast<unsigned long long>(g_fast_misses[3]), static_cast<unsigned long long>(g_fast_misses[4]),
                       static_cast<unsigned long long>(g_fast_misses[5]));
         summary += text;
+        std::snprintf(text, sizeof text,
+                      "\ngpu: fast path, a draw of another state between: fast path %llu, COLCLAMP 0 up %llu, down %llu,"
+                      " shuffle depth %llu, slow path %llu, its depth copy %llu, none yet %llu; of the last state's, no"
+                      " run for: sampling a target %llu, DATE %llu, two passes %llu, shader blend %llu",
+                      (unsigned long long)g_run_broken_by[0], (unsigned long long)g_run_broken_by[1],
+                      (unsigned long long)g_run_broken_by[2], (unsigned long long)g_run_broken_by[3],
+                      (unsigned long long)g_run_broken_by[4], (unsigned long long)g_run_broken_by[5],
+                      (unsigned long long)g_run_broken_by[7], (unsigned long long)g_run_not[0],
+                      (unsigned long long)g_run_not[1], (unsigned long long)g_run_not[2],
+                      (unsigned long long)g_run_not[3]);
+        summary += text;
+        if (g_run_kept || g_run_refused[0] || g_run_refused[1] || g_run_refused[2]) {
+            std::snprintf(text, sizeof text,
+                          "\ngpu: runs (PS2HOST_GPU_RUNS): %llu primitives kept in %llu runs; not kept: a target sampled "
+                          "%llu, outside the marked rectangles %llu, not right after the last draw %llu",
+                          (unsigned long long)g_run_kept, (unsigned long long)g_run_flushes,
+                          (unsigned long long)g_run_refused[0], (unsigned long long)g_run_refused[1],
+                          (unsigned long long)g_run_refused[2]);
+            summary += text;
+            if (g_raw_kept) {
+                std::snprintf(text, sizeof text,
+                              "\ngpu: raw (PS2HOST_GPU_RAW): %llu primitives handed over raw in %llu spans, %llu quiet "
+                              "checks spared",
+                              (unsigned long long)g_raw_kept, (unsigned long long)g_raw_spans,
+                              (unsigned long long)g_raw_quiet_cached);
+                summary += text;
+            }
+            std::snprintf(text, sizeof text,
+                          "\ngpu: GS batches' draws to OnDraw: lean off %llu, no run open %llu, another generation %llu,"
+                          " another PRIM/context %llu, display wait/dump %llu, LeanDraw no %llu (partial/offsets/mutations"
+                          " %llu, more rows %llu, gouraud %llu, target not quiet %llu, depth not quiet %llu)",
+                          (unsigned long long)g_batch_slow[0], (unsigned long long)g_batch_slow[1],
+                          (unsigned long long)g_batch_slow[2], (unsigned long long)g_batch_slow[3],
+                          (unsigned long long)g_batch_slow[4], (unsigned long long)g_batch_slow[5],
+                          (unsigned long long)g_lean_no[0], (unsigned long long)g_lean_no[1],
+                          (unsigned long long)g_lean_no[2], (unsigned long long)g_lean_no[3],
+                          (unsigned long long)g_lean_no[4]);
+            summary += text;
+            std::snprintf(text, sizeof text,
+                          "\ngpu: runs handed over for: SIGNAL/FINISH/LABEL %llu, privileged %llu, frame %llu, GS ring's "
+                          "end %llu, another state %llu, another way %llu, GS hooks %llu, display wait %llu",
+                          (unsigned long long)g_run_why[0], (unsigned long long)g_run_why[1],
+                          (unsigned long long)g_run_why[2], (unsigned long long)g_run_why[3],
+                          (unsigned long long)g_run_why[4], (unsigned long long)g_run_why[5],
+                          (unsigned long long)g_run_why[6], (unsigned long long)g_run_why[7]);
+            summary += text;
+        }
         {
             static const char* const kRegNames[12] = {"prim", "frame", "scissor", "tex0", "tex1", "clamp", "alpha",
                                                       "test", "zbuf", "texa", "fogcol", "miptbp"};
@@ -3559,7 +5385,7 @@ std::string GpuShadowSummary() {
                     std::to_string(g_miss_ring_hit) + "; the rest: context " + std::to_string(g_miss_rest[0]) +
                     ", more rows " + std::to_string(g_miss_rest[1]) + ", dumping " + std::to_string(g_miss_rest[2]) +
                     ", stale source " + std::to_string(g_miss_rest[3]) + ", partial texture " +
-                    std::to_string(g_miss_rest[4]);
+                    std::to_string(g_miss_rest[4]) + ", COLCLAMP 0 " + std::to_string(g_miss_rest[5]);
             static const char* const kSiteNames[kMutSites] = {
                 "mark-stale", "write-back", "sync", "sync-write", "use-check", "drew-outside", "load-clut",
                 "replacement", "new-texture", "texture-invalid", "clut-rows", "evict", "newer-epoch"};
@@ -3587,9 +5413,13 @@ bool StartGpuRenderer(std::string* error, GpuMode, bool) {
     return false;
 }
 void GpuSetScale(double) {}
+void GpuSetSoftDate(u32, u32, u32) {}
+void GpuSetAlphaTestFast(bool) {}
 std::string RenderResolutionText() { return "640X448"; }
 bool StepRenderScale(int) { return false; }
 void GpuShadowFrame(gs::u64, const std::string&) {}
+bool GpuWriteFrame(const std::string&) { return false; }
+bool GpuDumpTarget(const std::string&, u32, u32, u32) { return false; }
 std::string GpuShadowSummary() { return ""; }
 u64 GpuBusyMicroseconds() { return 0; }
 std::string GpuProfileText() { return ""; }

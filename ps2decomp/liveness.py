@@ -123,7 +123,13 @@ def live_out(blocks, succs, synced, returned, condition_of, slot_of):
         sequence = list(block.code)
         if condition_of(block):
             sequence.append("if (%s)" % condition_of(block))
-        if slot_of(block):
+        # A likely branch's delay slot (beql, bnel, ...) runs on the taken path only: what it reads may be read,
+        # what it writes is not certainly written - the fall-through still sees the value before it. Counted as
+        # a definition, God of War II's `addiu a0, sp, 0xc0` before `bnel ...; move a0, s2` was dead, folded
+        # into its first use, and the loop after it stored through a stale a0 and never ended (0x24B538, P1
+        # 2026-11-25).
+        likely_slot = bool(getattr(block, "likely", False)) and bool(slot_of(block))
+        if slot_of(block) and not likely_slot:
             sequence.append(slot_of(block))
         if block.kind == "return":
             sequence.append("leave(); return;")
@@ -134,6 +140,9 @@ def live_out(blocks, succs, synced, returned, condition_of, slot_of):
             s_use, s_def = uses_defs(statement, synced, returned)
             u |= s_use - d
             d |= s_def
+        if likely_slot:
+            s_use, _s_def = uses_defs(slot_of(block), synced, returned)
+            u |= s_use - d
         use[address], define[address] = u, d
     live_in = {a: set(use[a]) for a in blocks}
     out = {a: set() for a in blocks}

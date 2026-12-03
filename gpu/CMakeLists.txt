@@ -76,8 +76,11 @@ file(MAKE_DIRECTORY ${PS2GPU_SHADER_DIR})
 set(PS2GPU_SHADER_HEADERS)
 # What the shaders include: each one is rebuilt when any of these changes.
 set(PS2GPU_SHADER_INCLUDES ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_address.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/scale.glsl
-    ${CMAKE_CURRENT_LIST_DIR}/shaders/smaa_common.glsl ${CMAKE_CURRENT_LIST_DIR}/third_party/smaa/SMAA.glsl)
-foreach(shader gs.vert gs.frag date.vert date.frag swizzle.comp decode.comp depth_load.frag patch.comp shuffle.comp fxaa.comp downsample.comp
+    ${CMAKE_CURRENT_LIST_DIR}/shaders/smaa_common.glsl ${CMAKE_CURRENT_LIST_DIR}/third_party/smaa/SMAA.glsl
+    ${CMAKE_CURRENT_LIST_DIR}/shaders/zviews.glsl)
+foreach(shader gs.vert gs.frag date.vert date.frag swizzle.comp decode.comp depth_load.frag patch.comp shuffle.comp
+               shuffle16.comp convert.comp
+               zconvert.comp zload.frag fxaa.comp downsample.comp
                smaa_edges.comp smaa_weights.comp smaa_blend.comp bloom.comp label.comp)
     string(REPLACE "." "_" name ${shader})
     set(out ${PS2GPU_SHADER_DIR}/${name}.h)

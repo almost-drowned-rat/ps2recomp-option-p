@@ -110,5 +110,38 @@ class TestLeavingBranch(unittest.TestCase):
         self.assertIn("s3 = 0x5ull;", code)
 
 
+class TestLikelySlot(unittest.TestCase):
+    # God of War II 0x24B518: `a0 = sp + 0xc0` before the loop; the loop head 0x24B538 ends `bnel a3, zero; move
+    # a0, s2` - the move only when taken; its fall-through stores through a0 = sp + 0xc0 and loops back. The slot
+    # counted as always run made a0 dead going into the loop head, so the first a0 folded into its one use before
+    # it, and the loop stored through a stale a0 for ever.
+    SYNCED = {"a0", "a1", "a3", "v0", "v1", "s2", "sp"}
+
+    def _live(self, likely):
+        before = _Block(["a0 = (sp + 0xC0u);", "Write32((u32)a0 + 0x4u, (u32)a1);"], kind="fall", next=0x110)
+        head = _Block(["v0 = ReadS32((u32)v1 + 0x8u);", "a3 = ReadS32((u32)v0 + 0xCu);"],
+                      taken=0x200, next=0x120, condition="a3 != 0")
+        head.slot = "a0 = s2;"
+        head.likely = likely
+        body = _Block(["v0 = ReadS32((u32)v1);", "Write32((u32)a0 + 0x4u, (u32)v0);"],
+                      taken=0x110, next=0x130, condition="v0 != v1")
+        taken = _Block(["v0 = a0;"], kind="return")
+        done = _Block([], kind="return")
+        blocks = {0x100: before, 0x110: head, 0x120: body, 0x200: taken, 0x130: done}
+        succs = {0x100: [0x110], 0x110: [0x200, 0x120], 0x120: [0x110, 0x130], 0x200: [], 0x130: []}
+        live = liveness.live_out(blocks, succs, self.SYNCED, {"v0"}, lambda b: b.condition, lambda b: b.slot)
+        return blocks, live
+
+    def test_a_likely_slot_does_not_kill_on_the_fall_through(self):
+        blocks, live = self._live(likely=True)
+        self.assertIn("a0", live[0x100])
+        code, _ = liveness.fold(blocks[0x100].code, None, live[0x100], self.SYNCED, {"v0"})
+        self.assertIn("a0 = (sp + 0xC0u);", code)
+
+    def test_a_plain_slot_still_defines(self):
+        _blocks, live = self._live(likely=False)
+        self.assertNotIn("a0", live[0x100])     # both paths see a0 = s2: the first a0 is dead
+
+
 if __name__ == "__main__":
     unittest.main()

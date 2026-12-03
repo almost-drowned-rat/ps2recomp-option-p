@@ -1,0 +1,150 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// A target brought up to date from another view of the same memory, at the internal resolution
+// (GsRenderer::ConvertTarget): a 16-bit view (CT16, CT16S) from its 32-bit target (CT32), or the 32-bit target
+// from its 16-bit view - each image pixel's GS pixel, its word (and half) in memory, the other view's pixel there,
+// and in that pixel the image pixel at the same place in its square. Through memory instead (written back,
+// reloaded) every such switch took the picture down to the GS's own resolution: God of War II moves its
+// picture's RG into its BA through a 16-bit view every frame, and at any internal resolution the picture came
+// back in PS2 pixels (the maintainer's 1920x1080 capture, 2026-11-27: steps one PS2 pixel large on every edge).
+// The same bits as memory would carry: an 8-bit channel exactly, a 16-bit pixel's 5:5:5:1 as the swizzle
+// expands and packs it (swizzle.comp's From16 / To16).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba8) uniform image2D dst;
+layout(set = 1, binding = 0, rgba8) uniform readonly image2D src;
+
+layout(push_constant) uniform Params {
+    uint dst_bp, dst_bw, dst_psm;       // the image brought up to date: base (blocks), FBW, PSM
+    uint src_bp, src_bw, src_psm;       // the view it comes from
+    uint x0, y0, cols, rows;            // the image pixels visited
+    uint src_w, src_h;                  // the source's size in GS pixels
+    uint scale_x, scale_y;              // both images' internal resolution (scale.glsl)
+} p;
+
+#include "scale.glsl"
+#include "zviews.glsl"
+
+const uint PSMCT16S = 0x0Au;
+
+uint Bit(uint v, uint i) { return (v >> i) & 1u; }
+
+bool Is16(uint psm) { return psm == 0x02u || psm == PSMCT16S; }
+
+uint To16(uint c) {
+    return ((c >> 3) & 31u) | (((c >> 11) & 31u) << 5) | (((c >> 19) & 31u) << 10) | ((c >> 31) << 15);
+}
+
+uint From16(uint c) {
+    return ((c & 31u) << 3) | (((c >> 5) & 31u) << 11) | (((c >> 10) & 31u) << 19) |
+           ((c & 0x8000u) != 0u ? 0x80000000u : 0u);
+}
+
+// A 32-bit (colour) pixel's word (shuffle.comp's Word32).
+uint Word32(uint bp, uint bw, uvec2 q) {
+    const uint bx = (q.x >> 3u) & 7u, by = (q.y >> 3u) & 3u;
+    const uint b = (bx & 1u) | ((bx & 2u) << 1u) | ((bx & 4u) << 2u) | ((by & 1u) << 1u) | ((by & 2u) << 2u);
+    const uint block = bp + 32u * ((q.y / 32u) * max(bw, 1u) + q.x / 64u) + b;
+    const uint column = (q.x & 1u) | ((q.x & 6u) << 1u) | ((q.y & 1u) << 1u) | ((q.y & 6u) << 3u);
+    return (block * 64u + column) & ((1u << 20u) - 1u);
+}
+
+// The 32-bit pixel at a word (Word32 inverted; shuffle.comp's PixelZ32 without the Z formats' block order).
+uvec2 Pixel32(uint word, uint bp, uint bw) {
+    const uint rel = (word - bp * 64u) & ((1u << 20u) - 1u);
+    const uint page = rel / 2048u, inside = rel % 2048u;
+    const uint b = inside / 64u, c = inside % 64u;
+    const uint bx = Bit(b, 0u) | (Bit(b, 2u) << 1u) | (Bit(b, 4u) << 2u);
+    const uint by = Bit(b, 1u) | (Bit(b, 3u) << 1u);
+    const uint x = Bit(c, 0u) | (Bit(c, 2u) << 1u) | (Bit(c, 3u) << 2u);
+    const uint y = Bit(c, 1u) | (Bit(c, 4u) << 1u) | (Bit(c, 5u) << 2u);
+    const uint w = max(bw, 1u);
+    return uvec2((page % w) * 64u + bx * 8u + x, (page / w) * 32u + by * 8u + y);
+}
+
+// A 16-bit pixel's half-word (shuffle.comp's Half16, colour formats).
+uint Half16(uint bp, uint bw, uint psm, uvec2 q) {
+    const uint bx = (q.x >> 4u) & 3u, by = (q.y >> 3u) & 7u;
+    const bool s = psm == PSMCT16S;
+    uint b = ((bx & 1u) << 1u) | (by & 1u);
+    b |= s ? ((bx & 2u) << 3u) | ((by & 2u) << 2u) | (by & 4u) : ((bx & 2u) << 2u) | ((by & 2u) << 1u) | ((by & 4u) << 2u);
+    const uint block = bp + 32u * ((q.y / 64u) * max(bw, 1u) + q.x / 64u) + b;
+    const uint column = ((q.x & 1u) << 1u) | ((q.x & 6u) << 2u) | ((q.x & 8u) >> 3u) | ((q.y & 1u) << 2u) | ((q.y & 6u) << 4u);
+    return (block * 128u + column) & ((1u << 21u) - 1u);
+}
+
+// The 16-bit pixel at a half-word (Half16 inverted; shuffle.comp's Pixel16, colour formats).
+uvec2 Pixel16(uint half_word, uint bp, uint bw, uint psm) {
+    const uint rel = (half_word - bp * 128u) & ((1u << 21u) - 1u);
+    const uint page = rel / 4096u, inside = rel % 4096u;
+    const uint b = inside / 128u, c = inside % 128u;
+    uint bx, by;
+    if (psm == PSMCT16S) {
+        by = Bit(b, 0u) | (Bit(b, 3u) << 1u) | (Bit(b, 2u) << 2u);
+        bx = Bit(b, 1u) | (Bit(b, 4u) << 1u);
+    } else {
+        by = Bit(b, 0u) | (Bit(b, 2u) << 1u) | (Bit(b, 4u) << 2u);
+        bx = Bit(b, 1u) | (Bit(b, 3u) << 1u);
+    }
+    const uint x = Bit(c, 1u) | (Bit(c, 3u) << 1u) | (Bit(c, 4u) << 2u) | (Bit(c, 0u) << 3u);
+    const uint y = Bit(c, 2u) | (Bit(c, 5u) << 1u) | (Bit(c, 6u) << 2u);
+    const uint w = max(bw, 1u);
+    return uvec2((page % w) * 64u + bx * 16u + x, (page / w) * 64u + by * 8u + y);
+}
+
+// The source's image pixel for GS pixel `s`, at `sub` into its square (its last where the square is smaller);
+// false where `s` lies outside the source.
+// (At the same place proportionally: the two views' squares differ by an image pixel at a factor that is no whole
+// multiple, and the same index into each put a word's two halves at different places in their squares - green
+// dashes along fine detail at 3.75 x 2.109, God of War II.)
+// (Core squares, scale.glsl's ScaleCore: GS pixel 0's image pixels left of its sample point are never drawn.)
+uvec2 g_span = uvec2(1u);       // the destination's core square (main)
+bool SourceAt(uvec2 s, uvec2 sub, uvec2 q, out ivec2 at) {
+    if (s.x >= p.src_w || s.y >= p.src_h) return false;
+    at = min(ivec2(ScaleCoreAt(s, sub, g_span, q)), imageSize(src) - 1);
+    return true;
+}
+
+void main() {
+    const uvec2 i = gl_GlobalInvocationID.xy + uvec2(p.x0, p.y0);
+    if (gl_GlobalInvocationID.x >= p.cols || gl_GlobalInvocationID.y >= p.rows) return;
+    if (any(greaterThanEqual(i, uvec2(imageSize(dst))))) return;
+    const uvec2 q = uvec2(max(p.scale_x, 1024u), max(p.scale_y, 1024u));
+    const uvec2 pixel = ScaleBack(i, q);
+    uvec2 sub;
+    ScaleCore(i, pixel, q, sub, g_span);
+    if (Is16(p.dst_psm) && Is16(p.src_psm)) {
+        // The same 16-bit pixel laid out at another width (God of War II's scratch buffer: drawn at FBW 1, read
+        // back at TBW 8 - its pages side by side).
+        ivec2 at;
+        if (!SourceAt(Pixel16(Half16(p.dst_bp, p.dst_bw, p.dst_psm, pixel), p.src_bp, p.src_bw, p.src_psm), sub, q, at))
+            return;
+        imageStore(dst, ivec2(i), imageLoad(src, at));
+    } else if (!Is16(p.dst_psm) && !Is16(p.src_psm)) {
+        // The same 32-bit word laid out at another width, or in the other block order (a colour format's and a Z
+        // format's as colour, zviews.glsl: God of War II's CT24 glow views over its Z24 buffer's memory).
+        ivec2 at;
+        if (!SourceAt(PixelOf(WordOf(p.dst_bp, p.dst_bw, p.dst_psm, pixel), p.src_bp, p.src_bw, p.src_psm), sub, q,
+                      at))
+            return;
+        imageStore(dst, ivec2(i), imageLoad(src, at));
+    } else if (Is16(p.dst_psm)) {
+        // A half of a 32-bit pixel's word.
+        const uint half_word = Half16(p.dst_bp, p.dst_bw, p.dst_psm, pixel);
+        ivec2 at;
+        if (!SourceAt(Pixel32(half_word >> 1u, p.src_bp, p.src_bw), sub, q, at)) return;
+        const uint word = packUnorm4x8(imageLoad(src, at));
+        imageStore(dst, ivec2(i), unpackUnorm4x8(From16((word >> (16u * (half_word & 1u))) & 0xFFFFu)));
+    } else {
+        // A 32-bit pixel's word: its two halves, two 16-bit pixels.
+        const uint word = Word32(p.dst_bp, p.dst_bw, pixel);
+        uint value = 0u;
+        for (uint h = 0u; h < 2u; ++h) {
+            ivec2 at;
+            if (!SourceAt(Pixel16(word * 2u + h, p.src_bp, p.src_bw, p.src_psm), sub, q, at)) return;
+            value |= To16(packUnorm4x8(imageLoad(src, at))) << (16u * h);
+        }
+        imageStore(dst, ivec2(i), unpackUnorm4x8(value));
+    }
+}

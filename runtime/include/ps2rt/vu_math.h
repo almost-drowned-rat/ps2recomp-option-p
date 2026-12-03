@@ -175,6 +175,9 @@ PS2RT_VU_INLINE __m128i CleanLanes(__m128i v) {
    as it was. */
 PS2RT_VU_INLINE __m128i ClampLanes(__m128i v) {
 #if PS2RT_VU_SSE41
+    // (Two minimums - min_epi32 against 0x7F7FFFFF, min_epu32 against 0xFF7FFFFF - give the same bits in two
+    // instructions, but the VU1 bench ran 8% slower with them: 12.3 ms against 11.4, God of War II's 0x3580
+    // renderer, 2026-11-26 - the clamped magnitude here is what AlignLanes' exponents are taken from, shared.)
     const __m128i magnitude = _mm_and_si128(v, _mm_set1_epi32(0x7FFFFFFF));
     const __m128i sign = _mm_xor_si128(v, magnitude);
     return _mm_or_si128(sign, _mm_min_epu32(magnitude, _mm_set1_epi32(int(kMax))));
@@ -199,18 +202,45 @@ PS2RT_VU_INLINE __m128i OrderLanes(__m128i v) {
 /* AlignOperands, four lanes at once: an operand 25 or more exponents below the other one a zero of its sign
    (an exponent of 0 - a denormal under DAZ - counts as 0, which it is there). */
 PS2RT_VU_INLINE void AlignLanes(__m128i& a, __m128i& b) {
-    const __m128i ea = _mm_srli_epi32(_mm_slli_epi32(a, 1), 24), eb = _mm_srli_epi32(_mm_slli_epi32(b, 1), 24);
-    const __m128i d = _mm_sub_epi32(ea, eb);
+    // The exponents where they stand (bits 23-30), not shifted down: their difference is the same times 2^23, and
+    // fits (|d| < 2^31) - a mask an operand instead of two shifts (God of War II's VIF1 worker: AlignLanes 7.6 %,
+    // P1's 120-Hz --sample-vif1, 2026-11-27).
+    const __m128i exponent = _mm_set1_epi32(0x7F800000);
+    const __m128i d = _mm_sub_epi32(_mm_and_si128(a, exponent), _mm_and_si128(b, exponent));
     const __m128i sign = _mm_set1_epi32(int(kSign));
-    const __m128i b_gone = _mm_cmpgt_epi32(d, _mm_set1_epi32(24)), a_gone = _mm_cmplt_epi32(d, _mm_set1_epi32(-24));
+    const __m128i b_gone = _mm_cmpgt_epi32(d, _mm_set1_epi32(24 << 23)),
+                  a_gone = _mm_cmplt_epi32(d, _mm_set1_epi32(-(24 << 23)));
     b = _mm_andnot_si128(_mm_andnot_si128(sign, b_gone), b);
     a = _mm_andnot_si128(_mm_andnot_si128(sign, a_gone), a);
 }
 
+/* RELAXED VU float (host/CMakeLists.txt, a test, off by default): the FMACs as the host's IEEE arithmetic - no
+   operand clamp, no alignment of exponents 25 or more apart, no result clean. The rounding (toward zero) and DAZ /
+   FTZ stay, so finite operands still overflow to the largest finite; only an exponent of 255 coming in (an
+   infinity / NaN pattern) now stays one. PS2_VU_RELAXED: the VU programs' compiled code (Daz: their runs);
+   PS2_VU_RELAXED_MACRO: the EE's macro FMACs (`Macro`: lifted.h's MacroLanes). The interpreter (neither) stays the
+   PS2's, the model the host tests hold both against. */
+#ifndef PS2_VU_RELAXED
+#define PS2_VU_RELAXED 0
+#endif
+#ifndef PS2_VU_RELAXED_MACRO
+#define PS2_VU_RELAXED_MACRO 0
+#endif
+
 /* `Daz`: the caller runs with DAZ and FTZ on (compiled VU code), so
    ClampLanes does what CleanLanes would. */
-template <int Op, int Known = 0, bool Daz = false>
+template <int Op, int Known = 0, bool Daz = false, bool Macro = false>
 PS2RT_VU_INLINE __m128i LanesSse(__m128i a, __m128i b, __m128i acc) {
+    constexpr bool kRelaxed = Macro ? PS2_VU_RELAXED_MACRO != 0 : Daz && PS2_VU_RELAXED != 0;
+    if constexpr (kRelaxed && Op != kMax_ && Op != kMini) {
+        if constexpr (Op == kAdd) return AsBits(_mm_add_ps(AsFloats(a), AsFloats(b)));
+        else if constexpr (Op == kSub) return AsBits(_mm_sub_ps(AsFloats(a), AsFloats(b)));
+        else if constexpr (Op == kMul) return AsBits(_mm_mul_ps(AsFloats(a), AsFloats(b)));
+        else {
+            const __m128 product = _mm_mul_ps(AsFloats(a), AsFloats(b));
+            return AsBits(Op == kMadd ? _mm_add_ps(AsFloats(acc), product) : _mm_sub_ps(AsFloats(acc), product));
+        }
+    }
     if constexpr (Op == kMax_ || Op == kMini) {
         // MAX takes b where a < b, MINI where b < a; otherwise a - by Order,
         // the operands as they are.
@@ -360,8 +390,10 @@ PS2RT_VU_INLINE double SumOfSquares(const u32* v) {
 
 /* The P register's value for EFU instruction `index` (0x70-0x7E: the lower
    opcode's index, as vu.cpp and vurecomp.py number them) on VF lanes `v`,
-   `fsf` the scalar ones' lane. The operands as the unit's numbers (Ext). */
-inline u32 Exact(int index, const u32* v, int fsf) {
+   `fsf` the scalar ones' lane. The operands as the unit's numbers (Ext).
+   Always inlined: the compiled VU code passes the index and lane as constants, and only so does the switch fold to
+   the one instruction (out of line it was 2.6 % of God of War II's VIF1 worker in a fight, P1 2026-11-26). */
+PS2RT_VU_INLINE u32 Exact(int index, const u32* v, int fsf) {
     switch (index) {
         case 0x70: return Trunc(SumOfSquares(v));                                       // ESADD
         case 0x71: return Round(Div(1.0, SumOfSquares(v)));                             // ERSADD

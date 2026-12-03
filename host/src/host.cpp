@@ -225,6 +225,16 @@ int GsReplay(const std::string& file, const std::string& out) {
                     stopped = (long long)g.primitives() >= stop;
                 }
                 if (stopped) {
+                    // PS2HOST_REPLAY_DUMP_TARGET=<fbp hex>,<fbw>,<psm hex> (with --gpu): that target as the GPU
+                    // holds it there, at the internal resolution - <out>/stop_target.bmp and its alpha as grey,
+                    // stop_alpha.bmp (God of War II's comb at 4x, 2026-12-01).
+                    if (const char* want = std::getenv("PS2HOST_REPLAY_DUMP_TARGET"); want && gpu) {
+                        g.Finish();
+                        unsigned fbp = 0, fbw = 0, psm = 0;
+                        if (std::sscanf(want, "%x,%u,%x", &fbp, &fbw, &psm) == 3)
+                            std::fprintf(stderr, "gs-replay: target %X/%u/%02X at primitive %lld: %s\n", fbp, fbw, psm,
+                                         stop, GpuDumpTarget(out + "/stop", fbp, fbw, psm) ? "written" : "not held");
+                    }
                     at = data.size();
                     break;
                 }
@@ -945,6 +955,7 @@ int Run(const Options& options) {
     if (!options.gs_inline) StartGsThread();
     lifted::Context c = NewContext();
     timeline::NameThread("EE");
+    HintCore(0);
     Watchdog watchdog(options.timeout_seconds);
     std::string outcome;
     int code = 2;
@@ -1070,6 +1081,13 @@ int Main(int argc, char** argv) {
             const std::size_t at = spec.find('@');
             if (at != std::string::npos) {
                 std::string when = spec.substr(at + 1);
+                // BUTTON@FROM-TO/N: turbo - pressed N/2 frames (at least 1) every N frames from FROM to TO.
+                u64 turbo = 0;
+                if (const std::size_t slash = when.find('/'); slash != std::string::npos) {
+                    turbo = std::stoull(when.substr(slash + 1));
+                    when.erase(slash, when.find(':', slash) == std::string::npos
+                                          ? std::string::npos : when.find(':', slash) - slash);
+                }
                 u8 pressure = 0xFF;
                 const std::size_t colon = when.find(':');
                 if (colon != std::string::npos) {
@@ -1079,7 +1097,11 @@ int Main(int argc, char** argv) {
                 const std::size_t dash = when.find('-');
                 const u64 from = std::stoull(when.substr(0, dash));
                 const u64 to = dash == std::string::npos ? from + 5 : std::stoull(when.substr(dash + 1));
-                options.presses.push_back({spec.substr(0, at), from, to, pressure});
+                if (turbo >= 2)
+                    for (u64 f = from; f <= to; f += turbo)
+                        options.presses.push_back({spec.substr(0, at), f, std::min(to, f + turbo / 2 - 1), pressure});
+                else
+                    options.presses.push_back({spec.substr(0, at), from, to, pressure});
             }
         }
         else if (arg == "--key" && i + 1 < argc) {
@@ -1140,6 +1162,9 @@ int Main(int argc, char** argv) {
             SetSampleFrom(0);
             SampleFrame(0);
         }
+        // With --vu-record, the programs the snapshot's runs start or go into (an image from the game's files
+        // among them), appended to that manifest - seconds, against a game run's tens of minutes.
+        if (!options.vu_record.empty()) Vu::RecordPrograms(options.vu_record);
         const int status = Vu::Bench(options.vu_bench, options.sample ? 100 : 5, options.vu_fast);
         if (options.sample) std::printf("%s", SampleReport().c_str());
         return status;

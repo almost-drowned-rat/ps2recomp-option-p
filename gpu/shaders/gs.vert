@@ -26,10 +26,14 @@ layout(location = 1) noperspective out vec3 coordinate;
 layout(location = 2) noperspective out float fog_out;
 layout(location = 3) flat out vec4 range_out;
 layout(location = 4) flat out uint clut_out;
+// The position in GS pixels: its steps an image pixel give the target's own internal resolution (gs.frag's
+// g_to_sample - the texture's may differ: a shadow drawn at 1x, sampled into a picture drawn larger).
+layout(location = 5) noperspective out vec2 gs_at;
 
 void main() {
     vec2 ndc = (position + 0.5) / target.size * 2.0 - 1.0;
     gl_Position = vec4(ndc, float(z) / 4294967296.0, 1.0);
+    gs_at = position;
     shade = colour;
     coordinate = stq;
     fog_out = fog;
