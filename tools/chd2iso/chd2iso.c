@@ -62,9 +62,13 @@ int main(int argc, char **argv)
             goto done;
         }
         unit = hunk + (size_t)u * h->unitbytes;
-        if (h->unitbytes == CD_FRAME_SIZE) {                    /* a CD's raw sector: its 2048 data bytes */
-            if (!data_at)
-                data_at = unit[15] == 2 ? 24 : 16;
+        if (h->unitbytes == CD_FRAME_SIZE) {                    /* a CD's sector: its 2048 data bytes */
+            /* From the first sector: a raw one (its sync) has a 16-byte header (MODE1) or 24 (MODE2 FORM1); a
+               cooked one (CHD TYPE:MODE1 / MODE2_FORM1, no sync - God of War II's EU CHD, 2026-12-06) none. */
+            if (at == 0) {
+                static const unsigned char sync[12] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0};
+                data_at = memcmp(unit, sync, sizeof sync) ? 0 : unit[15] == 2 ? 24 : 16;
+            }
             unit += data_at;
         }
         if (fwrite(unit, 1, 2048, out) != 2048) {

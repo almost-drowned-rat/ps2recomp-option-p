@@ -114,6 +114,17 @@ bool Disc::Open(const std::string& path) {
         chd_sector_bytes_ = chd_unit_bytes_ == CD_FRAME_SIZE ? kRawSectorSize : chd_unit_bytes_;
         size_ = (h->logicalbytes / chd_unit_bytes_) * chd_sector_bytes_;
         chd_hunk_.resize(chd_hunk_bytes_);
+        // A CD CHD with cooked sectors (TYPE:MODE1 / MODE2_FORM1: each frame's 2048 data bytes at 0, no sync - the
+        // maintainer's God of War II (Europe) CHD, 2026-12-06: read as raw, every sector was 16 bytes off and the
+        // count 2352/2048 too high): sector 16's frame has no sync -> 2048-byte sectors.
+        if (chd_unit_bytes_ == CD_FRAME_SIZE) {
+            u8 head[12];
+            if (size_ >= 17 * u64(kRawSectorSize) && ReadChd(16 * u64(kRawSectorSize), sizeof head, head) &&
+                std::memcmp(head, kSync, sizeof head) != 0) {
+                chd_sector_bytes_ = kSectorSize;
+                size_ = (h->logicalbytes / chd_unit_bytes_) * chd_sector_bytes_;
+            }
+        }
         DetectFormat();
         return true;
     }

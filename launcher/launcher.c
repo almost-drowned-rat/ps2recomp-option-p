@@ -531,7 +531,7 @@ typedef struct {
     SDL_IOStream *f;
     chd_file *chd;
     unsigned char *hunk;
-    Uint32 hunk_bytes, unit_bytes, units_per_hunk, hunk_no, data_at;
+    Uint32 hunk_bytes, unit_bytes, units_per_hunk, hunk_no, data_at, data_at_known;
     IdxRun *runs;
     int nruns, rf_i;
     SDL_IOStream *rf;
@@ -653,9 +653,15 @@ static int src_read(Src *s, Uint64 lsn, Uint32 n, unsigned char *out)
                 s->hunk_no = hunk;
             }
             unit = s->hunk + (size_t)u * s->unit_bytes;
-            if (s->unit_bytes == CD_FRAME_SIZE) {      /* a CD's raw sector (+ subcode): its 2048 data bytes */
-                if (!s->data_at)
-                    s->data_at = unit[15] == 2 ? 24 : 16;
+            if (s->unit_bytes == CD_FRAME_SIZE) {      /* a CD's sector (+ subcode): its 2048 data bytes */
+                /* Where they start, from the first sector read: a raw one (its 12-byte sync) has a header first -
+                   16 bytes (MODE1), 24 (MODE2 FORM1: the subheader too); a cooked one (CHD TYPE:MODE1 /
+                   MODE2_FORM1, no sync - God of War II's EU CHD, 2026-12-06) has them at 0. */
+                if (!s->data_at_known) {
+                    static const unsigned char sync[12] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0};
+                    s->data_at = memcmp(unit, sync, sizeof sync) ? 0 : unit[15] == 2 ? 24 : 16;
+                    s->data_at_known = 1;
+                }
                 unit += s->data_at;
             }
             memcpy(dst, unit, 2048);
