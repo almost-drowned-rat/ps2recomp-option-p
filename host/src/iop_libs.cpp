@@ -980,17 +980,18 @@ Outcome CdRead(Vm& vm, Context& c) {
     const u32 pattern = mode ? *vm.At(mode + 2, 1) : 0;
     // PS2HOST_CD_LOG=1: each read (the first 20000) with the game's pictures so far and the clock (s) - which file
     // a module streams (God of War II's SMPD reads its music by LSN; the TOC names it, 2026-12-01).
+    // P1 2026-12-06 (the music stream's read repeating for ever): also the pattern, the IOP caller and whether it read.
     static const bool log = std::getenv("PS2HOST_CD_LOG") != nullptr;
     static unsigned logged = 0;
-    if (log && logged < 20000) {
-        ++logged;
-        std::fprintf(stderr, "[cdread] picture %llu t %.2f lsn %u sectors %u -> %08X\n",
-                     (unsigned long long)GamePictures(), double(ClockNs()) / 1e9, unsigned(lsn), unsigned(sectors),
-                     unsigned(buffer));
-    }
     std::vector<u8> data(std::size_t(sectors) * Disc::PatternSize(pattern));
-    if (!GuestDisc().IsOpen() || !GuestDisc().ReadPattern(lsn, sectors, pattern, data.data()))
-        return Ret(c, 0);
+    const bool read = GuestDisc().IsOpen() && GuestDisc().ReadPattern(lsn, sectors, pattern, data.data());
+    if (log && logged < 60000) {
+        ++logged;
+        std::fprintf(stderr, "[cdread] picture %llu t %.2f lsn %u sectors %u -> %08X pattern %u ra %08X %s\n",
+                     (unsigned long long)GamePictures(), double(ClockNs()) / 1e9, unsigned(lsn), unsigned(sectors),
+                     unsigned(buffer), unsigned(pattern), unsigned(c.r[31]), read ? "read" : "FAILED");
+    }
+    if (!read) return Ret(c, 0);
     std::memcpy(vm.At(buffer, u32(data.size())), data.data(), data.size());
     return Ret(c, 1);
 }
@@ -1186,10 +1187,12 @@ Outcome SdInit(Vm&, Context& c) {
 
 // PS2HOST_SD_LOG=1: the driver's writes to the SPU2 through libsd (the first 6000), to see what a sound
 // driver does - which voices it keys on, where it points them, what it transfers.
+// A number above 1 is the limit instead (P1 2026-12-06: the music stream's case comes long after 6000 lines).
 bool SdLogLine() {
-    static const bool on = std::getenv("PS2HOST_SD_LOG") != nullptr;
-    static unsigned lines = 0;
-    return on && lines++ < 6000;
+    static const char* const value = std::getenv("PS2HOST_SD_LOG");
+    static const unsigned long limit = value ? (std::strtoul(value, nullptr, 10) > 1 ? std::strtoul(value, nullptr, 10) : 6000ul) : 0ul;
+    static unsigned long lines = 0;
+    return lines++ < limit;
 }
 
 Outcome SdSetParam(Vm&, Context& c) {

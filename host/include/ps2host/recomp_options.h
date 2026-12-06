@@ -22,7 +22,7 @@
 namespace ps2host {
 namespace options {
 
-/* kEnhance, GAME ENHANCEMENTS: the port's own improvements over the original (God of War II's BETTER SHADOWS, off =
+/* kEnhance, ENHANCEMENTS: the port's own improvements over the original (God of War II's BETTER SHADOWS, off =
    the PS2's picture) - its port lines alone, the group shown once a port puts one there. */
 enum Page { kClosed = -1, kTop, kPost, kDisplay, kRate, kRender, kLanguage, kRestart, kEnhance };
 const char* PageName(int page);         // "POST PROCESSING", "DISPLAY", ... ("" for the top page)

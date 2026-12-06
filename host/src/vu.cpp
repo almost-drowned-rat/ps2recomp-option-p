@@ -366,7 +366,7 @@ void UseRelaxedVuPrograms() {
     for (const auto& [key, programs] : RelaxedCompiled()) Compiled()[key] = programs;
     // The EFU from the host's libm too, as PCSX2 computes it (the maintainer, 2026-12-06 05:58: "nehmen wir" -
     // God of War II 1080/120 +3.5 %, efu::Narrow + Ext ~5 % of stage 2; against the exact EFU 33 / 49 pixels of 63
-    // frames differ, 2 by more than 8 levels at 5x, P1). VU FLOAT exact keeps the hardware's series; with pcsx2,
+    // frames differ, 2 by more than 8 levels at 5x, P1). VU FLOAT exact keeps the hardware's series; with fast,
     // PS2HOST_VU_EFU=exact keeps them too.
     const char* mode = std::getenv("PS2HOST_VU_EFU");
     if (!(mode && std::strcmp(mode, "exact") == 0)) lifted::g_efu_exact = false;

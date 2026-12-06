@@ -780,8 +780,16 @@ bool g_short_slice = false;     // the running context was given that short slic
 void LoopHead(lifted::Context& c, u32 address) {
     Scheduler& s = S();
     c.attention = 0;                    // taken: what asked for it is looked at below
-    if (StopRequested() || s.in_interrupt || !s.current || &c != &s.current->context)
+    if (StopRequested() || s.in_interrupt || !s.current || &c != &s.current->context) {
+        // Which one (God of War II v0.4.0, L's Linux crashes 2026-12-06: a port's guest call on a copy of the
+        // context, its budget spent by the blank timer - "a loop that did not finish within the budget").
+        if (!StopRequested())
+            std::fprintf(stderr, "[threads] loop head 0x%08X with its budget spent: %s\n", address,
+                         s.in_interrupt ? "inside an interrupt handler"
+                         : !s.current   ? "no thread current"
+                                        : "a context that is not the current thread's (a port's copy?)");
         throw lifted::Abort{address, 2};
+    }
     const bool idle = s.virtual_time && IdleLoops().count(address) != 0;
     // Real time in an idle loop (a game's wait for an interrupt - Burnout 3's
     // for its next picture's vertical blank, 60% of the EE's time in its

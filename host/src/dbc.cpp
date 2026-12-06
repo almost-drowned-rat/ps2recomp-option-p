@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -451,9 +452,11 @@ std::vector<u8> Server(u32 procedure, const std::vector<u8>& request) {
             if (data_bytes == 2 && command_bytes == 1 && request.size() > 0x16 && request[0x16] == 3) {
                 const u32 value = u32(request[0x14]) | u32(request[0x15]) << 8;
                 const u8 small = (value & 1) ? 255 : 0, large = u8(std::min(255u, value >> 1));
-                if (std::getenv("PS2HOST_RUMBLE_LOG"))
-                    std::fprintf(stderr, "[pad] motors: large %u small %u (0x%04X)\n", unsigned(large),
-                                 unsigned(small), unsigned(value));
+                if (std::getenv("PS2HOST_RUMBLE_LOG"))     // the controller side's clock (vulkan_display)
+                    std::fprintf(stderr, "[rumble] %lld ms: game dbc large %u small %u (0x%04X)\n",
+                                 static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch()).count()),
+                                 unsigned(large), unsigned(small), unsigned(value));
                 const auto socket = d.sockets.find(s32(At(request, 0)));
                 PortRumble(socket != d.sockets.end() ? socket->second.port : 0, large, small);
             } else {
@@ -573,9 +576,11 @@ std::vector<u8> Padman(u32 /*procedure*/, const std::vector<u8>& request) {
                 if (g_padman_align[port][i] == 0) small = value ? 255 : 0;
                 else if (g_padman_align[port][i] == 1) large = value;
             }
-            if (std::getenv("PS2HOST_RUMBLE_LOG"))
-                std::fprintf(stderr, "[pad] padman motors port %u: large %u small %u\n", unsigned(port), unsigned(large),
-                             unsigned(small));
+            if (std::getenv("PS2HOST_RUMBLE_LOG"))     // the time on the controller side's clock (vulkan_display)
+                std::fprintf(stderr, "[rumble] %lld ms: game port %u large %u small %u\n",
+                             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch()).count()),
+                             unsigned(port), unsigned(large), unsigned(small));
             PortRumble(port, large, small);
             Put(answer, 0xC, 1);
             return answer;
@@ -919,9 +924,14 @@ void InstallDbc() {
     // pad update -> 0x2B7A30 -> 0x2B6DD8; +0 the port handle, +4 0x0103400B, +8 0x28, +0xC command length 1, +0x10
     // data length 2, +0x14 the motor value (big << 1 | small), +0x16 the command 0x03) - the motors as 0x8000131B.
     // The rest is noted with its first words, the answer zeros.
+    // Both buffers carry it (P1 2026-12-06, the maintainer's "rumbles too long": the game alternates them - 0x8000131E
+    // procedure 0 had the same request, unanswered, so every other motor update, the 'off' among them, was lost and
+    // the controller kept the last level): taken by the request's shape on either.
     for (u32 sid : {0x8000131Eu, 0x8000131Fu})
         RegisterRpcServer(sid, [sid](u32 procedure, const std::vector<u8>& request) {
-            if (sid == 0x8000131Fu && procedure == 1) return Server(0x8000131Bu, request);
+            const bool motors = request.size() > 0x16 && At(request, 4) == 0x0103400Bu && At(request, 0xC) == 1 &&
+                                At(request, 0x10) == 2 && request[0x16] == 3;
+            if (motors || (sid == 0x8000131Fu && procedure == 1)) return Server(0x8000131Bu, request);
             char text[192];
             std::snprintf(text, sizeof text, "DBC: server 0x%08X procedure %u, %zu bytes: %08X %08X %08X %08X %08X %08X "
                           "(not implemented, zeros)", unsigned(sid), unsigned(procedure), request.size(),

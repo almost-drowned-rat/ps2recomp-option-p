@@ -969,13 +969,14 @@ int Run(const Options& options) {
 #endif
     Vu1().fast = options.vu_fast || (g_vu_fast_default && !options.vu_exact && SettingOn("vu_fast", true));
     if (Vu1().fast && !options.vu_fast) std::fprintf(stderr, "[host] VU1 fast mode (the game's default; --vu-exact for the exact flags)\n");
-    // VU FLOAT (vu_core.h; where the port carries the relaxed compile): the setting vu_float, "pcsx2" (the
-    // default) or "exact" - the scripted runs and their recorded pictures exact (regress.py sets it).
+    // VU FLOAT (vu_core.h; where the port carries the relaxed compile): the setting vu_float, "fast" (the
+    // default) or "exact" - the scripted runs and their recorded pictures exact (regress.py sets it). Any other
+    // value reads as fast: the old name "pcsx2" (before 2026-12-06, the maintainer: no emulator's name) too.
     if (VuRelaxedProgramsLinked()) {
-        const bool relaxed = Setting("vu_float", "pcsx2") != "exact";
+        const bool relaxed = Setting("vu_float", "fast") != "exact";
         if (relaxed) UseRelaxedVuPrograms();
-        std::fprintf(stderr, "[host] VU FLOAT %s (VU1 programs; setting vu_float=pcsx2|exact), EFU %s\n",
-                     relaxed ? "pcsx2" : "exact", lifted::g_efu_exact ? "exact" : "libm");
+        std::fprintf(stderr, "[host] VU FLOAT %s (VU1 programs; setting vu_float=fast|exact), EFU %s\n",
+                     relaxed ? "fast" : "exact", lifted::g_efu_exact ? "exact" : "libm");
     }
     SetUntilFrame(options.until_frame);
     SetFrameTimes(options.frame_times);

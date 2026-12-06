@@ -768,6 +768,13 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
                     if (c.switches[kVmixel] & (1u << i)) wet_left += sent_left;
                     if (c.switches[kVmixer] & (1u << i)) wet_right += sent_right;
                     Envelope(v);
+                } else if (v.phase != Phase::Off) {
+                    // A voice at pitch 0 sends nothing, but its envelope runs on, as the hardware's does (PCSX2's
+                    // CalculateADSR: every sample, pitch or not). God of War II's 989snd stops a stream voice with
+                    // pitch 0 and then a key-off, and frees it only once its ENVX reads 0: with the release held,
+                    // ENVX stayed 7FFF, the voice leaked, and after enough of them no voice was free for a stream -
+                    // its music and FMV sound silent (989 ERROR 122 / 77; the maintainer's play tests 2026-12-06).
+                    Envelope(v);
                 }
                 if (i == 1) capture(core == 0 ? 0x0800 : 0x1800, shaped);
                 if (i == 3) capture(core == 0 ? 0x0C00 : 0x1C00, shaped);

@@ -143,7 +143,7 @@ const char* PageName(int page) {
         case kDisplay: return "DISPLAY";
         case kRate: return "PERFORMANCE";
         case kRender: return "RENDERING";
-        case kEnhance: return "GAME ENHANCEMENTS";
+        case kEnhance: return "ENHANCEMENTS";     // was GAME ENHANCEMENTS (the maintainer 2026-12-06: shorter)
         case kLanguage: return "LANGUAGE";
         case kRestart: return "RESTART NEEDED";
         default: return "";

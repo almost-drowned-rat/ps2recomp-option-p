@@ -335,6 +335,8 @@ private:
     std::atomic<bool> cursor_wanted_{false};
     int cursor_showing_ = -1;               // what the window shows: -1 not yet set, 0 the system's, 1 the game's
     bool fullscreen_cursor_stale_ = false;
+    std::uint64_t mouse_moved_ns_ = 0;      // SDL_GetTicksNS of the last motion / click / wheel (the idle hide)
+    bool system_visible_ = true;            // the system's pointer as last shown / hidden
     bool borderless_ = false;               // SetBorderless: fullscreen on the desktop's own mode
     void UpdateCursor();
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -2978,6 +2980,15 @@ bool VulkanDisplay::PumpEvents() {
             }
             const std::uint32_t r = g.rumble;
             if (r != g.rumble_sent || (r && now - g.rumble_renewed > 200)) {
+                // PS2HOST_RUMBLE_LOG=1: what the controller is told, on the same clock as the game's motor
+                // requests (dbc.cpp) - to compare the game's rumble with the controller's.
+                static const bool log_rumble = std::getenv("PS2HOST_RUMBLE_LOG") != nullptr;
+                if (log_rumble)
+                    std::fprintf(stderr, "[rumble] %lld ms: controller %u large %u small %u for %u ms%s\n",
+                                 static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch()).count()),
+                                 unsigned(g.id), unsigned(r >> 16), unsigned(r & 0xFFFFu), r ? 400u : 0u,
+                                 r == g.rumble_sent ? " (renewed)" : "");
                 SDL_RumbleGamepad(g.pad, std::uint16_t(r >> 16), std::uint16_t(r), r ? 400 : 0);
                 g.rumble_sent = r;
                 g.rumble_renewed = now;
@@ -3026,6 +3037,8 @@ bool VulkanDisplay::PumpEvents() {
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F1) fps_toggle_ = true;
         // No controller combination for the capture: games use L3 + R3 themselves (God of War II, the maintainer
         // 2026-11-17) - F12 only. The PC settings panel is F9 only (host pc_menu.cpp).
+        if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_WHEEL)
+            mouse_moved_ns_ = SDL_GetTicksNS();    // (the pointer shown again: UpdateCursor)
         if (e.type == SDL_EVENT_MOUSE_MOTION) MouseAt(e.motion.x, e.motion.y);
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) {
             MouseAt(e.button.x, e.button.y);
@@ -3151,7 +3164,17 @@ void VulkanDisplay::UpdateCursor() {
         }
     }
     const int showing = want && cursor_ ? 1 : 0;
-    if (showing == cursor_showing_ && !(showing == 0 && fullscreen_cursor_stale_)) return;
+    // The system's pointer in a window: hidden once the mouse has rested RECOMP_CURSOR_IDLE_MS (default 2000; 0 =
+    // never), shown again as it moves, clicks or scrolls - option-c's way (THPS 2X, 2026-11-06), every port's now
+    // (the maintainer 2026-12-06). The game's own pointer stays while the game wants it.
+    static const std::uint64_t idle_ns = [] {
+        const char* e = std::getenv("RECOMP_CURSOR_IDLE_MS");
+        return std::uint64_t(e && *e ? std::strtoul(e, nullptr, 10) : 2000ul) * 1000000ull;
+    }();
+    const bool idle = idle_ns && SDL_GetTicksNS() - mouse_moved_ns_ >= idle_ns;
+    const bool system_visible = !Fullscreen() && !idle;
+    if (showing == cursor_showing_ && !(showing == 0 && (fullscreen_cursor_stale_ || system_visible != system_visible_)))
+        return;
     cursor_showing_ = showing;
     fullscreen_cursor_stale_ = false;
     if (showing) {
@@ -3159,8 +3182,9 @@ void VulkanDisplay::UpdateCursor() {
         SDL_ShowCursor();
     } else {
         SDL_SetCursor(SDL_GetDefaultCursor());
-        if (Fullscreen()) SDL_HideCursor();
-        else SDL_ShowCursor();
+        if (system_visible) SDL_ShowCursor();
+        else SDL_HideCursor();
+        system_visible_ = system_visible;
     }
 }
 
