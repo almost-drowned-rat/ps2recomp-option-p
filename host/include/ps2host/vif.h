@@ -142,7 +142,8 @@ private:
     void V3Resolve(std::uint32_t first);
     void UnpackFill();
     void WriteElement(const std::uint32_t value[4], bool from_data);
-    void Start(std::uint32_t pc);
+    /* `resume`: MSCNT's (pc is end_pc_ then; with the split stage 2 takes VU1's own). */
+    void Start(std::uint32_t pc, bool resume = false);
 };
 
 /* VIF1's command stream followed on the EE's thread without doing any of it: where each command and its data end,

@@ -806,10 +806,21 @@ struct Cover {
     int no = 0;                 // why it writes nothing whole (g_cover_no's index), 0: it does
 };
 u64 g_overwrites = 0;           // reloads not made: the draw that asked covered them (summary)
+u64 g_overwrite_rows = 0;       // reloads made of fewer rows: the draw that asked covered the rest (summary)
 // Reloads made though a draw asked, by why its cover did not do (summary): 0 not a draw (a texture read, a
 // shuffle's), 1 not a sprite, 2 blending, 3 alpha test, 4 DATE, 5 depth test, 6 FBMSK / ZMSK, 7 it samples the
 // image's own memory, 8 not the whole width, 9 not every stale row.
 u64 g_cover_no[10] = {};
+// Depth <-> colour conversions at the internal resolution (summary): [0] depth into a colour view, [1] a colour view
+// into the depth buffer; by what asked - [.][0] a texture read (no cover), [.][1] a draw. With their rows, and how
+// many of the image's rows that was: whether reading the depth buffer in place (as PCSX2 samples it, P1 12-04) or
+// converting fewer rows is the lever for the ~12 % of God of War II's GPU at 5x. [.][2]: neither (a shuffle's or a
+// depth view's own Use) - g_sampling tells a texture read (Sample) from those.
+u64 g_zconv[2][3] = {};
+u64 g_depth_pointwise = 0;      // batches into a CT24 view made on the depth buffer itself (PointwiseDepth)
+u64 g_shuffles_from_depth = 0;  // Z16 shuffles read from the depth buffer itself (Shuffle: src_kind 3)
+bool g_sampling = false;
+u64 g_zconv_rows[2] = {}, g_zconv_all_rows[2] = {};
 
 /* A target or depth buffer about to be drawn into or sampled: up to date with
    memory and whatever else the GPU drew over its blocks. */
@@ -877,6 +888,15 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
         const bool tall = cover && cover->y0 <= float(s0) && cover->y1 >= float(s1);
         const int cover_no = !cover ? 0 : cover->no ? cover->no : !wide ? 8 : !tall ? 9 : -1;
         if (cover_no >= 0) ++g_cover_no[cover_no];
+        // All its width but not every stale row: only the rows it leaves need come back, where it covers the first
+        // or the last of them (God of War II's strips write the top half of its depth buffer's colour view; the
+        // bottom half alone is the depth buffer's). Rows written whole only: from ceil(y0) to floor(y1).
+        // PS2HOST_GPU_OVERWRITE=0: every stale row, as before.
+        if (cover_no == 9 && overwrite_skip && s1 > s0) {
+            const u32 c0 = u32(std::max(0.0f, std::ceil(cover->y0))), c1 = u32(std::max(0.0f, std::floor(cover->y1)));
+            if (c0 <= s0 && c1 > s0 && c1 < s1) o.stale_row0 = c1, ++g_overwrite_rows;
+            else if (c1 >= s1 && c0 > s0 && c0 < s1) o.stale_row1 = c0, ++g_overwrite_rows;
+        }
         if (cover_no < 0 && overwrite_skip) {
             {
                 ++g_overwrites;
@@ -1041,6 +1061,9 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
                              zfrom->depth ? "Z" : "C", unsigned(zfrom->fbp), unsigned(zfrom->fbw), unsigned(zfrom->psm));
             ++b.converts;
             const u32 row0 = r0 < r1 ? r0 : 0, nrows = r0 < r1 ? r1 - r0 : o.height;
+            ++g_zconv[depth ? 1 : 0][cover ? 1 : g_sampling ? 0 : 2];
+            g_zconv_rows[depth ? 1 : 0] += std::min(nrows, o.height);
+            g_zconv_all_rows[depth ? 1 : 0] += o.height;
             if (depth)
                 b.renderer->ConvertTargetToDepth(o.fbp, o.width, o.height, o.fbw, o.psm, row0, nrows, zfrom->psm,
                                                  zfrom->fbw);
@@ -1277,7 +1300,11 @@ void Sample(Bridge& b, Owned& o, const Pages& pages) {
     bool needed = o.stale && (o.stale_pages & pages).any();
     for (auto it = b.owned.begin(); !needed && it != b.owned.end(); ++it)
         needed = &it->second != &o && it->second.gpu_newer && (it->second.dirty_pages & pages).any();
-    if (needed) Use(b, o.fbp, o.fbw, o.psm, false, o.width, o.height, 1);   // sampling grows nothing
+    if (needed) {
+        g_sampling = true;
+        Use(b, o.fbp, o.fbw, o.psm, false, o.width, o.height, 1);   // sampling grows nothing
+        g_sampling = false;
+    }
 }
 
 /* A 64-bit hash of `size` bytes (a multiple of 8). Four independent lanes,
@@ -1854,6 +1881,8 @@ bool DecodeExtent(const gs::Context& c, u32 tw, u32 th, u32 levels, const ps2gpu
     return *w < tw || *h < th;
 }
 
+std::atomic<bool> g_palette_baked_default{false};   // SetPaletteBakedDefault (a port's): CachedTexture's `baked`
+
 u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
                   const ps2gpu::GsVertex* vertices = nullptr, std::size_t vertex_count = 0,
                   const Cached** partial = nullptr, bool* palette_out = nullptr, u32* wrap_end_out = nullptr) {
@@ -1872,8 +1901,15 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
     // (Honoured in every build since 2026-11-22: the CLUT baked into RGBA texels, sampled without a CLUT lookup a
     // texel - the Odin 2's pixel cost.)
     // TEXTURE FILTERING FAST bakes it too: its texels then RGBA, which the GPU's sampler can filter (gs_renderer.cpp).
-    static const bool baked_env = std::getenv("PS2HOST_GPU_BAKED_CLUT") != nullptr;
-    const bool baked = baked_env || ps2gpu::TextureFilteringFast();
+    // A port's default (SetPaletteBakedDefault: God of War II's, 2026-12-06 - its palettes few, its paletted draws half
+    // the GPU at 4x through the shader's lookups; ZOE's ~800 CLUTs a picture keep the indices); PS2HOST_GPU_BAKED_CLUT=0
+    // / 1 over either. (The keys differ by mode: a texture decoded one way is never taken for the other.)
+    static const int baked_env = [] {
+        const char* e = std::getenv("PS2HOST_GPU_BAKED_CLUT");
+        return e ? (*e == '0' ? 0 : 1) : -1;
+    }();
+    const bool baked = baked_env == 1 || (baked_env != 0 && g_palette_baked_default.load(std::memory_order_relaxed)) ||
+                       ps2gpu::TextureFilteringFast();
     // PS2HOST_GPU_PALETTE_RANGE=<first>-<last>: the palette path only for primitives in that range (bisecting).
     static const std::pair<u64, u64> palette_range = [] {
         unsigned long long lo = 0, hi = ~0ull;
@@ -2571,13 +2607,20 @@ void DrawOn(Bridge& s, const ps2gpu::GsDrawState& state, const ps2gpu::GsVertex*
    outlines, coarse blocks (the maintainer's session 2026-12-01; the software GS and PCSX2 right). Exact but where
    a count would go below 0 or past 255 (then the GS wraps, the blender clamps). False where it does not apply
    (other blends, a partly masked channel, not triangles): drawn as before. */
+/* Whether DrawWrapped may draw a state's primitives otherwise than DrawOn (COLCLAMP 0): an additive FIX blend of
+   the vertex colour. Any other state with COLCLAMP 0 is drawn as with COLCLAMP 1 - so the fast path takes it. */
+bool MayWrap(const ps2gpu::GsDrawState& state) {
+    using ps2gpu::BlendAlpha;
+    using ps2gpu::BlendColour;
+    return state.blend && state.a == BlendColour::Source && state.b == BlendColour::Zero &&
+           state.c == BlendAlpha::Fix && state.d == BlendColour::Dest && state.fix <= 0x80 && !Is16(state.psm) &&
+           !state.textured && !state.fog;                       // (Cs the vertex colour as it is)
+}
+
 bool DrawWrapped(Bridge& s, const ps2gpu::GsDrawState& state, const ps2gpu::GsVertex* v, std::size_t n) {
     using ps2gpu::BlendAlpha;
     using ps2gpu::BlendColour;
-    if (!state.blend || state.a != BlendColour::Source || state.b != BlendColour::Zero ||
-        state.c != BlendAlpha::Fix || state.d != BlendColour::Dest || state.fix > 0x80 || n % 3 != 0 ||
-        Is16(state.psm) || state.textured || state.fog)         // (Cs the vertex colour as it is)
-        return false;
+    if (!MayWrap(state) || n % 3 != 0) return false;
     // The channels written: each byte of FBMSK all kept or all written.
     bool written[3];
     for (int ch = 0; ch < 3; ++ch) {
@@ -2815,12 +2858,16 @@ Owned* ShuffleImage(Bridge& s, u32 fbp, u32 fbw, u32 psm16, bool* is16) {
    PS2HOST_GPU_NO_SHUFFLE16: never. */
 bool ShuffleFromColour(Bridge& s, const gs::Gs::DrawCall& call, const gs::Context& c, u32 frame_psm,
                        const std::array<int, 4>& q, int du, int dv, u32 fbp, u32 fbw, u32 tbp, u32 tbw, u32 tex_psm,
-                       Owned* colour_over_depth = nullptr) {
+                       Owned* colour_over_depth = nullptr, Owned* depth_itself = nullptr) {
     if (!s.renderer->CanShuffle16()) return false;
+    if (depth_itself && !s.renderer->CanShuffle16Depth()) return false;
     bool dst16 = false, src16 = false;
     Owned* target = ShuffleImage(s, fbp, fbw, frame_psm, &dst16);
-    // (A Z16 texture: the colour image over the depth buffer that holds its memory now - Shuffle's choice.)
-    Owned* source = colour_over_depth ? colour_over_depth : ShuffleImage(s, tbp / 32, tbw, tex_psm, &src16);
+    // (A Z16 texture: the colour image over the depth buffer that holds its memory now - or the depth buffer itself,
+    // read as that view would be - Shuffle's choice.)
+    Owned* source = depth_itself       ? depth_itself
+                    : colour_over_depth ? colour_over_depth
+                                        : ShuffleImage(s, tbp / 32, tbw, tex_psm, &src16);
     if (!target || !source) return false;
     Owned& t = *target;
     Owned& o = *source;
@@ -2853,8 +2900,10 @@ bool ShuffleFromColour(Bridge& s, const gs::Gs::DrawCall& call, const gs::Contex
                 } else {
                     const u32 src = gs::Memory::Address(tbp, tbw, u32(tx), u32(ty), tex_psm, &nibble);
                     src_word = (src >> 2) & ((1u << 20) - 1);
-                    // (A CT24 image's top byte is not memory's: a texel in a word's upper half not read from it.)
-                    ok = tx >= 0 && ty >= 0 && (*sw32)[src_word] != 0 && !(o.psm == gs::PSMCT24 && (src & 2));
+                    // (A CT24 image's top byte is not memory's: a texel in a word's upper half not read from it - nor
+                    // from a Z24 depth buffer itself, read as its CT24 view.)
+                    ok = tx >= 0 && ty >= 0 && (*sw32)[src_word] != 0 &&
+                         !((o.psm == gs::PSMCT24 || o.psm == gs::PSMZ24) && (src & 2));
                 }
                 if (ok && one) ok = dst16 ? (tx == x && ty == y) : src_word == dst_word;
             }
@@ -2871,7 +2920,7 @@ bool ShuffleFromColour(Bridge& s, const gs::Gs::DrawCall& call, const gs::Contex
     }
     if (!(fbmsk >> 31)) write16 |= 0x8000;
     if (!write16) return true;
-    Use(s, o.fbp, o.fbw, o.psm, false, o.width, o.height, 1);       // (growing neither)
+    Use(s, o.fbp, o.fbw, o.psm, o.depth, o.width, o.height, 1);     // (growing neither)
     Use(s, t.fbp, t.fbw, t.psm, false, t.width, t.height, 1);
     ps2gpu::GsShuffle sh;
     sh.fbp = t.fbp;
@@ -2892,12 +2941,18 @@ bool ShuffleFromColour(Bridge& s, const gs::Gs::DrawCall& call, const gs::Contex
     sh.ta1 = Bits(call.texa, 32, 8);
     sh.aem = Bits(call.texa, 15, 1) != 0;
     sh.fba = Bits(c.fba, 0, 1) != 0;
-    sh.src_kind = src16 ? 2 : 1;
+    sh.src_kind = depth_itself ? 3 : src16 ? 2 : 1;
     sh.img_fbp = o.fbp;
     sh.img_fbw = o.fbw;
     sh.img_psm = o.psm;
     sh.img_width = o.width;
     sh.img_height = o.height;
+    if (depth_itself) {
+        sh.zbp = o.fbp;
+        sh.zwidth = o.width;
+        sh.zheight = o.height;
+        ++g_shuffles_from_depth;
+    }
     sh.dst16 = dst16;
     s.renderer->ChannelShuffle(sh);
     if (dst16) Drew(s, t, u32(qx0), u32(qx1), u32(qy1), u32(qy0));
@@ -2976,6 +3031,24 @@ bool Shuffle(Bridge& s, const gs::Gs::DrawCall& call, const gs::Context& c, u32 
         // War II the view was written back after its drawing and the depth image, not marked stale, kept the old
         // bits (P1's diagnosis, 5a8b871 / d676af1: with the view 63 of 63 identical, by serials or by unwritten
         // drawing never chosen). Any other image drawn over the blocks and not written back: drawn as it is.
+        // PS2HOST_GPU_LOG: the first 40 Z16 shuffles - the depth buffer, every image over its blocks, the way taken.
+        static const bool gpu_log = std::getenv("PS2HOST_GPU_LOG") != nullptr;
+        static int lines = 0;
+        const bool say = gpu_log && lines < 40;
+        if (say) {
+            ++lines;
+            std::fprintf(stderr, "[gpu] Z16 shuffle into %X/%u/%02X from tbp %X tbw %u: depth %X/%u/%02X serial %llu%s%s\n",
+                         unsigned(fbp), unsigned(fbw), unsigned(frame_psm), unsigned(tbp), unsigned(tbw),
+                         unsigned(depth->fbp), unsigned(depth->fbw), unsigned(depth->psm),
+                         (unsigned long long)depth->drawn_serial, depth->stale ? " STALE" : "",
+                         depth->gpu_newer ? " newer" : "");
+            for (auto& [k, o] : s.owned)
+                if (&o != depth && o.width && o.begin < depth->full_end && depth->begin < o.full_end)
+                    std::fprintf(stderr, "[gpu]   over it: %s %X/%u/%02X serial %llu%s%s dirty %X-%X\n",
+                                 o.depth ? "Z" : "C", unsigned(o.fbp), unsigned(o.fbw), unsigned(o.psm),
+                                 (unsigned long long)o.drawn_serial, o.stale ? " STALE" : "",
+                                 o.gpu_newer ? " newer" : "", unsigned(o.dirty_begin), unsigned(o.dirty_end));
+        }
         Owned* newer_colour = nullptr;
         for (auto& [k, o] : s.owned) {
             if (&o == depth || !o.width) continue;
@@ -2985,8 +3058,43 @@ bool Shuffle(Bridge& s, const gs::Gs::DrawCall& call, const gs::Context& c, u32 
                 if (!newer_colour || o.drawn_serial > newer_colour->drawn_serial) newer_colour = &o;
                 continue;
             }
-            if (o.gpu_newer && o.dirty_begin < depth->full_end && depth->begin < o.dirty_end) return false;
+            if (o.gpu_newer && o.dirty_begin < depth->full_end && depth->begin < o.dirty_end) {
+                if (say)
+                    std::fprintf(stderr, "[gpu]   -> drawn as it is (%s %X/%u/%02X newer over the blocks)\n",
+                                 o.depth ? "Z" : "C", unsigned(o.fbp), unsigned(o.fbw), unsigned(o.psm));
+                return false;
+            }
         }
+        // No such view yet: made now over the depth buffer (CT24 over Z24, CT32 over Z32 - Use converts it from the
+        // depth at the internal resolution) and the comb taken from it, the way checked exact (12-02): the depth
+        // image's own way draws other bytes (P1's log on fe75c6f with PS2HOST_GPU_DEPTH_POINTWISE=1, where the view
+        // was never made - the invert strips that made it left out - 0/63). PS2HOST_GPU_Z16_VIEW=0: from the depth
+        // image, as before.
+        static const bool z16_view = [] {
+            const char* e = std::getenv("PS2HOST_GPU_Z16_VIEW");
+            return !(e && *e == '0');
+        }();
+        // No such view, or one older than the depth buffer (STALE: Use would convert it from the depth first - God of
+        // War II's comb, ~0.6 ms a picture at 5x, P1 12-04): from the depth buffer itself, each word as that view
+        // would hold it once converted (shuffle16.comp's DEPTH_SOURCE: the same image pixel of the depth for each of
+        // the view's), the view not made. PS2HOST_GPU_Z16_DEPTH=0: through the view, as before.
+        static const bool z16_depth = [] {
+            const char* e = std::getenv("PS2HOST_GPU_Z16_DEPTH");
+            return !(e && *e == '0');
+        }();
+        if (z16_depth && (!newer_colour || newer_colour->stale) && !depth->stale && depth->fbw == tbw &&
+            s.renderer->CanShuffle16Depth()) {
+            if (say) std::fprintf(stderr, "[gpu]   -> from the depth buffer itself\n");
+            return ShuffleFromColour(s, call, c, frame_psm, {qx0, qx1, qy0, qy1}, du, dv, fbp, fbw, tbp, tbw, tex_psm,
+                                     nullptr, depth);
+        }
+        if (!newer_colour && z16_view && depth->fbw == tbw) {
+            const u32 view_psm = depth->psm == gs::PSMZ24 ? u32(gs::PSMCT24) : u32(gs::PSMCT32);
+            Owned& view = Use(s, depth->fbp, tbw, view_psm, false, depth->width, depth->height, depth->height);
+            if (view.width) newer_colour = &view;
+        }
+        if (say)
+            std::fprintf(stderr, "[gpu]   -> %s\n", newer_colour ? "from the colour view" : "from the depth image");
         if (newer_colour)
             return ShuffleFromColour(s, call, c, frame_psm, {qx0, qx1, qy0, qy1}, du, dv, fbp, fbw, tbp, tbw, tex_psm,
                                      newer_colour);
@@ -3364,17 +3472,28 @@ std::size_t RawLean(Bridge& s, const gs::Gs::DrawCall* calls, std::size_t count)
     };
     u32 ux0 = ~0u, ux1 = 0, uy0 = ~0u, uy1 = 0;
     std::size_t span = 0, i = 0, kept = 0;
+    // A span's draws a step of vertices apart: `per` (one draw after another), or 1 - a strip's triangles with the
+    // GS's shared vertices (Gs::Batching: each strip vertex once, a triangle the next three) - the stride then one
+    // vertex, the last triangle's two more read past it (tail).
+    std::ptrdiff_t step = per;
     const auto hand_over = [&](std::size_t to) {
         if (to > span) {
-            s.renderer->RunAddRaw(calls[span].vertices, per * sizeof(gs::Vertex), to - span, RawTriangles, params);
+            s.renderer->RunAddRaw(calls[span].vertices, std::size_t(step) * sizeof(gs::Vertex), to - span, RawTriangles,
+                                  params, std::size_t(per - step) * sizeof(gs::Vertex));
             ++g_raw_spans;
         }
     };
     for (; i < count; ++i) {
         const gs::Vertex* v = calls[i].vertices;
-        // (A GS batch's vertices lie one draw after another; anything else ends the span.)
+        // (A GS batch's vertices lie one draw after another, or a strip's a vertex apart; anything else ends the span.)
         if (calls[i].count != per) break;
-        if (i > span && v != calls[i - 1].vertices + per) hand_over(i), span = i;
+        if (i == span + 1) {
+            const std::ptrdiff_t d = v - calls[i - 1].vertices;
+            if (d == per || (d == 1 && type == 4)) step = d;
+            else hand_over(i), span = i, step = per;
+        } else if (i > span && v != calls[i - 1].vertices + step) {
+            hand_over(i), span = i, step = per;
+        }
         float lo_x = v[0].x, lo_y = v[0].y, hi_x = v[0].x, hi_y = v[0].y;
         for (u32 k = 1; k < per; ++k) {
             lo_x = std::min(lo_x, v[k].x);
@@ -3385,6 +3504,7 @@ std::size_t RawLean(Bridge& s, const gs::Gs::DrawCall* calls, std::size_t count)
         if (std::floor(hi_x) < left || std::ceil(lo_x) > right || std::floor(hi_y) < top || std::ceil(lo_y) > bottom) {
             hand_over(i);                           // (as OnDrawOne: wholly outside the scissor, nothing drawn)
             span = i + 1;
+            step = per;
             continue;
         }
         u32 x0 = u32(std::clamp(std::floor(std::min(fw, lo_x)), 0.0f, fw));
@@ -3491,9 +3611,25 @@ bool LeanBatch(Bridge& s, const gs::Gs::DrawCall* calls, std::size_t count) {
     return true;
 }
 
+/* The rest of the batch the draw being made came in (OnDrawBatch), for its cover (BatchCover): the draws after it,
+   nothing else between them. */
+const gs::Gs::DrawCall* g_batch_next = nullptr;
+std::size_t g_batch_left = 0;
+std::size_t g_batch_skip = 0;   // the next draws of the batch already made (PointwiseDepthBatch)
+
 void OnDrawBatch(const gs::Gs::DrawCall* calls, std::size_t count) {
     Bridge& s = *g_bridge;
+    struct Clear {
+        ~Clear() { g_batch_next = nullptr, g_batch_left = 0, g_batch_skip = 0; }
+    } clear;
+    g_batch_skip = 0;
     for (std::size_t i = 0; i < count; ++i) {
+        if (g_batch_skip) {
+            --g_batch_skip;
+            continue;
+        }
+        g_batch_next = calls + i + 1;
+        g_batch_left = count - i - 1;
         const gs::Gs::DrawCall& call = calls[i];
         if (g_lean.on && g_run.active && call.generation && call.generation == g_lean.generation &&
             call.context == g_lean.context && call.prim == g_lean.prim && !g_present_waits && !s.Dumping()) {
@@ -3663,7 +3799,15 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
         return Blocks(fs.fbp, fs.fbw, fs.psm, rows) == Blocks(fs.fbp, fs.fbw, fs.psm, fast.rows) &&
                Blocks(fs.zbp, fs.fbw, zpsm_fast, rows) == Blocks(fs.zbp, fs.fbw, zpsm_fast, fast.rows);
     };
-    if (s.primary && call.colclamp && fast.valid && fast.mutations == g_mutations && fast.context == call.context &&
+    // COLCLAMP 0 the fast way too where the state cannot wrap (MayWrap: DrawWrapped's states alone draw otherwise) -
+    // God of War II draws most with COLCLAMP 0: 4.7 M of its 15 M fast-path misses (P1's GS stats on 9932fb9).
+    // PS2HOST_GPU_FAST_COLCLAMP0=0: never (as before 2026-12-06).
+    static const bool fast_colclamp0 = [] {
+        const char* e = std::getenv("PS2HOST_GPU_FAST_COLCLAMP0");
+        return !(e && e[0] == '0');
+    }();
+    if (s.primary && fast.valid && (call.colclamp || fast_colclamp0) &&
+        fast.mutations == g_mutations && fast.context == call.context &&
         (rows <= fast.rows || same_pages()) &&
         ((call.generation && call.generation == fast.generation) || SameRegs(regs, fast.regs, call.generation)) &&
         !s.Dumping() &&
@@ -3682,6 +3826,19 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
         }
         if (fast.t_offset)
             for (std::size_t i = 0; i < n; ++i) v[i].t += float(fast.t_offset) * v[i].q / float(fast.th);
+        // COLCLAMP 0 of a state that may wrap (God of War II's shadow volumes, ~1 k a frame): as the slow path draws
+        // it (DrawWrapped, else DrawOn), no run or repeat - the renderer's last draw may be the wrap's subtraction.
+        if (!call.colclamp && MayWrap(st)) {
+            FlushRun(s, kRunOtherWay);
+            const bool wrapped = DrawWrapped(s, st, v, n);
+            if (!wrapped) DrawOn(s, st, v, n, 0);
+            fast.last_draw = wrapped ? ~0ull : g_draws;
+            if (fast.draws_colour) Drew(s, *fast.target, x0, x1, y1, y0);
+            if (fast.depth) Drew(s, *fast.depth, x0, x1, y1, y0);
+            ++g_fast_hits;
+            StatsStep(2);
+            return;
+        }
         // The renderer's last draw this state's (but for gouraud) when
         // nothing has drawn since the one before this.
         log_draw("fast", st);
@@ -3692,9 +3849,7 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
         // renderer (DrawTrianglesAgain; PS2HOST_GPU_RUN_STATS times those draws on its thread).
         bool run = false;
         if (fast.last_draw == g_draws) {
-            const bool depth_written = st.depth && st.depth_write;
-            const bool two_pass = st.alpha_test && st.atst != 1 &&
-                                  (((st.afail == 1 || st.afail == 2) && depth_written) || st.afail == 3);
+            const bool two_pass = s.renderer->DrawsInTwoPasses(st);     // (the renderer's own rule: RgbOnlyOnePass)
             // (ShaderBlend's rule but its soft DATE: 16-bit target; A != B with C = Ad on a tiny target or a sprite, or
             // C = FIX over 0x80.)
             const bool shader_blend =
@@ -3936,8 +4091,157 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
         out->y0 = std::max(ly, float(state.scissor_y0));
         out->x1 = std::min(hx, float(state.scissor_x1 + 1));
         out->y1 = std::min(hy, float(state.scissor_y1 + 1));
+        // With the rest of its batch (OnDrawBatch): sprites of the same registers drawn right after it, nothing
+        // between. God of War II copies its picture into its depth buffer's memory as 16 strips 32 wide - each alone
+        // "not the whole width", so the first brought the whole image back (a full-size conversion a picture,
+        // ~2.6 % of the GPU at 5x), though the strips together write every pixel of those rows (PCSX2 sees the
+        // batch as one draw). The union where it is one rectangle with this one: the same rows, no gap across.
+        // PS2HOST_GPU_BATCH_COVER=0: this sprite alone, as before.
+        static const bool batch_cover = [] {
+            const char* e = std::getenv("PS2HOST_GPU_BATCH_COVER");
+            return !(e && *e == '0');
+        }();
+        // (The sprite's own rows from its two GS vertices, as the next ones' - by now `v` holds it as two triangles,
+        // six vertices: a first cut tested n == 2 and never took a batch, P1's A/B on 775369a.)
+        if (batch_cover && g_batch_left && !x_offset && !y_offset && call.generation && call.count == 2) {
+            const float ly = std::min(call.vertices[0].y, call.vertices[1].y);
+            const float hy = std::max(call.vertices[0].y, call.vertices[1].y);
+            float spans[128][2];
+            std::size_t found = 0;
+            for (std::size_t j = 0; j < g_batch_left && found < 128; ++j) {
+                const gs::Gs::DrawCall& next = g_batch_next[j];
+                if (next.generation != call.generation || next.prim != call.prim || next.context != call.context ||
+                    next.count != 2)
+                    break;
+                const gs::Vertex& a = next.vertices[0];
+                const gs::Vertex& e = next.vertices[1];
+                if (std::min(a.y, e.y) != ly || std::max(a.y, e.y) != hy) continue;
+                spans[found][0] = std::max(std::min(a.x, e.x), float(state.scissor_x0));
+                spans[found][1] = std::min(std::max(a.x, e.x), float(state.scissor_x1 + 1));
+                ++found;
+            }
+            for (bool grew = true; grew;) {
+                grew = false;
+                for (std::size_t j = 0; j < found; ++j)
+                    if (spans[j][0] < spans[j][1] && spans[j][0] <= out->x1 && spans[j][1] >= out->x0 &&
+                        (spans[j][0] < out->x0 || spans[j][1] > out->x1)) {
+                        out->x0 = std::min(out->x0, spans[j][0]);
+                        out->x1 = std::max(out->x1, spans[j][1]);
+                        grew = true;
+                    }
+            }
+        }
         return true;
     };
+    // PS2HOST_GPU_WHATIF_ZTRIP=1 (diagnosis only - WRONG pictures): a draw into a CT24 view over a depth buffer's own
+    // memory (the same FBP and FBW) is left out - no conversion there or back. What God of War II's depth "invert"
+    // round trips cost (Z -> CT24 view, strips of Cs - Cd, back: P 12-04, design depth_pointwise_op).
+    static const bool whatif_ztrip = [] {
+        const char* e = std::getenv("PS2HOST_GPU_WHATIF_ZTRIP");
+        return e && *e == '1';
+    }();
+    if (whatif_ztrip && s.primary && state.psm == gs::PSMCT24 &&
+        (s.owned.count(std::make_tuple(state.fbp, state.fbw, u32(gs::PSMZ32), true)) ||
+         s.owned.count(std::make_tuple(state.fbp, state.fbw, u32(gs::PSMZ24), true))))
+        return;
+    // A batch of untextured sprites blending a flat colour into a CT24 view over a Z24 depth buffer's own memory (the
+    // same FBP and FBW), tiling whole pages of it: one pass on the depth buffer itself (PointwiseDepth), not the depth
+    // through the view and back - God of War II inverts its depth so twice a picture (strips of 255 - Cd), each trip
+    // three full-size passes (~1.4 ms a trip at 5x: P1's ZTRIP what-if on 96b156d, 12-04). Each byte's result
+    // depends on that byte alone, so over whole pages either layout gives the same. ON by default since 12-04: exact
+    // with zop.frag's round-trip mapping (f0c9caf) and, with the whole image changed, no copy (ping-pong, a26798e) -
+    // P1: native 63/63, 5x vs rgb2 63/63, -0.50 ms a picture at 5x. (c90ddb9 was not exact: the image pixel's own
+    // depth at a fractional scale.) PS2HOST_GPU_DEPTH_POINTWISE=0: the trip through the view, as before.
+    static const bool depth_pointwise = [] {
+        const char* e = std::getenv("PS2HOST_GPU_DEPTH_POINTWISE");
+        return !(e && *e == '0');
+    }();
+    if (depth_pointwise && s.primary && state.psm == gs::PSMCT24 && type == 6 && call.count == 2 && call.generation &&
+        !x_offset && !y_offset && s.renderer->CanPointwiseDepth()) {
+        const u64 prim = call.prim, test = c.test;
+        const u32 a = Bits(c.alpha, 0, 2), bb = Bits(c.alpha, 2, 2), cc = Bits(c.alpha, 4, 2), d = Bits(c.alpha, 6, 2);
+        auto zit = s.owned.find(std::make_tuple(state.fbp, state.fbw, u32(gs::PSMZ32), true));
+        if (zit == s.owned.end()) zit = s.owned.find(std::make_tuple(state.fbp, state.fbw, u32(gs::PSMZ24), true));
+        // Blended (else the cover path), untextured, no fog, no antialiasing; FIX 0x80 as C, no 3s among A, B, D; no
+        // PABE; alpha test off or ALWAYS, no DATE; no depth test or ALWAYS without Z written; every stored bit written.
+        const bool ok_state = zit != s.owned.end() && zit->second.psm == gs::PSMZ24 && ((prim >> 6) & 1) &&
+                              !((prim >> 4) & 1) && !((prim >> 5) & 1) && !((prim >> 7) & 1) && cc == 2 &&
+                              Bits(c.alpha, 32, 8) == 0x80 && a < 3 && bb < 3 && d < 3 && !call.pabe &&
+                              (!Bits(test, 0, 1) || Bits(test, 1, 3) == 1) && !Bits(test, 14, 1) &&
+                              (!Bits(test, 16, 1) || (Bits(test, 17, 2) == 1 && Bits(c.zbuf, 32, 1))) &&
+                              (state.fbmsk & 0xFFFFFFu) == 0;
+        // The batch: this sprite and the next ones of the same registers, integer corners, the same rows, side by
+        // side without gaps or overlaps from column 0 to the view's width, whole pages (32 rows) down, all inside the
+        // scissor; one colour (a sprite's is its second vertex's).
+        const auto whole = [](float f) { return f == std::floor(f) && f >= 0.0f; };
+        const gs::Vertex& v0 = call.vertices[0];
+        const gs::Vertex& v1 = call.vertices[1];
+        const float ly = std::min(v0.y, v1.y), hy = std::max(v0.y, v1.y);
+        std::size_t used = 0;
+        bool ok = ok_state && whole(ly) && whole(hy) && hy > ly && u32(ly) % 32 == 0 && u32(hy) % 32 == 0 &&
+                  int(ly) >= state.scissor_y0 && int(hy) <= state.scissor_y1 + 1 && state.scissor_x0 <= 0 &&
+                  state.scissor_x1 + 1 >= int(state.fbw * 64);
+        if (ok) {
+            std::vector<std::pair<float, float>> spans;
+            spans.emplace_back(std::min(v0.x, v1.x), std::max(v0.x, v1.x));
+            const u32 rgb = u32(v1.r) | u32(v1.g) << 8 | u32(v1.b) << 16;
+            for (std::size_t j = 0; j < g_batch_left; ++j) {
+                const gs::Gs::DrawCall& next = g_batch_next[j];
+                if (next.generation != call.generation || next.prim != call.prim || next.context != call.context ||
+                    next.count != 2)
+                    break;
+                const gs::Vertex& a0 = next.vertices[0];
+                const gs::Vertex& a1 = next.vertices[1];
+                if (std::min(a0.y, a1.y) != ly || std::max(a0.y, a1.y) != hy) break;
+                if ((u32(a1.r) | u32(a1.g) << 8 | u32(a1.b) << 16) != rgb) break;
+                spans.emplace_back(std::min(a0.x, a1.x), std::max(a0.x, a1.x));
+                ++used;
+            }
+            std::sort(spans.begin(), spans.end());
+            float at = 0.0f;
+            for (const auto& [x0s, x1s] : spans) {
+                if (!whole(x0s) || !whole(x1s) || x0s != at || x1s <= x0s) {
+                    ok = false;
+                    break;
+                }
+                at = x1s;
+            }
+            ok = ok && at == float(state.fbw * 64);
+            // PS2HOST_GPU_LOG: the first 40 batches of that state, made or not, with what they cover.
+            static const bool gpu_log = std::getenv("PS2HOST_GPU_LOG") != nullptr;
+            static int lines = 0;
+            if (gpu_log && lines < 40) {
+                ++lines;
+                std::fprintf(stderr, "[gpu] PointwiseDepth %s: view %X/%u rows %.0f-%.0f, %zu strips (of %zu left in "
+                             "the batch) to column %.0f of %u; Z %X/%u/%02X %ux%u; colour %06X ops A%u B%u D%u%s\n",
+                             ok ? "made" : "NOT made", unsigned(state.fbp), unsigned(state.fbw), ly, hy, spans.size(),
+                             g_batch_left, at, unsigned(state.fbw * 64), unsigned(zit->second.fbp),
+                             unsigned(zit->second.fbw), unsigned(zit->second.psm), unsigned(zit->second.width),
+                             unsigned(zit->second.height), unsigned(rgb), unsigned(a), unsigned(bb), unsigned(d),
+                             call.colclamp ? " COLCLAMP" : "");
+            }
+            // (Every strip of the same registers and rows after it counts: one drawn twice overlaps, and is refused.)
+            if (ok) {
+                const u32 y0 = u32(ly), y1 = u32(hy);
+                Owned& z = Use(s, zit->second.fbp, zit->second.fbw, zit->second.psm, true, zit->second.width,
+                               zit->second.height, y1);
+                const u32 ops = a | bb << 2 | d << 6 | (call.colclamp ? 256u : 0u);
+                // (ops bits 16-21: the depth buffer's FBW - zop.frag's layouts.)
+                s.renderer->PointwiseDepth(z.fbp, z.width, z.height, y0, y1 - y0, ops | (z.fbw & 63u) << 16, rgb);
+                // Every other image over those pages stale now - Drew's quick ways (inside the last rectangle, or
+                // already newer than memory there) take the others as made stale back then, but a view brought up
+                // to date since by a conversion (not through memory) is not: God of War II's CT24 view, converted
+                // from the depth between the two inverts, kept the first one's bytes and its depth comb (a Z16
+                // shuffle reading that view) drew from them (P1's mid-frame bisect on 047f16b, 12-04).
+                z.rect_dirty = false;
+                z.gpu_newer = false;
+                Drew(s, z, 0, state.fbw * 64, y1, y0);
+                ++g_depth_pointwise;
+                g_batch_skip = used;
+                return;
+            }
+        }
+    }
     Cover colour_cover;
     if (s.primary) {
         sprite_cover(false, state.fbp, state.fbw, state.psm, state.height, &colour_cover);
@@ -3985,7 +4289,11 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
                     Owned& source = s.owned[std::make_tuple(tex_fbp, tex_fbw, psm, false)];
                     Pages sampled;
                     if (SampledPages(source, c.clamp, tw, th, v, n, &sampled)) Sample(s, source, sampled);
-                    else Use(s, tex_fbp, tex_fbw, psm, false, source.width, source.height, 1);   // sampling grows nothing
+                    else {
+                        g_sampling = true;
+                        Use(s, tex_fbp, tex_fbw, psm, false, source.width, source.height, 1);   // sampling grows nothing
+                        g_sampling = false;
+                    }
                     tex_source = &source;
                     // PS2HOST_GPU_VIEW_LOG=1: a target sampled through an image of the other 32/24-bit format
                     // than the texture's (a CT24 texture from the CT32 image first, the candidates' order), with
@@ -4208,7 +4516,8 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
     if (s.primary) log_draw("slow", state);
     // Not timed apart: tens of millions of primitives a race, and a timer's
     // two clock reads each cost as much as recording one.
-    if (call.colclamp || !DrawWrapped(s, state, v, n)) DrawOn(s, state, v, n, 4);
+    const bool wrapped = !call.colclamp && DrawWrapped(s, state, v, n);
+    if (!wrapped) DrawOn(s, state, v, n, 4);
     if (s.primary) {
         // FBMSK over every bit the format stores: the colour is not written.
         const u32 stored = state.psm == gs::PSMCT24 ? 0xFFFFFFu : Is16(state.psm) ? 0x80F8F8F8u : 0xFFFFFFFFu;
@@ -4230,8 +4539,21 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
             // than this one's rows), not all the target could hold: the
             // race keeps textures past its depth buffer's 448 rows.
             const u32 colour_end = Blocks(state.fbp, state.fbw, state.psm, draw_rows).second;
-            if (target->begin < tend && tbp < colour_end) may = false, no_cache = 4;
-            if (may && depth && depth->begin < tend && tbp < Blocks(depth->fbp, depth->fbw, depth->psm, rows).second)
+            // A texture of the words' top byte alone (PSMT8H / 4HL / 4HH) under a 24-bit target or depth buffer
+            // (CT24 / Z24 write the low three bytes, never the top one): drawing there leaves every texel it reads
+            // as it was - the next primitive may take the fast path. God of War II's PSMT8H at TBP 0 under its Z24
+            // buffer at 0x100: ~1.2 k slow draws a frame left no fast state, each then a miss (P1's GS stats on
+            // f1234ef, 2026-12-06). PS2HOST_GPU_FAST_HIGH_BYTE=0: refused as before.
+            static const bool fast_high_byte = [] {
+                const char* e = std::getenv("PS2HOST_GPU_FAST_HIGH_BYTE");
+                return !(e && e[0] == '0');
+            }();
+            const bool top_byte_texture =
+                fast_high_byte && (tpsm == gs::PSMT8H || tpsm == gs::PSMT4HL || tpsm == gs::PSMT4HH);
+            const auto untouched = [&](u32 psm) { return top_byte_texture && (psm == gs::PSMCT24 || psm == gs::PSMZ24); };
+            if (target->begin < tend && tbp < colour_end && !untouched(target->psm)) may = false, no_cache = 4;
+            if (may && depth && depth->begin < tend && tbp < Blocks(depth->fbp, depth->fbw, depth->psm, rows).second &&
+                !untouched(depth->psm))
                 may = false, no_cache = 5;
             // A texture past the end of memory reading on from block 0 into the target or depth buffer drawn:
             // each primitive checked on its own (CachedTexture: whether the pages its texels wrap to were drawn
@@ -4257,7 +4579,8 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
             fast.rows = rows;
             fast.zmax = zmax;
             fast.state = state;
-            fast.last_draw = g_draws;       // (the draw just made, above)
+            // (the draw just made, above - not a repeat after a wrap: the renderer's last was its subtraction)
+            fast.last_draw = wrapped ? ~0ull : g_draws;
             fast.target = target;
             fast.depth = depth && state.depth_write ? depth : nullptr;
             fast.source = state.texture_target ? tex_source : nullptr;
@@ -4390,6 +4713,17 @@ std::size_t RenderSizeIndex(const std::vector<RenderSize>& sizes) {
     const std::string v = Setting(SizeKey(), "native");
     for (std::size_t i = 0; i < sizes.size(); ++i)
         if (SizeText(sizes[i]) == v) return i;
+    // (Said once a value: a size not offered ran NATIVE unseen - P1's "4x" legs at 2048x1792, 2026-12-06.)
+    static std::mutex warned_lock;
+    static std::string warned;
+    std::lock_guard<std::mutex> hold(warned_lock);
+    if (v != warned) {
+        warned = v;
+        std::string offered;
+        for (const RenderSize& s : sizes) offered += (offered.empty() ? "" : ", ") + SizeText(s);
+        std::fprintf(stderr, "[gpu] %s=%s is not one of the sizes offered (%s): NATIVE\n", SizeKey().c_str(),
+                     v.c_str(), offered.c_str());
+    }
     return 0;
 }
 
@@ -4474,6 +4808,16 @@ ps2gpu::GsScale WantedScale() {
     if (xy && std::sscanf(xy, "%lf,%lf", &sx, &sy) == 2 && sx >= 1.0 && sy >= 1.0)
         return ps2gpu::GsScale{u32(sx * ps2gpu::kScaleOne + 0.5), u32(sy * ps2gpu::kScaleOne + 0.5)};
     if (const u32 q = g_replay_scale.load()) return ScaleFor(q);
+#if !defined(PS2HOST_NO_DEBUG_PANEL)
+    // PS2HOST_DEBUG_RENDER_4X=1 (developer builds only - never a player's, his decision 2026-12-06): PCSX2's 4x, 4.0
+    // both ways whatever the shown frame (2048x1792 at 448 lines, 2048x2048 at 512), for reference values against
+    // it; not a RENDER RESOLUTION choice, no setting.
+    static const bool render_4x = [] {
+        const char* e = std::getenv("PS2HOST_DEBUG_RENDER_4X");
+        return e && *e == '1';
+    }();
+    if (render_4x) return ScaleFor(4 * kOne);
+#endif
     const RenderSize preset = FsrPresetSize();
     if (preset.w) return ScaleOfSize(preset, 1);
     const std::vector<RenderSize> sizes = RenderSizes();
@@ -4917,6 +5261,11 @@ void ApplyAnisotropySetting() {
     ps2gpu::SetAnisotropy(v == "off" ? 0 : std::atoi(v.c_str()));
 }
 
+void SetPaletteBakedDefault(bool on) {
+    g_palette_baked_default.store(on, std::memory_order_relaxed);
+    std::fprintf(stderr, "[gpu] palettes baked into the texels by default: %s\n", on ? "yes" : "no");
+}
+
 void ApplyTextureFilteringSetting() {
 #ifdef __ANDROID__
     const char* automatic = "fast";         // a phone's GPU: the GS's filter in the shader is its per-pixel cost
@@ -5205,6 +5554,23 @@ void GpuShadowFrame(u64 frame, const std::string& dump_dir) {
                          (unsigned long long)g_cover_no[5], (unsigned long long)g_cover_no[6],
                          (unsigned long long)g_cover_no[7], (unsigned long long)g_cover_no[8],
                          (unsigned long long)g_cover_no[9]);
+        if (frame % 100 == 0 && g_zconv_all_rows[0] + g_zconv_all_rows[1])
+            std::fprintf(stderr, "[gpu] frame %llu: depth into colour views: for texture reads %llu, draws %llu, other "
+                         "%llu, rows %llu of %llu; colour views into depth: texture reads %llu, draws %llu, other %llu, "
+                         "rows %llu of %llu; reloads of fewer rows (the draw covering the rest) %llu, not made %llu\n",
+                         static_cast<unsigned long long>(frame),
+                         (unsigned long long)g_zconv[0][0], (unsigned long long)g_zconv[0][1],
+                         (unsigned long long)g_zconv[0][2], (unsigned long long)g_zconv_rows[0],
+                         (unsigned long long)g_zconv_all_rows[0], (unsigned long long)g_zconv[1][0],
+                         (unsigned long long)g_zconv[1][1], (unsigned long long)g_zconv[1][2],
+                         (unsigned long long)g_zconv_rows[1], (unsigned long long)g_zconv_all_rows[1],
+                         (unsigned long long)g_overwrite_rows, (unsigned long long)g_overwrites);
+        if (frame % 100 == 0 && g_depth_pointwise)
+            std::fprintf(stderr, "[gpu] frame %llu: depth changed in place through a CT24 view's batch (PointwiseDepth) "
+                         "%llu\n", static_cast<unsigned long long>(frame), (unsigned long long)g_depth_pointwise);
+        if (frame % 100 == 0 && g_shuffles_from_depth)
+            std::fprintf(stderr, "[gpu] frame %llu: Z16 shuffles from the depth buffer itself (no view made) %llu\n",
+                         static_cast<unsigned long long>(frame), (unsigned long long)g_shuffles_from_depth);
         if (frame % 300 == 0 && std::getenv("PS2HOST_GPU_PROFILE"))
             std::fprintf(stderr, "[gpu] frame %llu: %s\n", static_cast<unsigned long long>(frame),
                          ps2gpu::GpuProfileReport().c_str());

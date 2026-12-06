@@ -38,5 +38,5 @@ void main() {
     coordinate = stq;
     fog_out = fog;
     range_out = range;
-    clut_out = clut;
+    clut_out = clut & 0xFFFFFF00u;      // (its low byte F: gs_renderer.cpp's PackedVertex::fog_clut)
 }

@@ -141,6 +141,7 @@ u64 g_frame = 0;
 
 bool Pressed(int key) { return (WindowFocused() || KeysScripted()) && HostKeyDown(key); }
 u16 g_held = 0;                     // PadButtonsHeld: port 0's
+u16 g_stick_dpad = 0;               // PadMenuHeld: port 0's left stick as d-pad bits
 std::atomic<bool> g_hold_game_input{false};     // HoldGameInput
 u16 (*g_pad_hook)() = nullptr;      // SetPadHook
 void (*g_controller_filter)(HostPadState*) = nullptr;     // SetControllerFilter
@@ -365,6 +366,16 @@ void PadData(u32 port, u8* data) {
     if (key_stick && !PcMenuOpen()) {
         data[4] = u8(key_lx);
         data[5] = u8(key_ly);
+    }
+    // PadMenuHeld: the left stick (a controller's, or W A S D) as the d-pad for the port's own pages, taken before a
+    // hold makes the game's report neutral (the maintainer's fresh-user session 2026-12-06: W A S D did nothing in
+    // God of War II's OPTIONS, only in the game's main menu).
+    if (port == 0 && PcMenuOpen()) g_stick_dpad = 0;       // (the panel has the keys; its sticks read 0 there)
+    else if (port == 0) {
+        constexpr int kTilt = 0x50;
+        const int x = int(data[4]) - 0x80, y = int(data[5]) - 0x80;
+        g_stick_dpad = u16((y < -kTilt ? 0x10u : 0u) | (x > kTilt ? 0x20u : 0u) | (y > kTilt ? 0x40u : 0u) |
+                           (x < -kTilt ? 0x80u : 0u));
     }
     static const int kPressure[12] = {5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9};
     for (u32 i = 0; i < 12; ++i) data[6 + i] = (buttons >> kPressure[i]) & 1 ? 0 : pressure[kPressure[i]];
@@ -934,6 +945,7 @@ void SetDbcmanVersion(u32 version) {
 }
 
 u16 PadButtonsHeld() { return g_held; }
+u16 PadMenuHeld() { return u16(g_held | g_stick_dpad); }
 
 InputDevice LastInputDevice(u64* frame) {
     if (frame) *frame = g_last_input_frame;

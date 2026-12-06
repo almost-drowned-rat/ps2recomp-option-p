@@ -209,6 +209,56 @@ struct BlockTime {
 };
 std::unordered_map<const void*, BlockTime>* g_block_times = nullptr;
 
+#if PS2_VU_ENTRY_STATS
+/* PS2_VU_ENTRY_STATS (a measurement build): each compiled block's entries, the pairs it holds, how many entries
+   found the pipeline quiet (C::NoteEntry) - printed by --vu-bench (PrintEntryStats). */
+struct EntryStat {
+    std::uint64_t entries = 0, quiet = 0;
+    std::uint32_t pairs = 0, pc = 0;
+    std::unordered_map<std::uint64_t, std::uint64_t> states;    // entry state (0 quiet) -> entries
+};
+// The entries the `top` most common entry states of a block hold.
+std::uint64_t TopStates(const EntryStat& e, std::size_t top) {
+    std::vector<std::uint64_t> counts;
+    for (const auto& [state, n] : e.states) counts.push_back(n);
+    std::sort(counts.rbegin(), counts.rend());
+    std::uint64_t sum = 0;
+    for (std::size_t i = 0; i < counts.size() && i < top; ++i) sum += counts[i];
+    return sum;
+}
+std::unordered_map<const void*, EntryStat>& EntryStats() {
+    static std::unordered_map<const void*, EntryStat> stats;
+    return stats;
+}
+void PrintEntryStats() {
+    std::vector<const EntryStat*> order;
+    std::uint64_t all = 0, quiet = 0, top1 = 0, top3 = 0;
+    for (const auto& [block, e] : EntryStats()) {
+        order.push_back(&e);
+        all += e.entries * e.pairs;
+        quiet += e.quiet * e.pairs;
+        top1 += TopStates(e, 1) * e.pairs;
+        top3 += TopStates(e, 3) * e.pairs;
+    }
+    std::printf("entry states: pairs in entries with the block's most common state %.1f%%, its 3 most common %.1f%%\n",
+                all ? 100.0 * double(top1) / double(all) : 0.0, all ? 100.0 * double(top3) / double(all) : 0.0);
+    std::sort(order.begin(), order.end(), [](const EntryStat* a, const EntryStat* b) {
+        return a->entries * a->pairs > b->entries * b->pairs;
+    });
+    std::printf("entry stats: %zu blocks; pairs (entries x block length) entered quiet %.1f%%\n", order.size(),
+                all ? 100.0 * double(quiet) / double(all) : 0.0);
+    for (std::size_t i = 0; i < order.size() && i < 30; ++i)
+        std::printf("  block at %04X, %u pairs: %llu entries (%.1f%% of the pairs), quiet %.1f%%, %zu states, top 1 "
+                    "%.1f%%, top 3 %.1f%%\n", order[i]->pc,
+                    order[i]->pairs, (unsigned long long)order[i]->entries,
+                    all ? 100.0 * double(order[i]->entries * order[i]->pairs) / double(all) : 0.0,
+                    order[i]->entries ? 100.0 * double(order[i]->quiet) / double(order[i]->entries) : 0.0,
+                    order[i]->states.size(),
+                    order[i]->entries ? 100.0 * double(TopStates(*order[i], 1)) / double(order[i]->entries) : 0.0,
+                    order[i]->entries ? 100.0 * double(TopStates(*order[i], 3)) / double(order[i]->entries) : 0.0);
+}
+#endif
+
 std::unordered_set<std::size_t>& Recorded() {
     static std::unordered_set<std::size_t> seen;
     return seen;
@@ -285,8 +335,41 @@ void RecordProgram(const Vu::Span& micro, int unit, Vu::u32 entry) {
 
 }  // namespace
 
+#if PS2_VU_ENTRY_STATS
+void VuNoteEntry(const void* block, std::uint32_t pairs, std::uint32_t pc, bool quiet, std::uint64_t state) {
+    EntryStat& e = EntryStats()[block];
+    ++e.entries;
+    e.quiet += quiet ? 1 : 0;
+    ++e.states[state];
+    e.pairs = pairs;
+    e.pc = pc;
+}
+#endif
+
 void RegisterVuProgram(const VuCompiled* program) {
     Compiled()[std::uint64_t(program->unit) << 32 | program->entry].push_back(program);
+}
+
+// VU FLOAT (vu_core.h): the relaxed compile's VU1 programs, in the order the exact ones were registered.
+std::unordered_map<std::uint64_t, std::vector<const VuCompiled*>>& RelaxedCompiled() {
+    static std::unordered_map<std::uint64_t, std::vector<const VuCompiled*>> programs;
+    return programs;
+}
+
+void RegisterVuProgramRelaxed(const VuCompiled* program) {
+    RelaxedCompiled()[std::uint64_t(program->unit) << 32 | program->entry].push_back(program);
+}
+
+bool VuRelaxedProgramsLinked() { return !RelaxedCompiled().empty(); }
+
+void UseRelaxedVuPrograms() {
+    for (const auto& [key, programs] : RelaxedCompiled()) Compiled()[key] = programs;
+    // The EFU from the host's libm too, as PCSX2 computes it (the maintainer, 2026-12-06 05:58: "nehmen wir" -
+    // God of War II 1080/120 +3.5 %, efu::Narrow + Ext ~5 % of stage 2; against the exact EFU 33 / 49 pixels of 63
+    // frames differ, 2 by more than 8 levels at 5x, P1). VU FLOAT exact keeps the hardware's series; with pcsx2,
+    // PS2HOST_VU_EFU=exact keeps them too.
+    const char* mode = std::getenv("PS2HOST_VU_EFU");
+    if (!(mode && std::strcmp(mode, "exact") == 0)) lifted::g_efu_exact = false;
 }
 
 void Vu::RecordPrograms(const std::string& path) {
@@ -986,6 +1069,9 @@ int Vu::Bench(const std::string& path, int passes, bool fast) {
                     (unsigned long long)(entries / u64(passes)), entries ? double(block_pairs) / double(entries) : 0.0);
         g_block_times = nullptr;
     }
+#if PS2_VU_ENTRY_STATS
+    PrintEntryStats();
+#endif
     std::printf("vu-bench: %zu runs, %llu pairs, best pass %.1f ms, %.2f ns a pair; state hash %016llX"
                 " (but MAC and STATUS: %016llX)\n",
                 runs.size(), (unsigned long long)pairs, best * 1000, pairs ? best * 1e9 / double(pairs) : 0.0,

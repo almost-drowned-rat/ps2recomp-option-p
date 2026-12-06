@@ -167,9 +167,73 @@ inline void Write64(u32 a, u64 v) { if (!RamStore(a, v)) PortWrite(a, v, 8); }
 u32 FloatNarrow(double value);
 /* The same, rounded to nearest or toward zero whatever the mode (div, sqrt, rsqrt). */
 u32 FloatNarrowRounded(double value, bool nearest);
-u32 FloatAdd(u32 a, u32 b);
-u32 FloatSub(u32 a, u32 b);
-u32 FloatMul(u32 a, u32 b);
+/* The operations below, out of line, every case (eefpu.cpp). */
+u32 FloatAddSlow(u32 a, u32 b);
+u32 FloatSubSlow(u32 a, u32 b);
+u32 FloatMulSlow(u32 a, u32 b);
+u32 FloatDivSlow(u32 a, u32 b);
+u32 FloatMulAddSlow(u32 acc, u32 a, u32 b);
+u32 FloatMulSubSlow(u32 acc, u32 a, u32 b);
+double FloatValueSlow(u32 bits);
+/* Whether the inline forms below may take their common case (the console's rounding - not PS2RT_EE_ROUND_NEAREST -
+   and not PS2RT_EE_FPU_SLOW=1). */
+extern const bool g_ee_fpu_inline;
+
+/* The common case inline (P 2026-12-06: these calls, each out of line through Decode / FloatNarrowRounded and a
+   libm nextafter, ~6 % of God of War II's EE thread in the fixed-work sample on a85a73d): operands whose exponents
+   are neither 0 (a denormal: zero) nor 255 (beyond float), a result zero or of a normal float's magnitude. The
+   double result rounded toward zero by its bits - the top 23 of its mantissa, the exponent rebiased - which is what
+   FloatNarrowRounded's narrowing and step back give (its `static_cast<float>` then `nextafter` toward zero); zero
+   keeps its sign. Anything else: the out-of-line form. The same bits either way. */
+namespace fpu_inline {
+inline bool PlainOrZero(u32 bits) {
+    const u32 e = bits & 0x7F800000u;
+    return e != 0x7F800000u && (e != 0u || (bits & 0x7FFFFFFFu) == 0u);
+}
+inline double Value(u32 bits) {
+    float f;
+    std::memcpy(&f, &bits, sizeof f);
+    return f;
+}
+/* Toward zero, or false where the result needs the out-of-line form (not zero, not a normal float's magnitude). */
+inline bool Truncated(double v, u32* out) {
+    u64 b;
+    std::memcpy(&b, &v, sizeof b);
+    const u32 sign = u32(b >> 32) & 0x80000000u;
+    const u32 e = u32(b >> 52) & 0x7FFu;
+    if (e - 897u <= 253u) {                 // float exponents 1..254
+        *out = sign | (e - 896u) << 23 | (u32(b >> 29) & 0x7FFFFFu);
+        return true;
+    }
+    if ((b << 1) == 0) {                    // +-0
+        *out = sign;
+        return true;
+    }
+    return false;
+}
+}  // namespace fpu_inline
+
+inline u32 FloatAdd(u32 a, u32 b) {
+    u32 r;
+    if (g_ee_fpu_inline && fpu_inline::PlainOrZero(a) && fpu_inline::PlainOrZero(b) &&
+        fpu_inline::Truncated(fpu_inline::Value(a) + fpu_inline::Value(b), &r))
+        return r;
+    return FloatAddSlow(a, b);
+}
+inline u32 FloatSub(u32 a, u32 b) {
+    u32 r;
+    if (g_ee_fpu_inline && fpu_inline::PlainOrZero(a) && fpu_inline::PlainOrZero(b) &&
+        fpu_inline::Truncated(fpu_inline::Value(a) - fpu_inline::Value(b), &r))
+        return r;
+    return FloatSubSlow(a, b);
+}
+inline u32 FloatMul(u32 a, u32 b) {
+    u32 r;
+    if (g_ee_fpu_inline && fpu_inline::PlainOrZero(a) && fpu_inline::PlainOrZero(b) &&
+        fpu_inline::Truncated(fpu_inline::Value(a) * fpu_inline::Value(b), &r))
+        return r;
+    return FloatMulSlow(a, b);
+}
 u32 FloatDiv(u32 a, u32 b);
 u32 FloatMin(u32 a, u32 b);
 u32 FloatMax(u32 a, u32 b);
@@ -187,8 +251,20 @@ u64 DivQuotU(u64 a, u64 b);
 u64 DivRemU(u64 a, u64 b);
 
 /* acc + a * b and acc - a * b, rounded once: the FPU accumulator forms. */
-u32 FloatMulAdd(u32 acc, u32 a, u32 b);
-u32 FloatMulSub(u32 acc, u32 a, u32 b);
+inline u32 FloatMulAdd(u32 acc, u32 a, u32 b) {
+    u32 r;
+    if (g_ee_fpu_inline && fpu_inline::PlainOrZero(acc) && fpu_inline::PlainOrZero(a) && fpu_inline::PlainOrZero(b) &&
+        fpu_inline::Truncated(fpu_inline::Value(acc) + fpu_inline::Value(a) * fpu_inline::Value(b), &r))
+        return r;
+    return FloatMulAddSlow(acc, a, b);
+}
+inline u32 FloatMulSub(u32 acc, u32 a, u32 b) {
+    u32 r;
+    if (g_ee_fpu_inline && fpu_inline::PlainOrZero(acc) && fpu_inline::PlainOrZero(a) && fpu_inline::PlainOrZero(b) &&
+        fpu_inline::Truncated(fpu_inline::Value(acc) - fpu_inline::Value(a) * fpu_inline::Value(b), &r))
+        return r;
+    return FloatMulSubSlow(acc, a, b);
+}
 
 /* VU0 arithmetic on one lane, as engine/ps2decomp/vu0.py models it (operands
    flushed and clamped, results rounded and saturated). Shared with lifted code. */
@@ -211,7 +287,11 @@ u32 FloatFromInt(u32 bits_as_int);
 u32 IntFromFloat(u32 float_bits);
 
 /* A bit pattern's value, for comparisons (an exponent of 255 is a number, so double). */
-double FloatValue(u32 bits);
+inline double FloatValue(u32 bits) {
+    // (Exponent 255, or a denormal, which the console mode reads as zero: out of line.)
+    if (g_ee_fpu_inline && fpu_inline::PlainOrZero(bits)) return fpu_inline::Value(bits);
+    return FloatValueSlow(bits);
+}
 /* An operand's value for arithmetic, as the operations read it (denormals zero by default). */
 double FloatOperand(u32 bits);
 

@@ -319,7 +319,41 @@ struct MacroRounding {
     ~MacroRounding() { if (!kMacroNearest) ps2rt::SetFpMode(modes.own); }
 };
 
+/* PS2RT_COP2_STATS=1 (diagnosis, P 2026-12-06): Cop2Slow's operations counted by kind - funct, or 0x40 | the
+   0x3C-0x3F group's index - and the top 16 said at exit (Cop2Slow ~4 % of God of War II's EE thread at 1080/120:
+   which have no fast form yet). Words that decode as FMACs counted as 0xFF. */
+namespace {
+std::uint64_t g_cop2_slow_counts[256];
+const bool g_cop2_stats = [] {
+    const char* e = std::getenv("PS2RT_COP2_STATS");
+    if (!(e && *e == '1')) return false;
+    std::atexit(SayCop2SlowStats);
+    return true;
+}();
+}  // namespace
+
+// (Said once: the host calls it at a run's end - an --until-frame stop never reaches the exit's handlers.)
+void SayCop2SlowStats() {
+    static bool said = false;
+    if (!g_cop2_stats || said) return;
+    said = true;
+    std::vector<std::pair<std::uint64_t, unsigned>> top;
+    for (unsigned k = 0; k < 256; ++k)
+        if (g_cop2_slow_counts[k]) top.emplace_back(g_cop2_slow_counts[k], k);
+    std::sort(top.rbegin(), top.rend());
+    std::fprintf(stderr, "[cop2 slow] by kind (funct, or 40+index for 3C-3F; FF FMAC):");
+    for (std::size_t i = 0; i < top.size() && i < 16; ++i)
+        std::fprintf(stderr, " %02X %llu", top[i].second, (unsigned long long)top[i].first);
+    std::fprintf(stderr, "\n");
+}
+
 void Cop2Slow(Context& c, u32 word) {
+    if (g_cop2_stats) {
+        const u32 f = word & 0x3F;
+        FmacOp probe;
+        ++g_cop2_slow_counts[DecodeFmac(word, &probe) ? 0xFFu
+                             : f < 0x3C ? f : 0x40u | ((word & 3) | ((word >> 4) & 0x7C))];
+    }
     MacroRounding rounding;
     const u32 fd = (word >> 6) & 0x1F, fs = (word >> 11) & 0x1F, ft = (word >> 16) & 0x1F;
     const u32 dest = (word >> 21) & 0xF;

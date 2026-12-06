@@ -79,7 +79,9 @@ def main(argv=None) -> int:
         card = tempfile.mkdtemp(prefix="regress_card_")
         run_args = [arg.replace("{memcard}", card) for arg in run_args]
     command = [executable, elf] + (["--disc", disc] if disc and os.path.exists(disc) else []) + run_args + [
-        "--timeout", "14400", "--frames", pictures, "--frames-every", str(args.every)]
+        "--timeout", "14400", "--frames", pictures, "--frames-every", str(args.every),
+        # VU FLOAT exact: the recorded pictures are the exact VU's (a port with the PCSX2-like float defaults to it).
+        "--setting", "vu_float=exact"]
     if args.gpu:
         command.append("--gpu")
     if args.vu_fast:

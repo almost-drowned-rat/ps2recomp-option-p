@@ -27,14 +27,20 @@
 #include "ps2host/memory.h"
 #include "ps2host/profile.h"
 #include "ps2host/run.h"
+#include "ps2host/vif1_split.h"
 #include "ps2host/settings.h"
 #include "ps2host/timeline.h"
+#include "ps2rt/vu_math.h"
+#if PS2HOST_VULKAN
+#include "ps2gpu/gs_renderer.h"
+#endif
 #include "mpeg2_video.h"
 #include "ps2platform/platform.h"
 
 namespace ps2host {
 
 bool g_planned_stop = false;   // PlannedStop
+std::chrono::steady_clock::time_point g_ee_began;   // the guest's run's start (the "[ee] ... busy" line)
 
 
 /* --gs-replay <file> <dir>: a GS stream (engine/tools/pcsx2dump.py's, from a
@@ -180,7 +186,14 @@ int GsReplay(const std::string& file, const std::string& out) {
         else if (std::getenv("PS2HOST_REPLAY_SCALE_XY")) GpuSetScale(1.0);    // (WantedScale reads the two factors)
         if (g.on_memory) g.on_memory(0, 16384, true);       // local memory as the dump has it, on the GPU too
     }
-    std::FILE* trace = std::fopen((out + "/trace.txt").c_str(), "w");
+    // Draws handed to the GPU bridge in batches, as in play (Gs::batch_draws: the GS thread sets it, and the replay
+    // runs the GS on this thread - every replay number before this was one draw at a time, P1 12-04). The trace (the
+    // first pass's) still turns batching off while it is written: PS2HOST_REPLAY_TRACE=0 writes none, so the first
+    // pass batches as well (its pictures as in play). PS2HOST_REPLAY_BATCH=0: one at a time, as before.
+    const bool replay_batch = gpu && !(std::getenv("PS2HOST_REPLAY_BATCH") && *std::getenv("PS2HOST_REPLAY_BATCH") == '0');
+    if (replay_batch) g.batch_draws = true;
+    const bool no_trace = std::getenv("PS2HOST_REPLAY_TRACE") && *std::getenv("PS2HOST_REPLAY_TRACE") == '0';
+    std::FILE* trace = no_trace ? nullptr : std::fopen((out + "/trace.txt").c_str(), "w");
     if (trace) {
         g.trace_out = trace;
         g.trace = true;
@@ -229,6 +242,7 @@ int GsReplay(const std::string& file, const std::string& out) {
                     // holds it there, at the internal resolution - <out>/stop_target.bmp and its alpha as grey,
                     // stop_alpha.bmp (God of War II's comb at 4x, 2026-12-01).
                     if (const char* want = std::getenv("PS2HOST_REPLAY_DUMP_TARGET"); want && gpu) {
+                        if (replay_batch) g.FlushDraws();
                         g.Finish();
                         unsigned fbp = 0, fbw = 0, psm = 0;
                         if (std::sscanf(want, "%x,%u,%x", &fbp, &fbw, &psm) == 3)
@@ -240,6 +254,7 @@ int GsReplay(const std::string& file, const std::string& out) {
                 }
             }
         } else if (kind == 'V') {
+            if (replay_batch) g.FlushDraws();      // (a picture's draws kept back: done before it is shown)
             g.Finish();
             if (timing) {
                 if (gpu) GpuShadowFrame(u64(pictures), std::string());
@@ -259,6 +274,7 @@ int GsReplay(const std::string& file, const std::string& out) {
             return 65;
         }
     }
+    if (replay_batch) g.FlushDraws();   // (the pass's last draws kept back: done before the next pass or the end)
     if (pass == 0 && trace) {           // the trace of the first pass alone
         g.trace = false;
         g.trace_out = stderr;
@@ -278,6 +294,7 @@ int GsReplay(const std::string& file, const std::string& out) {
     timing = true;
     at = stream;
     }
+    if (replay_batch) g.FlushDraws();
     g.Finish();
     if (repeat > 0) {
         // To the last drawn: a block read back waits for the GPU (and for a
@@ -328,13 +345,38 @@ void (*g_disc_opened)() = nullptr;           // SetDiscOpened: the port's work o
 // Calls already made, by address: the function and its call count, so a call
 // costs a lookup in a small table rather than a map's (a frame makes hundreds
 // of thousands). Cleared when an override replaces a function.
+/* A call's line: its function, and its calls since cached counted in the line itself (`counted`, added to RunStats'
+   `home` when the line goes - FlushCallLine), not through the map's node: that increment, another line's cache miss
+   each call, and lines that two hot functions 64 KB apart took from each other (indexed by the address's low bits
+   alone) were lifted::Call's ~5 % of God of War II's EE thread at 1080/120 (P 2026-12-06, P1's sample on a762e93).
+   PS2HOST_CALL_CACHE_PLAIN=1: the old line (the count through the map, the low bits' index). */
 struct CachedCall {
     u32 address = 0;
+    u32 spare = 0;
     const FunctionEntry* entry = nullptr;
-    u64* count = nullptr;
+    u64* home = nullptr;
+    u64 counted = 0;
 };
 constexpr std::size_t kCallCache = 1u << 14;
 CachedCall g_call_cache[kCallCache];
+const bool g_call_cache_plain = [] {
+    const char* e = std::getenv("PS2HOST_CALL_CACHE_PLAIN");
+    return e && *e == '1';
+}();
+
+inline std::size_t CallLineOf(u32 address) {
+    return g_call_cache_plain ? (address >> 2) & (kCallCache - 1)
+                              : ((address >> 2) ^ (address >> 16) ^ (address >> 25)) & (kCallCache - 1);
+}
+
+inline void FlushCallLine(CachedCall& line) {
+    if (line.home && line.counted) *line.home += line.counted;
+    line = CachedCall{};
+}
+
+void ClearCallCache() {
+    for (CachedCall& line : g_call_cache) FlushCallLine(line);
+}
 
 const OverlayEntry* g_overlays = nullptr;
 std::size_t g_overlay_count = 0;
@@ -501,19 +543,19 @@ void RegisterRelocatables(const RelocatableEntry* entries, std::size_t count) {
 
 void CodeChanged() {
     if (!g_overlay_count && !g_relocatable_count) return;   // the executable's code never moves
-    for (CachedCall& line : g_call_cache) line = CachedCall{};
+    ClearCallCache();
 }
 
 void SetDiscOpened(void (*opened)()) { g_disc_opened = opened; }
 
 void Override(u32 address, GuestFunction function, const char* name) {
     g_overrides[address] = FunctionEntry{address, function, name, 0};
-    for (CachedCall& line : g_call_cache) line = CachedCall{};
+    ClearCallCache();
 }
 
 void OverrideInOverlay(const char* overlay, u32 address, GuestFunction function, const char* name) {
     g_overlay_overrides[{overlay, address}] = FunctionEntry{address, function, name, 0};
-    for (CachedCall& line : g_call_cache) line = CachedCall{};
+    ClearCallCache();
 }
 
 const char* FunctionName(u32 address) {
@@ -582,9 +624,10 @@ void Note(const std::string& key, const std::string& text) {
 }
 
 void Dispatch(lifted::Context& c, u32 address) {
-    CachedCall& line = g_call_cache[(address >> 2) & (kCallCache - 1)];
+    CachedCall& line = g_call_cache[CallLineOf(address)];
     if (line.address == address && line.entry && g_watch.empty()) {
-        ++*line.count;
+        if (g_call_cache_plain) ++*line.home;
+        else ++line.counted;
         if (g_trace) std::fprintf(stderr, "[call] %s\n", Describe(address).c_str());
         Frame frame(address);
         try {
@@ -624,7 +667,12 @@ void Dispatch(lifted::Context& c, u32 address) {
     u64& count = RunStats().calls[address];
     if (++count == 1 || g_trace)
         std::fprintf(stderr, "[call] %s\n", Describe(address).c_str());
-    if (cacheable) line = CachedCall{address, entry, &count};
+    if (cacheable) {
+        FlushCallLine(line);
+        line.address = address;
+        line.entry = entry;
+        line.home = &count;
+    }
     if (std::find(g_watch.begin(), g_watch.end(), address) != g_watch.end()) {
         std::fprintf(stderr, "[watch] %s a0=%016llX a1=%016llX a2=%016llX a3=%016llX "
                      "f12=%08X f13=%08X ra=%08X s0=%08X s1=%08X sp=%08X gp=%08X t0=%08X\n",
@@ -699,6 +747,7 @@ u32 LoadBootElf() {
 }
 
 void Report(const Options& options, const std::string& outcome) {
+    ClearCallCache();       // (the lines' counts into RunStats' calls first)
     const Stats& stats = RunStats();
     std::printf("\n=== host report ===\n%s\n", outcome.c_str());
     std::printf("functions executed: %zu distinct\n", stats.calls.size());
@@ -920,6 +969,14 @@ int Run(const Options& options) {
 #endif
     Vu1().fast = options.vu_fast || (g_vu_fast_default && !options.vu_exact && SettingOn("vu_fast", true));
     if (Vu1().fast && !options.vu_fast) std::fprintf(stderr, "[host] VU1 fast mode (the game's default; --vu-exact for the exact flags)\n");
+    // VU FLOAT (vu_core.h; where the port carries the relaxed compile): the setting vu_float, "pcsx2" (the
+    // default) or "exact" - the scripted runs and their recorded pictures exact (regress.py sets it).
+    if (VuRelaxedProgramsLinked()) {
+        const bool relaxed = Setting("vu_float", "pcsx2") != "exact";
+        if (relaxed) UseRelaxedVuPrograms();
+        std::fprintf(stderr, "[host] VU FLOAT %s (VU1 programs; setting vu_float=pcsx2|exact), EFU %s\n",
+                     relaxed ? "pcsx2" : "exact", lifted::g_efu_exact ? "exact" : "libm");
+    }
     SetUntilFrame(options.until_frame);
     SetFrameTimes(options.frame_times);
     SetFrameLog(!options.frame_log.empty());
@@ -969,6 +1026,7 @@ int Run(const Options& options) {
         c.r[29] = kRdramSize - 0x10;
         c.r[31] = 0;
         std::fprintf(stderr, "[host] entry %s\n", Describe(entry).c_str());
+        g_ee_began = std::chrono::steady_clock::now();
         RunThreads(c, entry, options.loop_budget);
     } catch (const GuestExit& exit) {
         outcome = "the guest exited with code " + std::to_string(exit.code);
@@ -991,12 +1049,28 @@ int Run(const Options& options) {
             outcome = "stopped: frame " + std::to_string(options.until_frame) + " reached (--until-frame)";
         g_planned_stop = abort.reason == 2 && (watchdog.fired || UntilFrameReached());
     }
+    // The EE's own work (the fixed-work gate's third number, P/P1 2026-12-06): its run less its waits for VIF1's
+    // worker and the GS thread - a JOINED run in virtual time to a set frame does the same work each time.
+    if (g_ee_began != std::chrono::steady_clock::time_point{}) {
+        const u64 run = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                                                 g_ee_began).count());
+        const u64 vif1 = Vif1EeWaitNanoseconds(), gs = GsEeWaitNanoseconds();
+        const u64 waits = vif1 + gs;
+        std::fprintf(stderr, "[ee] %.3f ms busy (run %.3f ms, waits for VIF1 %.3f ms, for the GS %.3f ms)\n",
+                     (run > waits ? run - waits : 0) / 1e6, run / 1e6, vif1 / 1e6, gs / 1e6);
+    }
     // The GS takes what it was sent before the report reads it.
     try {
         StopGsThread();
     } catch (const Unimplemented& missing) {
         if (outcome.empty()) outcome = "stopped: " + missing.what;
     }
+    SayVif1Stage2();        // (VIF1's worker drained by StopGsThread; the exit's handlers may never run)
+    lifted::SayCop2SlowStats();
+#if PS2HOST_VULKAN
+    if (const std::uint64_t ns = ps2gpu::RendererBusyNanoseconds())
+        std::fprintf(stderr, "[gpu] renderer thread: %.3f ms busy\n", ns / 1e6);
+#endif
     timeline::Finish();
     Report(options, outcome);
     return code;
@@ -1217,7 +1291,7 @@ void Vcallms(Context& c, u32 address) {
 // goes on (VPU-STAT reads idle: ps2autotests' VU tests start VU1 so and poll it).
 void StartVu1(Context&, u32 address) {
     ps2host::JoinVif1("CMSAR1");
-    ps2host::Vif1Run([address] { ps2host::Vu1().Run(address); });
+    ps2host::Vif1Run([address] { ps2host::Vif1Forward([address] { ps2host::Vu1().Run(address); }); });
     ps2host::JoinVif1("CMSAR1");
 }
 

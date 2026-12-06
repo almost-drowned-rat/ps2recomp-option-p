@@ -419,7 +419,9 @@ def _relaxed_defines() -> list:
     """RELAXED VU float (host/CMakeLists.txt, a test; the maintainer 2026-12-02): PS2_VU_RELAXED=on - the VU programs'
     FMACs in plain IEEE arithmetic; PS2_VU_RELAXED_MACRO=on - the EE's macro FMACs. OFF unless asked (bit-exact)."""
     on = lambda name: "ON" if os.environ.get(name, "").lower() == "on" else "OFF"
-    return ["-DPS2_VU_RELAXED=" + on("PS2_VU_RELAXED"), "-DPS2_VU_RELAXED_MACRO=" + on("PS2_VU_RELAXED_MACRO")]
+    return ["-DPS2_VU_RELAXED=" + on("PS2_VU_RELAXED"), "-DPS2_VU_RELAXED_MACRO=" + on("PS2_VU_RELAXED_MACRO"),
+            "-DPS2_VU_ENTRY_STATS=" + on("PS2_VU_ENTRY_STATS"),     # (a measurement: host/CMakeLists.txt)
+            "-DPS2_VU_WHATIF_NOPIPE=" + on("PS2_VU_WHATIF_NOPIPE")]  # (a wrong-timing upper bound: the same)
 
 
 def _build_jobs() -> int:
@@ -583,7 +585,10 @@ def build(game, generated: str, sse4: bool = False, pgo: str = "") -> str:
     # (The host's tests check the compiled paths against tier E: a build without it has none.)
     if tier_e:
         tests = os.path.join(binary, "ps2host", "ps2host_tests.exe")
-        result = subprocess.run([tests], capture_output=True, text=True)
+        # Without the caller's PS2HOST_* switches: the tests check the defaults (a what-if left in the environment for
+        # the run after the build - PS2HOST_GPU_WHATIF_NOSTORAGE, P1 12-04 - failed 64 of them and stopped the build).
+        clean = {k: v for k, v in os.environ.items() if not k.upper().startswith("PS2HOST_")}
+        result = subprocess.run([tests], capture_output=True, text=True, env=clean)
         print(result.stdout.strip())
         if result.returncode:
             raise SystemExit("the host's own tests failed")

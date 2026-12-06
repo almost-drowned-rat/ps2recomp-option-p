@@ -43,6 +43,7 @@ namespace lifted { struct FmacOp; }
 namespace ps2host {
 
 struct VuRunState;
+template <int Relaxed> struct VuCoreT;
 
 class Vu {
 public:
@@ -138,7 +139,7 @@ public:
     u32 QuadsToEnd(u32 address) const { return data_mask_ + 1 - (address & data_mask_); }
 
 private:
-    friend struct VuCore;
+    template <int> friend struct VuCoreT;
     std::vector<std::uint8_t> own_micro_, own_data_;
     u32 data_mask_;                 /* in quadwords */
     u64 pairs_ = 0, kicks_ = 0, compiled_pairs_ = 0, compiled_entries_ = 0, compiled_stale_ = 0,
@@ -220,6 +221,11 @@ private:
 Vu& Vu1();
 /* VU0, which VIF0 loads and the EE starts (vcallms) or VIF0 does. */
 Vu& Vu0();
+
+/* VU FLOAT (vu_core.h): whether the port carries the relaxed compile, and putting its VU1 programs in place (at
+   start, before any run). */
+bool VuRelaxedProgramsLinked();
+void UseRelaxedVuPrograms();
 
 }  // namespace ps2host
 

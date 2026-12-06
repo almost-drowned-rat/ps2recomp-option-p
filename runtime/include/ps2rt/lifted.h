@@ -179,6 +179,8 @@ void StoreRight(u32 address, u64 value, u32 size);
    Cop2 (below, inline) runs the FMAC operations itself; Cop2Slow every one,
    decoded as it runs. */
 void Cop2Slow(Context& c, u32 word);
+/* PS2RT_COP2_STATS=1: Cop2Slow's operations by kind, said once (vu0.cpp; the host at a run's end). */
+void SayCop2SlowStats();
 /* VU0's 4 KB of data memory as macro mode's vlqi/vsqi/vlqd/vsqd/vilwr/viswr reach it: the host points it at the
    guest's 0x11004000 (devices.cpp); otherwise a buffer of its own, zero at the start - emu.py's (vu0.py's
    Machine.vu0_data), so the verification's two sides start the same. */
@@ -377,6 +379,30 @@ inline void MacroFmac(Context& c, u32 word, FmacForm f) {
    constant, and only there does the decode fold away (a profile-guided build
    left Cop2 out of line - the decode run every time, 2-3% of the EE). What it
    calls is the compiler's to place. */
+/* Macro-mode moves and the like without Cop2Slow (P 2026-12-06, PS2RT_COP2_STATS on God of War II to frame 8400:
+   VMOVE 33.8 M, VFTOI0 18.3 M, VNOP 6.4 M, VABS 6.1 M, VMR32 4.4 M, VWAITQ 3.2 M of its ~85 M slow calls - each
+   paying Cop2Slow's decode and its rounding mode set and set back, none of which they use): the same results,
+   as Cop2Slow's own cases (vu0.cpp). With the word a constant at a lifted call site, the decode folds away. */
+PS2RT_VU_INLINE bool Cop2Quick(Context& c, u32 word) {
+    if ((word & 0x3F) < 0x3C) return false;
+    const u32 index = (word & 3) | ((word >> 4) & 0x7C);
+    const u32 fs = (word >> 11) & 0x1F, ft = (word >> 16) & 0x1F, dest = (word >> 21) & 0xF;
+    if (index == 0x2F || index == 0x3B) return true;               // vnop, vwaitq
+    if (index != 0x30 && index != 0x31 && index != 0x1D && index != 0x14) return false;
+    if (ft == 0) return true;                                       // (VF0 never written)
+    const u32* a = c.vf[fs];
+    u32 v[4];
+    for (int lane = 0; lane < 4; ++lane) {
+        if (index == 0x30) v[lane] = a[lane];                       // vmove
+        else if (index == 0x31) v[lane] = a[(lane + 1) & 3];        // vmr32
+        else if (index == 0x1D) v[lane] = Clean(a[lane]) & ~kSign; // vabs
+        else v[lane] = FloatToInt(Value(a[lane]));                  // vftoi0 (the scale 1.0: exact)
+    }
+    for (int lane = 0; lane < 4; ++lane)
+        if (dest & (8u >> lane)) c.vf[ft][lane] = v[lane];
+    return true;
+}
+
 PS2RT_VU_INLINE void Cop2(Context& c, u32 word) {
 #if PS2RT_VU_SSE
     const FmacForm f = FmacFormOf(word);
@@ -385,6 +411,7 @@ PS2RT_VU_INLINE void Cop2(Context& c, u32 word) {
         return;
     }
 #endif
+    if (Cop2Quick(c, word)) return;
     Cop2Slow(c, word);
 }
 
@@ -498,6 +525,7 @@ PS2RT_VU_INLINE void Cop2NoFlags(Context& c, u32 word) {
         return;
     }
 #endif
+    if (Cop2Quick(c, word)) return;
     Cop2Slow(c, word);
 }
 

@@ -32,7 +32,16 @@
 #define PS2HOST_VU_INLINE inline __attribute__((always_inline))
 #endif
 
+#ifndef PS2_VU_WHATIF_NOPIPE
+#define PS2_VU_WHATIF_NOPIPE 0
+#endif
+
 namespace ps2host {
+
+#if PS2_VU_ENTRY_STATS
+void VuNoteEntry(const void* block, std::uint32_t pairs, std::uint32_t pc, bool quiet,
+                 std::uint64_t state);      // (vu.cpp)
+#endif
 
 /* What the lower instruction of a pair leaves for the end of the pair. */
 struct Vu::Pending {
@@ -134,8 +143,28 @@ struct VuCompiled {
 };
 /* Adds one to those Vu::Run looks for (the generated file does, as it starts). */
 void RegisterVuProgram(const VuCompiled* program);
+/* VU FLOAT (2026-12-05; the maintainer: the PCSX2-like float a player's option, on by default where a game has
+   it): the same generated files compiled a second time with PS2HOST_VU_RELAXED_VARIANT=1 (ps2_add_port, game.json
+   "vu_float_option": true) - VuCoreT<1>'s FMACs in plain IEEE arithmetic, no clamps (vu_math.h's RELAXED), in a
+   namespace of their own. Their VU1 programs are registered here; UseRelaxedVuPrograms (at start, before any run:
+   the setting vu_float, a restart to change it) puts them in place of the exact ones. VU0's stay exact (its
+   programs' results may reach the game's logic). */
+void RegisterVuProgramRelaxed(const VuCompiled* program);
 
-struct VuCore {
+#ifndef PS2HOST_VU_RELAXED_VARIANT
+#define PS2HOST_VU_RELAXED_VARIANT 0
+#endif
+#if PS2HOST_VU_RELAXED_VARIANT
+#define PS2HOST_VU_GENERATED vu_generated_relaxed
+#else
+#define PS2HOST_VU_GENERATED vu_generated
+#endif
+/* The generated code's VuCore: the exact one, or (VU FLOAT's second compile, or the PS2_VU_RELAXED test build) the
+   relaxed. A template, so the two are two types and their inline steps two sets of functions. */
+#define PS2HOST_VU_CORE ps2host::VuCoreT<(PS2HOST_VU_RELAXED_VARIANT || PS2_VU_RELAXED) ? 1 : 0>
+
+template <int Relaxed>
+struct VuCoreT {
     using u32 = Vu::u32;
     using u64 = Vu::u64;
     using Pending = Vu::Pending;    // what the generated code holds a pair's lower writes in
@@ -144,8 +173,39 @@ struct VuCore {
 
     // ------------------------------------------------------------ stalls
     static PS2HOST_VU_INLINE u64& Cycle(Vu& v) { return v.cycle_; }
+    /* A block's start (PS2_VU_ENTRY_STATS, a measurement; nothing otherwise): whether the pipeline is quiet here -
+       every VF/ACC write landed by `cycle`, no Q or P result due later, no flags waiting to land - counted per
+       block for --vu-bench (VuEntryStats, vu.cpp). */
+    static PS2HOST_VU_INLINE void NoteEntry(const Vu& v, u64 cycle, const void* block, u32 pairs, u32 pc) {
+#if PS2_VU_ENTRY_STATS
+        // The entry state: what is still in flight and in how many cycles it lands (a microVU-like block variant
+        // would be compiled for one) - hashed, FNV-1a.
+        u64 state = 1469598103934665603ull;
+        const auto mix = [&state](u64 x) { state = (state ^ x) * 1099511628211ull; };
+        bool quiet = true;
+        if (v.q_busy_ && v.q_ready_ > cycle) quiet = false, mix(0x10000 | (v.q_ready_ - cycle));
+        if (v.p_busy_ && v.p_ready_ > cycle) quiet = false, mix(0x20000 | (v.p_ready_ - cycle));
+        for (u32 i = 0; i < v.flag_count_; ++i) {
+            const auto& f = v.flag_queue_[(v.flag_head_ + i) & 7];
+            if (f.ready > cycle) quiet = false, mix(0x30000 | (u64(i) << 8) | (f.ready - cycle));
+        }
+        for (int r = 0; r < 32; ++r)
+            for (int lane = 0; lane < 4; ++lane)
+                if (v.vf_ready_[r][lane] > cycle) quiet = false, mix((u64(r) << 12) | (u64(lane) << 8) | (v.vf_ready_[r][lane] - cycle));
+        VuNoteEntry(block, pairs, pc, quiet, quiet ? 0 : state);
+#else
+        (void)v, (void)cycle, (void)block, (void)pairs, (void)pc;
+#endif
+    }
+    /* PS2_VU_WHATIF_NOPIPE (a measurement build, host/CMakeLists.txt; WRONG timing and flag timing - an upper bound
+       only): no VF stall waits, no ready cycles stored, flags landed at once instead of queued - what a static
+       pipeline resolved at compile time could save at most (B2, 2026-12-06). */
     static PS2HOST_VU_INLINE void Wait(u64& t, const Vu& v, int reg, int lane) {
+#if PS2_VU_WHATIF_NOPIPE
+        (void)t, (void)v, (void)reg, (void)lane;
+#else
         t = std::max(t, v.vf_ready_[reg][lane]);
+#endif
     }
     static PS2HOST_VU_INLINE void WaitQ(u64& t, const Vu& v) { if (v.q_busy_) t = std::max(t, v.q_ready_); }
     static PS2HOST_VU_INLINE void WaitP(u64& t, const Vu& v) { if (v.p_busy_) t = std::max(t, v.p_ready_); }
@@ -173,6 +233,10 @@ struct VuCore {
        wherever they are read). */
     static PS2HOST_VU_INLINE void IssueAt(u64& cycle, u64 t) { cycle = t; }
     static PS2HOST_VU_INLINE void LandFlags(Vu& v, u64 cycle) {
+#if PS2_VU_WHATIF_NOPIPE
+        (void)v, (void)cycle;
+        return;
+#endif
         while (v.flag_count_ && v.flag_queue_[v.flag_head_].ready <= cycle) {
             const Vu::FlagWrite& f = v.flag_queue_[v.flag_head_];
             if (f.sets_mac) {
@@ -206,6 +270,26 @@ struct VuCore {
         if (it <= 0) return;
         const u32* q = Quad(v, address);
         const u64 ready = cycle + kFmacLatency;
+#if PS2RT_VU_SSE
+        // The register whole, as Finish writes it: fields stored one by one and the register then read whole by
+        // the next operation is a store the processor cannot forward (God of War II's 0x0CD8: LQ.xyz, then ITOF of
+        // the whole VF, every vertex - 8.8 % of VU1's steps, P1 2026-12-05).
+        __m128i* to = reinterpret_cast<__m128i*>(v.regs.vf[it]);
+        const __m128i value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
+        if (dest == 15) {
+            _mm_storeu_si128(to, value);
+#if defined(__AVX2__)
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(v.vf_ready_[it]),
+                                _mm256_set1_epi64x(static_cast<long long>(ready)));
+            return;
+#endif
+        } else {
+            _mm_storeu_si128(to, Blend(LaneMask(dest), value, _mm_loadu_si128(to)));
+        }
+        for (int lane = 0; lane < 4; ++lane)
+            if (dest & (8u >> lane)) v.vf_ready_[it][lane] = ready;
+        return;
+#endif
         for (int lane = 0; lane < 4; ++lane)
             if (dest & (8u >> lane)) {
                 v.regs.vf[it][lane] = q[lane];
@@ -440,6 +524,12 @@ struct VuCore {
     /* Queued as FinishUpper would have at the pair's issue cycle `at`. */
     static PS2HOST_VU_INLINE void QueueFlags(Vu& v, u64 at, u32 mac, u32 status, u32 clip, bool sets_mac,
                                              bool sets_clip) {
+#if PS2_VU_WHATIF_NOPIPE
+        (void)at;
+        if (sets_mac) LandMac(v, mac, status);
+        if (sets_clip) LandClip(v, clip);
+        return;
+#endif
         if (v.flag_count_ == 8) LandFlags(v, at);
         if (v.flag_count_ < 8) {
             Vu::FlagWrite& f = v.flag_queue_[(v.flag_head_ + v.flag_count_++) & 7];
@@ -476,15 +566,15 @@ struct VuCore {
         // registers a run has found clean (testing and keeping that record
         // in memory, operand by operand, cost more than the clamps: 12% of
         // the VU bench). MAX and MINI take their operands as they are.
-        // (PS2_VU_RELAXED, a test: no clamps - vu_math.h's plain IEEE lanes.)
-        constexpr bool kRaw = Op == lifted::kMax_ || Op == lifted::kMini || PS2_VU_RELAXED != 0;
+        // (Relaxed - VU FLOAT's PCSX2-like code: no clamps, vu_math.h's plain IEEE lanes.)
+        constexpr bool kRaw = Op == lifted::kMax_ || Op == lifted::kMini || Relaxed != 0;
         if constexpr ((Known & 1) == 0 && !kRaw) a = lifted::ClampLanes(a);
         if constexpr ((Known & 2) == 0 && !kRaw) b = lifted::ClampLanes(b);
         // ACC as the operands (MADD, MSUB read it): the same.
         __m128i acc = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.vacc));
-        if constexpr ((Known & 4) == 0 && (Op == lifted::kMadd || Op == lifted::kMsub) && PS2_VU_RELAXED == 0)
+        if constexpr ((Known & 4) == 0 && (Op == lifted::kMadd || Op == lifted::kMsub) && Relaxed == 0)
             acc = lifted::ClampLanes(acc);
-        const __m128i result = lifted::LanesSse<Op, Known | 7, true>(a, b, acc);
+        const __m128i result = lifted::LanesSse<Op, Known | 7, true, false, Relaxed>(a, b, acc);
         if constexpr (SetFlags == 1) FlagsOf<Dest>(v, result);
         else if constexpr (SetFlags == 2) StickyFlagsOf<Dest>(v, result);
         else if constexpr (SetFlags == 3) MacFlagsOf<Dest>(v, result);
@@ -534,7 +624,7 @@ struct VuCore {
         const __m128i b = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v.regs.vf[ft])),
                                             _MM_SHUFFLE(3, 1, 0, 2));
         __m128i* acc = reinterpret_cast<__m128i*>(v.regs.vacc);
-        const __m128i product = lifted::LanesSse<lifted::kMul, 0, true>(a, b, _mm_setzero_si128());
+        const __m128i product = lifted::LanesSse<lifted::kMul, 0, true, false, Relaxed>(a, b, _mm_setzero_si128());
         _mm_storeu_si128(acc, Blend(LaneMask(Dest & 14), product, _mm_loadu_si128(acc)));
 #else
         const u32 *a = v.regs.vf[fs], *b = v.regs.vf[ft];
@@ -556,7 +646,7 @@ struct VuCore {
         const __m128i b = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v.regs.vf[ft])),
                                             _MM_SHUFFLE(3, 1, 0, 2));
         const __m128i acc = _mm_loadu_si128(reinterpret_cast<const __m128i*>(v.regs.vacc));
-        const __m128i result = lifted::LanesSse<lifted::kMsub, 0, true>(a, b, acc);
+        const __m128i result = lifted::LanesSse<lifted::kMsub, 0, true, false, Relaxed>(a, b, acc);
         if (fd == 0) {                                  // the flags' alone
             _mm_storeu_si128(reinterpret_cast<__m128i*>(v.discarded_),
                              _mm_and_si128(result, _mm_set_epi32(0, -1, -1, -1)));
@@ -810,9 +900,12 @@ struct VuCore {
 #if !PS2RT_VU_SSE
                     v.regs.vf[pending.vf][lane] = pending.value[lane];
 #endif
+#if !PS2_VU_WHATIF_NOPIPE
                     v.vf_ready_[pending.vf][lane] = ready;
+#endif
                 }
             }
+            (void)ready;
         }
         FinishUpper(v, cycle, written, lanes, set_flags, sets_mac, sets_clip);
         if (pending.q_latency) {
@@ -837,6 +930,12 @@ struct VuCore {
     static PS2HOST_VU_INLINE void FinishUpper(Vu& v, u64 cycle, int written, u32 lanes, bool set_flags,
                                               bool sets_mac, bool sets_clip) {
         const u64 ready = cycle + kFmacLatency;
+#if PS2_VU_WHATIF_NOPIPE
+        (void)ready, (void)written, (void)lanes;
+        if (set_flags && sets_mac) LandMac(v, v.mac_latest_, v.status_latest_);
+        if (set_flags && sets_clip) LandClip(v, v.clip_latest_);
+        return;
+#endif
 #if defined(__AVX2__)
         if (written > 0 && lanes == 15)         // all four in a store
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(v.vf_ready_[written]), _mm256_set1_epi64x(static_cast<long long>(ready)));
@@ -866,6 +965,7 @@ struct VuCore {
        - nothing else writes VI0 (SetVi leaves it out, Mtir copies it). */
     static PS2HOST_VU_INLINE void Next(u64& cycle) { ++cycle; }
 };
+using VuCore = VuCoreT<PS2_VU_RELAXED ? 1 : 0>;
 
 }  // namespace ps2host
 

@@ -1758,6 +1758,7 @@ void HintCore(int slot) {
     // 2026-12-02, "ein Schalter wäre sinnvoll"), read once - the threads take it at their start; PS2HOST_CORE_HINTS
     // (1 or 0) over it for a measurement.
     static const bool on = [] {
+        if (const char* e = std::getenv("PS2HOST_CORE_PIN"); e && *e == '1') return true;   // (platform: pinned)
         if (const char* e = std::getenv("PS2HOST_CORE_HINTS"); e && *e) return *e != '0';
         return SettingOn("core_hints", false);
     }();

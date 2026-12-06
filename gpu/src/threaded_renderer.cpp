@@ -32,9 +32,11 @@ namespace ps2gpu {
 
 namespace {
 std::atomic<RenderThreadStart> g_render_thread_start{nullptr};
+std::atomic<std::uint64_t> g_renderer_busy_ns{0};      // RendererBusyNanoseconds
 }  // namespace
 
 void SetRenderThreadStart(RenderThreadStart start) { g_render_thread_start = start; }
+std::uint64_t RendererBusyNanoseconds() { return g_renderer_busy_ns.load(std::memory_order_relaxed); }
 
 namespace {
 
@@ -179,7 +181,7 @@ public:
     /* Raw primitives (PS2HOST_GPU_RAW): one entry of the open run - kRawEntry in place of a count, then the stride,
        the primitives' number, `convert`, the params and the bytes - made into triangles on the renderer's thread. */
     void RunAddRaw(const void* raw, std::size_t stride, std::size_t primitives, RawConvert convert,
-                   const RawParams& params) override {
+                   const RawParams& params, std::size_t tail = 0) override {
         if (run_at_ == kNoRun) {                    // (no run open - not the bridge's way: each drawn as the last)
             GsVertex v[6];
             const auto* p = static_cast<const std::uint8_t*>(raw);
@@ -187,8 +189,8 @@ public:
                 if (const std::size_t n = convert(p, params, v)) DrawTrianglesAgain(last_, v, n);
             return;
         }
-        const std::size_t bytes = stride * primitives;
-        const std::uint32_t head[3] = {kRawEntry, std::uint32_t(stride), std::uint32_t(primitives)};
+        const std::size_t bytes = stride * primitives + tail;
+        const std::uint32_t head[4] = {kRawEntry, std::uint32_t(stride), std::uint32_t(primitives), std::uint32_t(tail)};
         // (Padded to whole words: the run's next entry stays aligned.)
         const std::size_t padded = (bytes + 3) & ~std::size_t(3);
         std::uint8_t* at = open_.Grow(sizeof head + sizeof convert + sizeof params + padded);
@@ -360,6 +362,7 @@ public:
     }
     bool CanShuffle() const override { return inner_->CanShuffle(); }
     bool CanShuffle16() const override { return inner_->CanShuffle16(); }
+    bool CanShuffle16Depth() const override { return inner_->CanShuffle16Depth(); }
     void ChannelShuffle(const GsShuffle& shuffle) override {
         Op(kChannelShuffle, sizeof shuffle);
         Put(&shuffle, sizeof shuffle);
@@ -376,6 +379,7 @@ public:
         return inner_->ReadClut(entries);
     }
     bool CanPaletteInShader() const override { return inner_->CanPaletteInShader(); }
+    bool DrawsInTwoPasses(const GsDrawState& s) const override { return inner_->DrawsInTwoPasses(s); }
     void ClutVersion(std::uint64_t version, const std::uint32_t* entries) override {
         Op(kClutVersion, 8 + 1024);
         Put(&version, 8);
@@ -416,6 +420,14 @@ public:
         End();
     }
     bool CanConvertDepth() const override { return inner_->CanConvertDepth(); }
+    bool CanPointwiseDepth() const override { return inner_->CanPointwiseDepth(); }
+    void PointwiseDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::uint32_t first_row,
+                        std::uint32_t rows, std::uint32_t ops, std::uint32_t cs) override {
+        const std::uint32_t a[7] = {zbp, width, height, first_row, rows, ops, cs};
+        Op(kPointwiseDepth, sizeof a);
+        Put(a, sizeof a);
+        End();
+    }
     void ConvertDepthToTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t width,
                               std::uint32_t height, std::uint32_t first_row, std::uint32_t rows, std::uint32_t zpsm,
                               std::uint32_t z_width, std::uint32_t z_height, std::uint32_t z_fbw) override {
@@ -517,7 +529,7 @@ private:
         kReleaseTexture, kMemoryWrite, kMemoryPatch, kTargetFromMemory, kDepthFromMemory, kTextureFromMemory,
         kClutFromMemory, kClutRows, kReloadKeepsColour, kTargetRowsFromMemory, kDepthRowsFromMemory,
         kTargetToMemory, kDepthToMemory, kChannelShuffle, kClutVersion, kDisplayThen, kConvertTarget,
-        kConvertDepthToTarget, kConvertTargetToDepth,
+        kConvertDepthToTarget, kConvertTargetToDepth, kPointwiseDepth,
         kDrawRun,       // kDrawSame, of a primitive run (PS2HOST_GPU_RUN_STATS only)
         kDrawMany,      // DrawTrianglesRun: the last state, several primitives
     };
@@ -550,7 +562,14 @@ private:
     // What a chunk holds before it goes to the renderer's thread: a few
     // hundred primitives, so that each hand-over (a lock, a wake) is shared.
     static constexpr std::size_t kChunk = 64 * 1024;
-    static constexpr std::size_t kAhead = 32;           // chunks queued at most
+    // Chunks queued at most. PS2HOST_GPU_QUEUE_AHEAD=<n> (a test, P 2026-12-06): God of War II at 1080/120 waited
+    // here ~1.8 ms of the GS thread's ~9 ms a picture (queue full, in bursts: the renderer's thread ~45 % busy on
+    // average) - a deeper queue to take the bursts, nothing else changed (the same chunks, the same order).
+    static inline const std::size_t kAhead = [] {
+        const char* e = std::getenv("PS2HOST_GPU_QUEUE_AHEAD");
+        const long n = e && *e ? std::strtol(e, nullptr, 10) : 0;
+        return n >= 4 && n <= 4096 ? std::size_t(n) : std::size_t(32);
+    }();
 
     // A record: its operation and its payload's size, then the payload.
     // An open run's head completed: its size and count (RunBegin).
@@ -634,8 +653,10 @@ private:
             hold.unlock();
             const auto from = std::chrono::steady_clock::now();
             Play(chunk);
-            played_ns_.fetch_add(std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
+            const std::uint64_t played = std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - from).count());
+            played_ns_.fetch_add(played, std::memory_order_relaxed);
+            g_renderer_busy_ns.fetch_add(played, std::memory_order_relaxed);
             chunk.clear();
             hold.lock();
             spare_.push_back(std::move(chunk));
@@ -723,12 +744,14 @@ private:
                         if (count == kRawEntry) {           // (RunAddRaw's: raw primitives, made here)
                             const std::uint32_t stride = Take<std::uint32_t>(at);
                             const std::uint32_t primitives = Take<std::uint32_t>(at);
+                            const std::uint32_t tail = Take<std::uint32_t>(at);
                             const RawConvert convert = Take<RawConvert>(at);
                             const RawParams params = Take<RawParams>(at);
                             GsVertex v[6];
                             for (std::uint32_t k = 0; k < primitives; ++k, at += stride)
                                 if (const std::size_t made = convert(at, params, v)) r.DrawTriangles(played_, v, made);
-                            at += (std::size_t(stride) * primitives) % 4 ? 4 - (std::size_t(stride) * primitives) % 4 : 0;
+                            const std::size_t bytes = std::size_t(stride) * primitives + tail;
+                            at += tail + (bytes % 4 ? 4 - bytes % 4 : 0);
                             continue;
                         }
                         if (reinterpret_cast<std::uintptr_t>(at) % alignof(GsVertex) == 0) {
@@ -871,6 +894,12 @@ private:
                     std::uint32_t a[9];
                     std::memcpy(a, at, sizeof a);
                     r.ConvertTargetToDepth(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+                    break;
+                }
+                case kPointwiseDepth: {
+                    std::uint32_t a[7];
+                    std::memcpy(a, at, sizeof a);
+                    r.PointwiseDepth(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
                     break;
                 }
                 case kTargetToMemory: {

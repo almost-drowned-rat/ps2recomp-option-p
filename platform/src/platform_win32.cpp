@@ -160,6 +160,7 @@ bool PreferPhysicalCore(int slot) {
     auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data());
     if (!GetLogicalProcessorInformationEx(RelationProcessorCore, info, &bytes)) return false;
     std::vector<BYTE> firsts;
+    std::vector<DWORD_PTR> cores;               // each physical core's logical ones (the process may use)
     for (DWORD at = 0; at < bytes;) {
         auto* entry = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + at);
         if (entry->Relationship == RelationProcessorCore && entry->Processor.GroupCount >= 1 &&
@@ -169,14 +170,23 @@ bool PreferPhysicalCore(int slot) {
                 BYTE first = 0;
                 while (!((usable >> first) & 1)) ++first;
                 firsts.push_back(first);
+                cores.push_back(usable);
             }
         }
         at += entry->Size;
     }
     if (firsts.empty()) return false;
+    const std::size_t core = std::size_t(slot) % firsts.size();
+    // PS2HOST_CORE_PIN=1 (a measurement, 2026-12-05): the thread held to that physical core (both its logical ones)
+    // - no other heavy thread on its SMT sibling - not just hinted there.
+    static const bool pin = [] {
+        const char* e = std::getenv("PS2HOST_CORE_PIN");
+        return e && *e == '1';
+    }();
+    if (pin) SetThreadAffinityMask(GetCurrentThread(), cores[core]);
     PROCESSOR_NUMBER ideal{};
     ideal.Group = 0;
-    ideal.Number = firsts[std::size_t(slot) % firsts.size()];
+    ideal.Number = firsts[core];
     return SetThreadIdealProcessorEx(GetCurrentThread(), &ideal, nullptr) != 0;
 }
 

@@ -30,6 +30,7 @@ struct State {
     // they differ (ZOE 2026-11-20 issue 4).
     std::vector<std::pair<std::string, std::string>> restart_seen;
     bool restart_taken = false;
+    std::vector<std::pair<std::string, std::function<std::string()>>> restart_keys;    // AddRestartKey
 };
 
 State& S() {
@@ -74,7 +75,16 @@ std::vector<std::pair<std::string, std::string>> RestartLines() {
     // The port's own start-only lines (God of War II's FRAME RATE: its logic rate written once, as the game starts).
     for (const PortLine& p : S().port_lines)
         if (p.restart) out.push_back({p.label, p.get ? p.get() : ""});
+    // Start-only values set outside these pages (God of War II's LANGUAGE, a row of the game's own OPTIONS).
+    for (const auto& [name, get] : S().restart_keys) out.push_back({name, get ? get() : ""});
     return out;
+}
+
+void TakeBaseline() {
+    State& st = S();
+    if (st.restart_taken) return;
+    st.restart_seen = RestartLines();
+    st.restart_taken = true;
 }
 
 void Back() {
@@ -220,12 +230,26 @@ std::vector<Line> Lines(int page) {
     return lines;
 }
 
+void AddRestartKey(const std::string& name, std::function<std::string()> get) {
+    State& st = S();
+    // Added after the baseline: its value now is its baseline (the keys come last in RestartLines, as here).
+    if (st.restart_taken) st.restart_seen.push_back({name, get ? get() : ""});
+    st.restart_keys.push_back({name, std::move(get)});
+}
+void NoteRestartBaseline() { TakeBaseline(); }
+bool RestartNeeded() {
+    TakeBaseline();
+    return RestartLines() != S().restart_seen;
+}
+bool OpenRestartIfNeeded() {
+    if (!RestartNeeded()) return false;
+    Open(kRestart, 1);
+    return true;
+}
+
 void Open(int page, int row) {
     State& st = S();
-    if (!st.restart_taken) {
-        st.restart_seen = RestartLines();
-        st.restart_taken = true;
-    }
+    TakeBaseline();
     st.page = page;
     st.row = row;
     st.ready = g_now() + kRepeatNs;

@@ -12,6 +12,8 @@
 #ifdef SHADER_BLEND
 #define SINGLE_OUTPUT
 layout(set = 2, binding = 0) uniform sampler2D destination;
+// SOFT DATE's count of passing taps a pixel (softdate.comp), where its radius reads 255; else the copy's words.
+layout(set = 2, binding = 1) uniform usampler2D destination_count;
 #endif
 #include "scale.glsl"
 
@@ -319,6 +321,10 @@ int g_taps = 1;
 vec2 g_hw_dx = vec2(0.0), g_hw_dy = vec2(0.0);
 bool HardwareFiltered() { return ((p.blend_ops >> 17) & 1u) != 0u; }
 vec4 HardwareSample(vec2 uv) {
+    // blend_ops bit 23 (no anisotropic filter): one level, one filter either way - the footprint decides nothing,
+    // level 0 sampled as such (the same texels and weights; textureGrad cost more per pixel).
+    if (((p.blend_ops >> 23) & 1u) != 0u)
+        return floor(textureLod(texture_image, uv / vec2(ImageSize()), 0.0) * 255.0 + 0.5);
     return floor(textureGrad(texture_image, uv / vec2(ImageSize()), g_hw_dx, g_hw_dy) * 255.0 + 0.5);
 }
 vec4 AnisoSample(vec2 uv, int n, bool linear) {
@@ -356,6 +362,20 @@ vec4 Sample(vec2 uv) {
     return floor(c0 + (c1 - c0) * f + 0.5);
 }
 
+// TEST's alpha test (ATST, AREF) on the pixel's alpha.
+bool AlphaPasses(uint a) {
+    switch (p.atst) {
+        case 0u: return false;
+        case 2u: return a < p.aref;
+        case 3u: return a <= p.aref;
+        case 4u: return a == p.aref;
+        case 5u: return a >= p.aref;
+        case 6u: return a > p.aref;
+        case 7u: return a != p.aref;
+        default: return true;
+    }
+}
+
 #ifdef SINGLE_OUTPUT
 layout(location = 0) out vec4 colour;
 #else
@@ -365,6 +385,15 @@ layout(location = 0, index = 1) out vec4 factor;
 
 void main() {
     vec4 v = round(shade * 255.0);
+    // blend_ops bit 22: PS2HOST_GPU_WHATIF=flat (diagnosis only - WRONG pictures): the vertex colour and nothing
+    // else - the draws' cost without the shader's own work (blending, depth and the passes as they are).
+    if (((p.blend_ops >> 22) & 1u) != 0u) {
+        colour = v / 255.0;
+#ifndef SINGLE_OUTPUT
+        factor = vec4(v.a / 128.0);
+#endif
+        return;
+    }
     vec4 c = v;
     if (Has(kTextured) && p.textured != 0u) {
         vec2 uv = coordinate.xy / coordinate.z * vec2(TextureSize());
@@ -382,16 +411,23 @@ void main() {
             const vec2 per = abs(vec2(dFdx(gs_at.x), dFdy(gs_at.y)));  // GS pixels an image pixel
             const uvec2 q = max(uvec2(round(1024.0 / max(per, vec2(1e-3)))), uvec2(1024u));
             const vec2 k = vec2(q) / 1024.0;
-            const uvec2 pixel = uvec2(gl_FragCoord.xy);
-            vec2 into = (vec2(pixel) + 0.5) / k - 0.5 - vec2(ScaleBack(pixel, q));
-            into = mix(vec2(0.0), into, greaterThan(q, uvec2(1024u)));    // an axis at 1x: on the sample
             const vec2 step_x = dFdx(uv) * k.x, step_y = dFdy(uv) * k.y;  // texels a GS pixel
-            g_to_sample = into.x * step_x + into.y * step_y;
             const bool copy = all(lessThan(abs(step_x - vec2(1.0, 0.0)), vec2(1.0 / 64.0))) &&
                               all(lessThan(abs(step_y - vec2(0.0, 1.0)), vec2(1.0 / 64.0)));
-            if (!Fine()) {
-                if (copy && ((p.blend_ops >> 20) & 1u) == 0u) uv -= g_to_sample;   // bit 20: PS2HOST_GPU_NO_COPY_SNAP
-                g_to_sample = vec2(0.0);
+            // Where the pixel lies in its GS pixel (ScaleBack's divisions) only where it is used: a target read
+            // finely (Fine), or a copy sprite (bit 20: PS2HOST_GPU_NO_COPY_SNAP). Every other textured draw on an
+            // upscaled target discarded it - and paid ~2.8 ms a frame for it (God of War II at 5x, P1's nosnap
+            // what-if on a9d0468). The same values where it is used.
+            const bool copy_snap = copy && ((p.blend_ops >> 20) & 1u) == 0u;
+            if (Fine() || copy_snap) {
+                const uvec2 pixel = uvec2(gl_FragCoord.xy);
+                vec2 into = (vec2(pixel) + 0.5) / k - 0.5 - vec2(ScaleBack(pixel, q));
+                into = mix(vec2(0.0), into, greaterThan(q, uvec2(1024u)));    // an axis at 1x: on the sample
+                g_to_sample = into.x * step_x + into.y * step_y;
+                if (!Fine()) {
+                    uv -= g_to_sample;
+                    g_to_sample = vec2(0.0);
+                }
             }
         }
         // TEXTURE FILTERING FAST's footprint (HardwareSample), from the coordinates before any clamp below.
@@ -434,6 +470,18 @@ void main() {
         } else {
             t = Sample(uv);
         }
+        // blend_ops bits 26-27: PS2HOST_GPU_WHATIF_TEXSTEPS=1 / 2 / 3 (diagnosis only - WRONG pictures): a textured
+        // draw's shading stopped after the sample (1), the texture function (2) or fog (3) - where the ~2.45 ms of
+        // textured shading at 5x goes (P1's blanktex split, 12-04).
+        // (Not with SOFT DATE: bit 18, its radius in bits 24-31.)
+        const uint steps = ((p.blend_ops >> 18) & 1u) == 0u ? (p.blend_ops >> 26) & 3u : 0u;
+        if (steps == 1u) {
+            colour = t / 255.0;
+#ifndef SINGLE_OUTPUT
+            factor = vec4(t.a / 128.0);
+#endif
+            return;
+        }
         vec3 product = floor(t.rgb * v.rgb / 128.0);
         if (p.tfx == 0u) {
             c.rgb = product;
@@ -450,6 +498,15 @@ void main() {
         }
         c = min(c, vec4(255.0));
     }
+    // (WHATIF_TEXSTEPS 2: after the texture function. Not with SOFT DATE: bit 18, its radius in bits 24-31.)
+    const uint whatif_steps = ((p.blend_ops >> 18) & 1u) == 0u ? (p.blend_ops >> 26) & 3u : 0u;
+    if (whatif_steps == 2u) {
+        colour = c / 255.0;
+#ifndef SINGLE_OUTPUT
+        factor = vec4(c.a / 128.0);
+#endif
+        return;
+    }
 
     if (Has(kFog) && p.fge != 0u) {
         // Towards FOGCOL as F falls, colour only.
@@ -457,22 +514,23 @@ void main() {
         vec3 fc = vec3(float(p.fogcol & 0xFFu), float((p.fogcol >> 8) & 0xFFu), float((p.fogcol >> 16) & 0xFFu));
         c.rgb = floor((f * c.rgb + (255.0 - f) * fc) / 256.0);
     }
+    if (whatif_steps == 3u) {                               // (3: after fog)
+        colour = c / 255.0;
+#ifndef SINGLE_OUTPUT
+        factor = vec4(c.a / 128.0);
+#endif
+        return;
+    }
 
     // (Without kAlphaTest: the test ALWAYS, and no pass of failing pixels -
     // nothing discarded, as the GPU likes it: depth tested before shading.)
+    // afail 4 (gs_renderer.cpp's RgbOnlyOnePass, AFAIL RGB_ONLY without depth written): nothing discarded - the
+    // test's result the second output's alpha, by which the pipeline blends the alpha channel (As where it passes,
+    // the target's where it fails). Outside kAlphaTest: such a pipeline has no discard at all.
+    float alpha_by_pass = 1.0;
+    if (p.afail == 4u) alpha_by_pass = AlphaPasses(uint(c.a)) ? 1.0 : 0.0;
     if (Has(kAlphaTest)) {
-        uint a = uint(c.a);
-        bool pass = true;
-        switch (p.atst) {
-            case 0u: pass = false; break;
-            case 2u: pass = a < p.aref; break;
-            case 3u: pass = a <= p.aref; break;
-            case 4u: pass = a == p.aref; break;
-            case 5u: pass = a >= p.aref; break;
-            case 6u: pass = a > p.aref; break;
-            case 7u: pass = a != p.aref; break;
-            default: break;
-        }
+        const bool pass = AlphaPasses(uint(c.a));
         // The renderer draws AFAIL as passes: 0 keeps the passing pixels, 1 the
         // failing ones (with only what AFAIL writes), 2 all of them.
         if (p.afail == 0u && !pass) discard;
@@ -501,7 +559,11 @@ void main() {
         const float radius = float(p.blend_ops >> 24);
         float passed = (dst.a >= 128.0) == datm ? 1.0 : 0.0;
         float taps = 1.0;
-        if (radius > 0.0) {             // (0: the pixel's own bit alone - the GS's test)
+        if (radius == 255.0) {
+            // (255: the count over the taps made for the batch - softdate.comp, gs_renderer.cpp's SoftDateMask.)
+            passed = float(texelFetch(destination_count, ivec2(gl_FragCoord.xy), 0).r);
+            taps = 17.0;
+        } else if (radius > 0.0) {      // (0: the pixel's own bit alone - the GS's test)
             const ivec2 limit = textureSize(destination, 0) - 1;
             const ivec2 centre = ivec2(gl_FragCoord.xy);
             for (int k = 1; k <= 16; ++k) {
@@ -530,5 +592,6 @@ void main() {
 #ifndef SINGLE_OUTPUT
     float k = p.fix_factor != 0u ? float(p.fix) : c.a;
     factor = vec4(k / 128.0);
+    if (p.afail == 4u) factor.a = alpha_by_pass;    // (the colour's C then from factor.rgb: SRC1_COLOR)
 #endif
 }

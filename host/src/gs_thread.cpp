@@ -38,6 +38,7 @@
 #include "ps2host/timeline.h"
 #include "ps2host/profile.h"
 #include "ps2host/run.h"
+#include "ps2host/vif1_split.h"
 #include "ps2rt/fp_mode.h"          // (ps2rt::Ticks: Gs::stats)
 
 namespace ps2host {
@@ -49,23 +50,149 @@ namespace {
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 
-constexpr u32 kRing = 1u << 22;                 // words (16 MB)
-// What wakes the GS thread at once: this much waiting (16 KB), or a frame's
+// Words (16 MB). PS2HOST_GS_RING_KB=<power of two, 1024-16384> (a test, P 2026-12-06): a smaller ring, its lines
+// likelier still in the L3 cache when the copy into it (GsWords' memmove, ~5.5 % of God of War II's stage 2) and
+// the GS thread's reading come round to them. kRingMask: the index (a power of two).
+const u32 kRing = [] {
+    const char* e = std::getenv("PS2HOST_GS_RING_KB");
+    const unsigned long kb = e && *e ? std::strtoul(e, nullptr, 10) : 0;
+    if (kb >= 256 && kb <= 16384 && (kb & (kb - 1)) == 0) return u32(kb * 256);
+    // 1 MB by default since 2026-12-06 (was 16): P1's fixed-work gate, God of War II to 8400 - stage 2 -2.5 % busy
+    // (512 KB the same, 256 KB worse, the stage-2 ring's size no matter); real time at 1080/120 114.4 -> 117.8
+    // pictures a second, at the 120 cap in 5 of 9 seconds, the GS thread 59-81 % busy against 79-101 %.
+    return 1u << 18;
+}();
+const u32 kRingMask = kRing - 1;
+// What wakes the GS thread at once: this much waiting (256 KB), or a frame's
 // end, a privileged register, the producer waiting for it. Less waits for
 // its next look (kLookMs): woken for every few packets, it slept and woke
 // 10,000-13,000 times a second - 30% of a core in waits through gameplay.
-constexpr u32 kWakeWords = 4096;
+// 65536 words since 2026-12-05 (was 4096): God of War II at 1080p/120, its GS thread idle ~40 %, woke for every
+// 16 KB - the wakes 2.6 % of VIF1's stage 2 (the wall), and 81.6 against 76.2 pictures a second with 65536 (P1's
+// interleaved legs on 20ddbef; 16384: 78.9).
+// PS2HOST_GS_WAKE_WORDS: another threshold.
+const u32 kWakeWords = [] {
+    const char* e = std::getenv("PS2HOST_GS_WAKE_WORDS");
+    const u32 words = e ? u32(std::strtoul(e, nullptr, 10)) : 65536u;
+    return std::min(words, kRing / 4);      // (a small ring: woken before it is full)
+}();
 constexpr int kLookMs = 1;
-constexpr u32 kMaxRun = kRing / 8;              // the longest run of words one entry carries
+const u32 kMaxRun = kRing / 8;              // the longest run of words one entry carries
 enum : u32 { kQword = 1, kWord = 2, kWords = 3, kPrivileged = 4, kWrap = 5, kFrame = 6 };
 
 std::atomic<u64> g_gs_busy_us{0};       // the GS thread at work, not waiting for more (--frame-times)
 // ...of it in the frame handler (the GPU bridge's frame end: its picture presented, paced - waits counted as work;
 // PS2HOST_GS_STATS, 2026-12-03).
 std::atomic<u64> g_gs_frame_us{0};
+std::atomic<u64> g_gs_ee_wait_ns{0};    // the EE's waits for the GS thread to catch up (Sync, a full ring), ns
+std::atomic<u64> g_gs_vif1_wait_ns{0};  // VIF1's (stage 2's) the same
 
 // GsFrame's work, on the GS thread at the frame's place in the stream.
 std::function<void(u64)> g_frame_handler;
+
+// Early GS events (SetGsEarlyEvents): SIGNAL / FINISH / LABEL raised as the producer (VIF1's worker) hands
+// their A+D write to the GS thread's ring - in stream order, everything before them already queued - not when
+// the GS thread reaches them. As PCSX2's MTVU (Gif_HandlerAD_MTVU: raised on the VU thread as the XGKICK passes
+// the write; MTGS's drawing never waited for). God of War II kicks a picture and sleeps until its handler sees
+// FINISH: the worker sat empty ~1.3 ms a wait while the GS thread finished the picture's tail (P1 timeline
+// 2026-12-04). A light GIF-tag walk per path: only PACKED tags with an A+D descriptor are looked into.
+std::function<void(u32, u64)> g_early_event;
+
+struct ScanPath {
+    u32 pending[4];
+    u32 pending_count = 0;
+    u32 loops = 0, format = 0, nregs = 0, reg = 0;
+    u64 tag_high = 0;
+    bool ad = false;                    // the tag's descriptors hold an A+D (0xE)
+};
+ScanPath g_scan[4];
+
+void ScanQword(int path, u64 low, u64 high) {
+    ScanPath& p = g_scan[path & 3];
+    if (!p.loops) {
+        p.loops = u32(low & 0x7FFF);
+        p.format = u32(low >> 58) & 3;
+        p.nregs = u32(low >> 60) & 15;
+        if (!p.nregs) p.nregs = 16;
+        p.reg = 0;
+        p.tag_high = high;
+        p.ad = false;
+        if (p.format == 0)
+            for (u32 r = 0; r < p.nregs; ++r)
+                if ((u32(high >> (4 * r)) & 15) == 0xE) p.ad = true;
+        return;
+    }
+    if (p.format == 0) {
+        if (p.ad && (u32(p.tag_high >> (4 * p.reg)) & 15) == 0xE) {
+            const u32 address = u32(high & 0xFF);
+            if (address >= 0x60 && address <= 0x62) g_early_event(address, low);
+        }
+        if (++p.reg == p.nregs) { p.reg = 0; --p.loops; }
+    } else if (p.format == 1) {
+        for (int half = 0; half < 2 && p.loops; ++half)
+            if (++p.reg == p.nregs) { p.reg = 0; --p.loops; }
+    } else {
+        --p.loops;
+    }
+}
+
+void ScanWords(int path, const u32* words, u32 count) {
+    ScanPath& p = g_scan[path & 3];
+    for (u32 i = 0; i < count;) {
+        if (p.pending_count == 0 && count - i >= 4) {
+            // Whole loops skipped at once: IMAGE, and PACKED / REGLIST without an A+D.
+            if (p.loops && (p.format >= 2 || (p.format == 0 && !p.ad))) {
+                const u32 per_loop = p.format >= 2 ? 1 : p.nregs;
+                const u32 left = p.format >= 2 ? p.loops : (p.loops - 1) * p.nregs + (p.nregs - p.reg);
+                const u32 qwords = std::min(left, (count - i) / 4);
+                u32 done = qwords;
+                if (p.format >= 2) {
+                    p.loops -= done;
+                } else {
+                    const u32 to_loop_end = p.nregs - p.reg;
+                    if (done < to_loop_end) {
+                        p.reg += done;
+                    } else {
+                        done -= to_loop_end;
+                        --p.loops;
+                        p.loops -= done / per_loop;
+                        p.reg = done % per_loop;
+                    }
+                }
+                i += 4 * qwords;
+                continue;
+            }
+            // PACKED with an A+D among the descriptors: qword by qword to the tag's end, only an A+D slot's address
+            // looked at - not ScanQword's two 64-bit halves made up and its format tested each time (ScanWords +
+            // ScanQword ~3 % of God of War II's stage 2, P1's sample on 7996c63, P 2026-12-06).
+            // PS2HOST_GS_SCAN_LOOP=0: through ScanQword, as before (the fixed-work gate's A/B in one exe).
+            static const bool scan_loop = [] {
+                const char* e = std::getenv("PS2HOST_GS_SCAN_LOOP");
+                return !(e && *e == '0');
+            }();
+            if (scan_loop && p.loops && p.format == 0) {
+                while (p.loops && count - i >= 4) {
+                    if ((u32(p.tag_high >> (4 * p.reg)) & 15) == 0xE) {
+                        const u32 address = words[i + 2] & 0xFF;
+                        if (address >= 0x60 && address <= 0x62)
+                            g_early_event(address, u64(words[i]) | u64(words[i + 1]) << 32);
+                    }
+                    if (++p.reg == p.nregs) { p.reg = 0; --p.loops; }
+                    i += 4;
+                }
+                continue;
+            }
+            ScanQword(path, u64(words[i]) | u64(words[i + 1]) << 32, u64(words[i + 2]) | u64(words[i + 3]) << 32);
+            i += 4;
+            continue;
+        }
+        p.pending[p.pending_count++] = words[i++];
+        if (p.pending_count == 4) {
+            p.pending_count = 0;
+            ScanQword(path, u64(p.pending[0]) | u64(p.pending[1]) << 32, u64(p.pending[2]) | u64(p.pending[3]) << 32);
+        }
+    }
+}
 
 // When the EE ended each of the last frames (GsFrame), by frame number.
 std::atomic<u64> g_frame_ended[256];
@@ -169,14 +296,14 @@ struct Feed {
     u32* Reserve(u32 words) {
         Rethrow();
         u64 at = head.load(std::memory_order_relaxed);
-        if (at % kRing + words > kRing) {       // no room before the end: wrap
-            WaitFor(kRing - at % kRing);
-            ring[at % kRing] = Header(kWrap, 0, 0);
-            at += kRing - at % kRing;
+        if ((at & kRingMask) + words > kRing) {       // no room before the end: wrap
+            WaitFor(kRing - u32(at & kRingMask));
+            ring[at & kRingMask] = Header(kWrap, 0, 0);
+            at += kRing - (at & kRingMask);
             head.store(at, std::memory_order_release);
         }
         WaitFor(words);
-        return &ring[at % kRing];
+        return &ring[at & kRingMask];
     }
 
     void WaitFor(u32 words) {
@@ -184,10 +311,19 @@ struct Feed {
         if (at + words - tail.load(std::memory_order_acquire) <= kRing) return;
         Wake();
         Timed timed(Section::GsWait);
+        const auto began = std::chrono::steady_clock::now();
         while (at + words - tail.load(std::memory_order_acquire) > kRing) {
             Rethrow();
             std::this_thread::yield();
         }
+        NoteWait(began);
+    }
+    // A wait for the GS thread, by whose: the EE's (its busy line) or VIF1's stage 2 (its busy time holds it - the
+    // ring full or a sync: GS-bound, not VU1-bound; P1's 16:9 baseline 2026-12-06, stage 2 at 94-101 %, GS 61-91 %).
+    static void NoteWait(std::chrono::steady_clock::time_point began) {
+        const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                                                began).count());
+        (OnVif1Worker() ? g_gs_vif1_wait_ns : g_gs_ee_wait_ns).fetch_add(ns, std::memory_order_relaxed);
     }
 
     void Publish(u32 words, bool now = false) {
@@ -198,7 +334,11 @@ struct Feed {
 
     void Wake() {
         if (!sleeping.load()) return;
-        std::lock_guard<std::mutex> lock(mutex);
+        // The mutex taken and let go before the notify, not held over it: sleeping is set under it, so once we
+        // have had it the GS thread is in its wait (or out of it again), and the notify finds it - but woken under
+        // our lock it ran into the mutex at once and our unlock had to wake it a second time (VIF1 worker: 2.2 %
+        // _Mtx_unlock in GsWords from VU1's XGKICKs, P1's 137-us sample, 2026-12-05).
+        { std::lock_guard<std::mutex> lock(mutex); }
         wake.notify_one();
     }
 
@@ -219,6 +359,7 @@ struct Feed {
         const u64 req = keeps_back ? sync_req.fetch_add(1, std::memory_order_acq_rel) + 1 : 0;
         Wake();
         Timed timed(Section::GsWait);
+        const auto began = std::chrono::steady_clock::now();
         for (int spins = 0; tail.load(std::memory_order_acquire) < target ||
                             (keeps_back && sync_done.load(std::memory_order_acquire) < req);
              ++spins) {
@@ -226,6 +367,7 @@ struct Feed {
             if (spins < 4096) Pause();
             else std::this_thread::yield();
         }
+        NoteWait(began);
         Rethrow();
     }
 
@@ -245,7 +387,12 @@ struct Feed {
                     const char* n = std::getenv("PS2HOST_GS_SPIN");
                     return n ? std::atoi(n) : 16;
                 }();
+                // (A SyncGs ends the spin too: one waiting out the whole spin made PS2HOST_GS_SPIN=2000000 crawl,
+                //  P1 2026-12-05.)
                 for (int spins = 0; spins < kSpins && t == h; ++spins) {
+                    if (sync_req.load(std::memory_order_acquire) != sync_done.load(std::memory_order_relaxed) ||
+                        stop.load(std::memory_order_relaxed))
+                        break;
                     Pause();
                     h = head.load(std::memory_order_acquire);
                 }
@@ -280,7 +427,7 @@ struct Feed {
                     ~RingTicks() { if (g.stats) g.stats_ring_ticks += ps2rt::Ticks() - from; }
                 } ring_ticks{g, ring_from};
                 while (t < h) {
-                    const u32 at = u32(t % kRing);
+                    const u32 at = u32(t & kRingMask);
                     const u32* e = &ring[at];
                     const u32 type = e[0] >> 28, count = e[0] & 0xFFFFFF;
                     const int path = int((e[0] >> 24) & 0xF);
@@ -364,6 +511,8 @@ void StartGsThread() {
 }
 
 bool GsThreadRunning() { return g_feed != nullptr; }
+u64 GsEeWaitNanoseconds() { return g_gs_ee_wait_ns.load(std::memory_order_relaxed); }
+u64 GsVif1WaitNanoseconds() { return g_gs_vif1_wait_ns.load(std::memory_order_relaxed); }
 void GsKeepsBack(bool on) { g_gs_keeps_back.store(on, std::memory_order_relaxed); }
 
 void GsDrain() {
@@ -400,6 +549,7 @@ void SyncGs() {
 void GsQword(int path, u64 low, u64 high) {
     if (!g_feed) return gs::TheGs().Qword(path, low, high);
     Producing producing;
+    if (g_early_event) ScanQword(path, low, high);
     u32* e = g_feed->Reserve(5);
     e[0] = Header(kQword, path, 0);
     e[1] = u32(low);
@@ -412,6 +562,7 @@ void GsQword(int path, u64 low, u64 high) {
 void GsWord(int path, u32 word) {
     if (!g_feed) return gs::TheGs().Word(path, word);
     Producing producing;
+    if (g_early_event) ScanWords(path, &word, 1);
     u32* e = g_feed->Reserve(2);
     e[0] = Header(kWord, path, 0);
     e[1] = word;
@@ -421,6 +572,7 @@ void GsWord(int path, u32 word) {
 void GsWords(int path, const u32* words, u32 count, u32 from) {
     if (!g_feed) return gs::TheGs().Words(path, words, count, from);
     Producing producing;
+    if (g_early_event) ScanWords(path, words, count);
     while (count) {
         const u32 run = count < kMaxRun ? count : kMaxRun;
         u32* e = g_feed->Reserve(2 + run);
@@ -432,9 +584,20 @@ void GsWords(int path, const u32* words, u32 count, u32 from) {
         count -= run;
         if (from != gs::Gs::kNoSource) from += 4 * run;
     }
+    // The feed's next 4 KB toward this core for writing (PS2HOST_VIF1_PREFETCH bit 2): the GS thread read them
+    // last, the next copy's stores would each wait for the line.
+#if defined(__clang__) || defined(__GNUC__)
+    if (Vif1Prefetch() & 2) {
+        const u64 at = g_feed->head.load(std::memory_order_relaxed);
+        for (u64 w = at; w < at + 1024; w += 16) __builtin_prefetch(&g_feed->ring[w & kRingMask], 1, 2);
+    }
+#endif
 }
 
 void SetGsFrameHandler(std::function<void(u64)> handler) { g_frame_handler = std::move(handler); }
+
+void SetGsEarlyEvents(std::function<void(u32, u64)> raise) { g_early_event = std::move(raise); }
+bool GsEarlyEvents() { return bool(g_early_event); }
 
 
 u64 FrameEndedNs(u64 frame) { return g_frame_ended[frame & 255].load(std::memory_order_relaxed); }
@@ -510,7 +673,7 @@ bool GsFrame(u64 frame) {
 
 void GsPrivileged(u32 address, u64 value) {
     if (Vif1Async() && !OnVif1Worker()) {
-        Vif1Run([address, value] { GsPrivileged(address, value); });
+        Vif1Run([address, value] { Vif1Forward([address, value] { GsPrivileged(address, value); }); });
         return;
     }
     if (!g_feed) return gs::TheGs().SetPrivileged(address, value);

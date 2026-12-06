@@ -258,7 +258,10 @@ struct GsShuffle {
     /* The texture's kind (2026-12-02, God of War II's comb): 0 a depth buffer's Z16 view (zbp, zwidth, zheight,
        above); 1 a 32-bit colour image's 16-bit view (CT16 / CT16S at TBP); 2 a 16-bit colour image itself. 1 and 2
        name the image as it was made: IMG_FBP, IMG_FBW, IMG_PSM (CT32, or its 16-bit PSM), its size in GS pixels -
-       and take the same internal resolution as the destination. */
+       and take the same internal resolution as the destination. 3 (CanShuffle16Depth): a depth buffer's memory read
+       as kind 1 reads the CT24 / CT32 view at its base would (each word converted from the depth as that view would
+       be; a Z24 word's top byte memory's) - IMG_* the depth buffer (IMG_PSM its Z format), ZBP, ZWIDTH, ZHEIGHT its
+       image. */
     std::uint32_t src_kind = 0;
     std::uint32_t img_fbp = 0, img_fbw = 1, img_psm = 0, img_width = 0, img_height = 0;
     /* The destination a 16-bit colour image itself (FBP, FBW, VIEW_PSM; its pixels the view's), not a 32-bit
@@ -345,18 +348,27 @@ public:
        draw each with DrawTrianglesAgain), then RunAdd each primitive's vertices, RunEnd when done - the same as a
        DrawTrianglesRun of them, the vertices copied once. Anything else drawn or done ends an open run first. */
     virtual bool RunBegin(const GsDrawState& state) { (void)state; return false; }
+    /* Whether the state's alpha test is drawn in two passes (AFAIL FB_ONLY/ZB_ONLY with depth written, RGB_ONLY but
+       where the renderer draws it in one: the Vulkan renderer's RgbOnlyOnePass) - the bridge's run statistics. */
+    virtual bool DrawsInTwoPasses(const GsDrawState& s) const {
+        const bool depth_written = s.depth && s.depth_write;
+        return s.alpha_test && s.atst != 1 && (((s.afail == 1 || s.afail == 2) && depth_written) || s.afail == 3);
+    }
     virtual void RunAdd(const GsVertex* vertices, std::size_t count) { (void)vertices, (void)count; }
     virtual void RunEnd() {}
     /* Raw primitives into the open run (the bridge's PS2HOST_GPU_RAW, gow2 docs/gs_raw_vertex_design_2026-12-03.md):
        `primitives` of `stride` bytes each from `raw`, in order, each made into triangles by `convert` (at most 6
        vertices; 0: none) where it is drawn - on a renderer's own thread when it has one, so the caller's thread
-       does no vertex work - then drawn as RunAdd would. `params` is the caller's, copied with the bytes. */
+       does no vertex work - then drawn as RunAdd would. `params` is the caller's, copied with the bytes. `tail`:
+       bytes past stride * primitives the last primitive reads too (a strip's: its primitives overlap, the stride
+       a vertex). */
     struct RawParams {
         std::uint64_t words[4];
     };
     using RawConvert = std::size_t (*)(const void* primitive, const RawParams& params, GsVertex* out);
     virtual void RunAddRaw(const void* raw, std::size_t stride, std::size_t primitives, RawConvert convert,
-                           const RawParams& params) {
+                           const RawParams& params, std::size_t tail = 0) {
+        (void)tail;
         GsVertex v[6];
         const auto* at = static_cast<const std::uint8_t*>(raw);
         for (std::size_t i = 0; i < primitives; ++i, at += stride)
@@ -418,6 +430,8 @@ public:
     virtual bool CanShuffle() const { return false; }
     /* ChannelShuffle from a colour image (GsShuffle's src_kind 1 and 2). */
     virtual bool CanShuffle16() const { return false; }
+    /* ...and from a depth buffer itself (src_kind 3). */
+    virtual bool CanShuffle16Depth() const { return false; }
     virtual void ChannelShuffle(const GsShuffle& shuffle) { (void)shuffle; }
     /* A depth buffer's Z (the GS's, unsigned), rows top-down; false if there
        is none of that size. */
@@ -471,6 +485,15 @@ public:
        CT24 view and back several times a frame). Only where memory holds what the source does there. A renderer
        that cannot, or without both images at one scale: from memory, as the RowsFromMemory calls. */
     virtual bool CanConvertDepth() const { return false; }
+    /* A Z24 depth buffer's rows [first_row, first_row + rows) changed in place, byte by byte, as a blend through its
+       CT24 view would (God of War II's depth "invert": strips of Cs - Cd over whole pages of that view): ops = the
+       blend's A (bits 0-1), B (2-3), D (6-7) as 0 Cs, 1 Cd, 2 zero, with C = FIX 0x80; bit 8 COLCLAMP; cs = the
+       constant source's RGB. Only where CanPointwiseDepth (the bridge asks first). */
+    virtual bool CanPointwiseDepth() const { return false; }
+    virtual void PointwiseDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::uint32_t first_row,
+                                std::uint32_t rows, std::uint32_t ops, std::uint32_t cs) {
+        (void)zbp, (void)width, (void)height, (void)first_row, (void)rows, (void)ops, (void)cs;
+    }
     virtual void ConvertDepthToTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t width,
                                       std::uint32_t height, std::uint32_t first_row, std::uint32_t rows,
                                       std::uint32_t zpsm, std::uint32_t z_width, std::uint32_t z_height,
@@ -520,6 +543,9 @@ std::unique_ptr<GsRenderer> CreateGsRenderer(Gpu& gpu, std::string* error);
 /* The renderer's waits for the GPU queue's lock so far (ns): the present may hold it (the GPU thread log's). */
 std::uint64_t QueueWaitNanoseconds();
 std::uint64_t GpuWaitNanoseconds();
+/* The renderer's thread at work so far (ns, all its chunks played; 0 without the threaded renderer) - the
+   fixed-work gate's second number (P/P1 2026-12-06). */
+std::uint64_t RendererBusyNanoseconds();
 std::uint64_t ShaderStandIns();         /* batches drawn by a stand-in or kept waiting for their pipeline so far */     /* its waits for the GPU (fences) so far */
 void SetPipelineCacheDir(const std::string& dir);
 /* Pipelines a game is known to draw with (keys as gpu_pipelines.txt has

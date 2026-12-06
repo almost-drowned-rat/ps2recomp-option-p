@@ -79,9 +79,28 @@ struct ThreadTicks;
 std::mutex g_threads_mutex;
 std::vector<ThreadTicks*> g_threads;
 std::uint64_t g_ended[int(Section::Count)] = {};
+std::uint64_t g_ended_cycles[int(Section::Count)] = {};
+
+// PS2HOST_SECTION_CPU=1 (Windows, with PS2HOST_TIMED / PS2HOST_PROFILE): each section's time on a processor too
+// (QueryThreadCycleTime, the same TSC cycles as Ticks), so the "time:" line tells a section's waits (driver, fence,
+// lock: off the processor) from its work. God of War II 1080p, early GS events: the GS thread busy ~100 % but on a
+// processor 67-80 % (P1 2026-12-05) - which section waits?
+const bool g_section_cpu = std::getenv("PS2HOST_SECTION_CPU") != nullptr;
+
+std::uint64_t ThreadCycles() {
+#if defined(PS2HOST_PROFILE_WIN64)
+    ULONG64 cycles = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    return cycles;
+#else
+    return 0;
+#endif
+}
 
 struct ThreadTicks {
     std::uint64_t ticks[int(Section::Count)] = {};
+    std::uint64_t cycles[int(Section::Count)] = {};     // PS2HOST_SECTION_CPU: on a processor
+    std::uint64_t since_cycles = 0;
     std::uint64_t began_ns[16] = {};        // the timeline's (PS2HOST_PROFILE): when each open section began
     Section stack[16];
     int depth = 0;
@@ -92,7 +111,7 @@ struct ThreadTicks {
     }
     ~ThreadTicks() {
         std::lock_guard<std::mutex> lock(g_threads_mutex);
-        for (int i = 0; i < int(Section::Count); ++i) g_ended[i] += ticks[i];
+        for (int i = 0; i < int(Section::Count); ++i) g_ended[i] += ticks[i], g_ended_cycles[i] += cycles[i];
         g_threads.erase(std::find(g_threads.begin(), g_threads.end(), this));
     }
 };
@@ -103,6 +122,13 @@ std::uint64_t SectionTicks(int section) {
     std::lock_guard<std::mutex> lock(g_threads_mutex);
     std::uint64_t total = g_ended[section];
     for (const ThreadTicks* t : g_threads) total += t->ticks[section];
+    return total;
+}
+
+std::uint64_t SectionCycles(int section) {
+    std::lock_guard<std::mutex> lock(g_threads_mutex);
+    std::uint64_t total = g_ended_cycles[section];
+    for (const ThreadTicks* t : g_threads) total += t->cycles[section];
     return total;
 }
 
@@ -125,6 +151,11 @@ void Timed::Enter() {
     const Section section = section_;
     ThreadTicks& t = t_ticks;
     const std::uint64_t now = Ticks();
+    if (g_section_cpu) {
+        const std::uint64_t c = ThreadCycles();
+        if (t.depth > 0) t.cycles[int(t.stack[t.depth - 1])] += c - t.since_cycles;
+        t.since_cycles = c;
+    }
     if (t.depth > 0) t.ticks[int(t.stack[t.depth - 1])] += now - t.since;
     if (t.depth < 16) t.stack[t.depth] = section;
     if (t.depth < 16 && timeline::On()) t.began_ns[t.depth] = timeline::Now();
@@ -135,6 +166,11 @@ void Timed::Enter() {
 void Timed::Leave() {
     ThreadTicks& t = t_ticks;
     const std::uint64_t now = Ticks();
+    if (g_section_cpu) {
+        const std::uint64_t c = ThreadCycles();
+        t.cycles[int(section_)] += c - t.since_cycles;
+        t.since_cycles = c;
+    }
     t.ticks[int(section_)] += now - t.since;
     --t.depth;
     if (t.depth < 16 && t.began_ns[t.depth] && timeline::On())
@@ -158,6 +194,11 @@ std::string ProfileSummary() {
         std::snprintf(text, sizeof text, "%s %s %.1f%%", i ? "," : "", kNames[i],
                       total > 0 ? 100.0 * seconds / total : 0.0);
         out += text;
+        // PS2HOST_SECTION_CPU: of it on a processor (cycles and ticks both the TSC's).
+        if (g_section_cpu && ticks) {
+            std::snprintf(text, sizeof text, " (on a CPU %.0f%%)", 100.0 * double(SectionCycles(i)) / double(ticks));
+            out += text;
+        }
     }
     return out;
 }

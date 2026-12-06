@@ -1,0 +1,47 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// PointwiseDepth's table (zop.frag with ZOP_TABLE): for each image pixel of a depth buffer, the image pixel whose depth
+// the round trip through its CT24 view gives it - zop.frag's mapping (C -> Z: the view's image pixel zload.frag would
+// read; Z -> C: the depth's image pixel zconvert.comp filled that view pixel from), worked out once for a depth
+// buffer's base, width, size and scale and kept, not for each pixel at each trip: the mapping's arithmetic was most of
+// the pass's 1.85 ms a picture at 5x (God of War II, P1's profile 12-04). An entry: x | y << 16, or ~0 - the view's
+// pixel not drawn there (SquareAt), the depth left as it was.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, r32ui) uniform writeonly uimage2D table;
+
+layout(push_constant) uniform Params {
+    uint ops, cs;               // (zop.frag's; not used here)
+    uint bp, bw;                // the depth buffer's base (blocks) and FBW - its CT24 view's the same
+    uint w, h;                  // its size in GS pixels
+    uint scale_x, scale_y;      // the internal resolution (scale.glsl)
+} p;
+
+#include "scale.glsl"
+#include "zviews.glsl"
+
+void main() {
+    const ivec2 size = imageSize(table);
+    const uvec2 i = gl_GlobalInvocationID.xy;
+    if (i.x >= uint(size.x) || i.y >= uint(size.y)) return;
+    const uvec2 q = uvec2(max(p.scale_x, 1024u), max(p.scale_y, 1024u));
+    const uvec2 limit = uvec2(p.w, p.h);
+    // C -> Z (zload.frag): the view's image pixel for this one.
+    const uvec2 pixel = ScaleBack(i, q);
+    uvec2 sub, span;
+    ScaleCore(i, pixel, q, sub, span);
+    const uvec2 v = PixelOf(WordOf(p.bp, p.bw, PSMZ24, pixel), p.bp, p.bw, 0x01u);
+    ivec2 at_view;
+    if (!SquareAt(v, sub, span, q, limit, size, at_view)) {
+        imageStore(table, ivec2(i), uvec4(0xFFFFFFFFu));
+        return;
+    }
+    // Z -> C (zconvert.comp): the depth's image pixel that view pixel was filled from.
+    const uvec2 view_pixel = ScaleBack(uvec2(at_view), q);
+    uvec2 sub2, span2;
+    ScaleCore(uvec2(at_view), view_pixel, q, sub2, span2);
+    const uvec2 s = PixelOf(WordOf(p.bp, p.bw, 0x01u, view_pixel), p.bp, p.bw, PSMZ24);
+    ivec2 at_depth;
+    if (!SquareAt(s, sub2, span2, q, limit, size, at_depth)) at_depth = ivec2(i);
+    imageStore(table, ivec2(i), uvec4(uint(at_depth.x) | uint(at_depth.y) << 16u));
+}

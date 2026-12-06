@@ -26,6 +26,19 @@ endif()
 if(PS2_VU_RELAXED_MACRO)
     target_compile_definitions(ps2rt PUBLIC PS2_VU_RELAXED_MACRO=1)
 endif()
+# Entry stats (a measurement, OFF by default; port.py PS2_VU_ENTRY_STATS=on): each compiled VU block counts how often
+# it starts with the pipeline quiet (no VF/ACC write, Q, P or flags in flight) - printed by --vu-bench. The question
+# before a static per-block cycle model (microVU's way, 2026-12-05).
+option(PS2_VU_ENTRY_STATS "Count compiled VU blocks' quiet entries (a measurement)" OFF)
+if(PS2_VU_ENTRY_STATS)
+    target_compile_definitions(ps2rt PUBLIC PS2_VU_ENTRY_STATS=1)
+endif()
+# What-if (a measurement, OFF; port.py PS2_VU_WHATIF_NOPIPE=on): compiled VU code without its pipeline bookkeeping
+# (stall waits, ready cycles, the flag queue) - wrong timing, an upper bound for a static pipeline (vu_core.h).
+option(PS2_VU_WHATIF_NOPIPE "Compiled VU code without pipeline bookkeeping (a wrong-timing measurement)" OFF)
+if(PS2_VU_WHATIF_NOPIPE)
+    target_compile_definitions(ps2rt PUBLIC PS2_VU_WHATIF_NOPIPE=1)
+endif()
 
 add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/host.cpp
@@ -374,6 +387,19 @@ function(ps2_add_port target)
                                                      PS2HOST_GAME_EXECUTABLE="${game_executable}"
                                                      PS2HOST_GAME_TARGET="${target}"
                                                      PS2HOST_GAME_GITHUB="${game_github}")
+        # VU FLOAT (ps2host/vu_core.h): game.json "vu_float_option": true - the generated VU files (vurecomp.py's
+        # vu_programs.cpp, vu_blocks_N.cpp) compiled a second time, PS2HOST_VU_RELAXED_VARIANT=1: the PCSX2-like
+        # float's VU1 programs beside the exact ones, the setting vu_float choosing at start.
+        string(JSON vu_float_option ERROR_VARIABLE no_vu_float_option GET ${game_json} vu_float_option)
+        if(NOT no_vu_float_option AND vu_float_option)
+            file(GLOB vu_generated CONFIGURE_DEPENDS ${PORT_GENERATED}/vu_*.cpp)
+            if(vu_generated)
+                add_library(${target}_vu_relaxed OBJECT ${vu_generated})
+                target_link_libraries(${target}_vu_relaxed PRIVATE ps2host)
+                target_compile_definitions(${target}_vu_relaxed PRIVATE PS2HOST_VU_RELAXED_VARIANT=1)
+                target_sources(${target} PRIVATE $<TARGET_OBJECTS:${target}_vu_relaxed>)
+            endif()
+        endif()
         # (The disc's file dialog: engine/platform's PickFile, which links what it needs.)
         set(icon ${game_dir}/build/port/icon.ico)
         if(NOT EXISTS ${icon})
@@ -428,6 +454,9 @@ END
         # keeps them in the objects (no PDB contention in parallel builds),
         # /DEBUG gathers them; /OPT keeps what it does without symbols.
         target_compile_options(${target} PRIVATE /Z7)
+        if(TARGET ${target}_vu_relaxed)
+            target_compile_options(${target}_vu_relaxed PRIVATE /Z7)
+        endif()
         # The symbols' file named by its name alone in the executable, not the
         # path it was built at (a release carries no one's folders).
         target_link_options(${target} PRIVATE /DEBUG /OPT:REF /OPT:ICF "/PDBALTPATH:%_PDB%")

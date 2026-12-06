@@ -1,0 +1,69 @@
+#version 450
+// SOFT DATE's count of passing taps a pixel (gs_renderer.cpp's SoftDateSet): over the target's copy as its batch
+// begins, the count of passing alpha bits over gs.frag's taps - the centre and 16 on a sunflower spiral as far as the
+// radius, the same positions and test - so the draw reads one count instead of 16 taps. The alpha bits through a
+// tile in shared memory: 32 x 32 pixels a group (2 x 2 a thread) and the radius around (up to 16 image pixels; at
+// God of War II's 10 at 5x, 52 x 52 loads for 1,024 pixels); a radius over 16 reads them directly.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D source;    // the copy
+layout(set = 1, binding = 0, r8ui) uniform writeonly uimage2D count;
+
+layout(push_constant) uniform Params {
+    uint radius;    // in the target's image pixels (gs.frag's)
+    uint datm;      // DATM: 1 passes where the alpha bit is set
+} p;
+
+const int kTile = 32, kMaxRadius = 16, kMaxSide = kTile + 2 * kMaxRadius;
+shared uint passes[kMaxSide * kMaxSide];
+shared ivec2 offsets[16];
+
+bool Passes(vec4 texel) {
+    const float a = round(texel.a * 255.0);
+    return (a >= 128.0) == (p.datm != 0u);
+}
+
+void main() {
+    const ivec2 limit = imageSize(source) - 1;
+    const int r = int(p.radius);
+    const uint local = gl_LocalInvocationIndex;
+    const float radius = float(p.radius);
+    // gs.frag's taps, k = 1..16 (the same expressions).
+    if (local < 16u) {
+        const int k = int(local) + 1;
+        const float d = radius * sqrt(float(k) / 16.0), angle = float(k) * 2.39996323;
+        offsets[local] = ivec2(round(d * vec2(cos(angle), sin(angle))));
+    }
+    const bool tiled = r <= kMaxRadius;
+    const int side = kTile + 2 * r;
+    const ivec2 origin = ivec2(gl_WorkGroupID.xy) * kTile - r;
+    if (tiled) {
+        for (int i = int(local); i < side * side; i += 256) {
+            const ivec2 at = origin + ivec2(i % side, i / side);
+            // (Outside the image: never read - each tap's position is clamped into it, and lies within the radius.)
+            passes[i] = all(greaterThanEqual(at, ivec2(0))) && all(lessThanEqual(at, limit)) &&
+                        Passes(imageLoad(source, at)) ? 1u : 0u;
+        }
+    }
+    barrier();
+    for (int n = 0; n < 4; ++n) {
+        const ivec2 centre = ivec2(gl_WorkGroupID.xy) * kTile + ivec2(gl_LocalInvocationID.xy) * 2 + ivec2(n & 1, n >> 1);
+        if (any(greaterThan(centre, limit))) continue;
+        uint passed;
+        if (tiled) {
+            const ivec2 own = centre - origin;
+            passed = passes[own.y * side + own.x];
+            if (r > 0) {
+                for (int k = 0; k < 16; ++k) {
+                    const ivec2 in_tile = clamp(centre + offsets[k], ivec2(0), limit) - origin;
+                    passed += passes[in_tile.y * side + in_tile.x];
+                }
+            }
+        } else {
+            passed = Passes(imageLoad(source, centre)) ? 1u : 0u;
+            for (int k = 0; k < 16; ++k) passed += Passes(imageLoad(source, clamp(centre + offsets[k], ivec2(0), limit))) ? 1u : 0u;
+        }
+        imageStore(count, centre, uvec4(passed));
+    }
+}

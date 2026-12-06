@@ -91,12 +91,19 @@ u32 FloatNarrowRounded(double value, bool nearest) {
     return bits;
 }
 
-u32 FloatAdd(u32 a, u32 b) { return FloatNarrow(Decode(a) + Decode(b)); }
-u32 FloatSub(u32 a, u32 b) { return FloatNarrow(Decode(a) - Decode(b)); }
-u32 FloatMul(u32 a, u32 b) { return FloatNarrow(Decode(a) * Decode(b)); }
+// The inline forms' (generated.h): the console's rounding, unless PS2RT_EE_FPU_SLOW=1 (every case out of line, as
+// before - to compare).
+const bool g_ee_fpu_inline = [] {
+    const char* e = std::getenv("PS2RT_EE_FPU_SLOW");
+    return !kNearest && !(e && *e == '1');
+}();
 
-u32 FloatMulAdd(u32 acc, u32 a, u32 b) { return FloatNarrow(Decode(acc) + Decode(a) * Decode(b)); }
-u32 FloatMulSub(u32 acc, u32 a, u32 b) { return FloatNarrow(Decode(acc) - Decode(a) * Decode(b)); }
+u32 FloatAddSlow(u32 a, u32 b) { return FloatNarrow(Decode(a) + Decode(b)); }
+u32 FloatSubSlow(u32 a, u32 b) { return FloatNarrow(Decode(a) - Decode(b)); }
+u32 FloatMulSlow(u32 a, u32 b) { return FloatNarrow(Decode(a) * Decode(b)); }
+
+u32 FloatMulAddSlow(u32 acc, u32 a, u32 b) { return FloatNarrow(Decode(acc) + Decode(a) * Decode(b)); }
+u32 FloatMulSubSlow(u32 acc, u32 a, u32 b) { return FloatNarrow(Decode(acc) - Decode(a) * Decode(b)); }
 
 u32 FloatDiv(u32 a, u32 b) {
     const double divisor = Decode(b);
@@ -137,7 +144,7 @@ u32 IntFromFloat(u32 float_bits) {
 /* For comparisons (c.eq/lt/le.s, the derived code's): the value, an exponent
    of 255 included - such patterns order by mantissa, above every other. PS2 code
    starts a minimum search at 0x7FFFFFFF (ZOE's 0x004481C8, 2026-11-07). */
-double FloatValue(u32 bits) { return Decode(bits); }
+double FloatValueSlow(u32 bits) { return Decode(bits); }
 
 /* An operand for arithmetic, as the operations above read it. */
 double FloatOperand(u32 bits) { return Decode(bits); }

@@ -233,6 +233,9 @@ void StartGsThread();
 /* Whether the GS runs on its own thread (StartGsThread, not stopped): only then are its ring's ends known
    (Gs::on_flush at each), and only then does the GPU bridge keep runs back (PS2HOST_GPU_RUNS). */
 bool GsThreadRunning();
+// The EE's time waiting for the GS thread to catch up (its Syncs, a full ring) so far, ns; VIF1's stage 2's the same.
+u64 GsEeWaitNanoseconds();
+u64 GsVif1WaitNanoseconds();
 /* An on_draw keeps primitives back until Gs::on_flush (the GPU bridge's runs): SyncGs / GsDrain then ask the GS
    thread for them and wait until they are handed over, rather than it handing them over at every end of its ring. */
 void GsKeepsBack(bool on);
@@ -245,6 +248,11 @@ void SyncGs();
 void GsQword(int path, u64 low, u64 high);
 void GsWord(int path, u32 word);
 void GsWords(int path, const u32* words, u32 count, u32 from = ~0u);
+/* SIGNAL / FINISH / LABEL raised by `raise` (address 0x60-0x62, the A+D value) as their write is handed to the GS
+   thread (GsWords...), in stream order, instead of when the GS thread reaches it; empty: off. Set before the GIF's
+   first word. GsEarlyEvents: whether on (the GS's own on_event then leaves them). */
+void SetGsEarlyEvents(std::function<void(u32, u64)> raise);
+bool GsEarlyEvents();
 void GsPrivileged(u32 address, u64 value);
 /* The end of frame N, in the GS's stream: the handler (the GPU bridge's, when
    the GPU draws: hand the frame to the GPU, show its picture) runs on the GS
@@ -334,6 +342,10 @@ void FastThread();
 void HintCore(int slot);
 bool Vif1Async();
 bool OnVif1Worker();
+// "[vif1] stage 2: X ms busy, N VU1 pairs" once (PS2HOST_VIF1_SPLIT's stage 2; the fixed-work gate's number).
+void SayVif1Stage2();
+// The EE's time waiting for VIF1's worker so far (ns): its joins, its waits for a frame's room and the queue's.
+u64 Vif1EeWaitNanoseconds();
 bool Vif1Busy();
 void Vif1Run(std::function<void()> command);
 /* Vif1Run for a frame's end: the EE waits while the worker is two frames
@@ -341,6 +353,9 @@ void Vif1Run(std::function<void()> command);
 void Vif1RunFrame(std::function<void()> command);
 /* `why` and `address` name the wait for PS2HOST_JOIN_LOG. */
 void JoinVif1(const char* why = nullptr, u32 address = 0);
+/* PS2HOST_VIF1_SPLIT: vif1_split.h. Its stage 1's working time (microseconds; 0 without the split) -
+   Vif1BusyMicroseconds is stage 2's then. */
+u64 Vif1Stage1BusyMicroseconds();
 /* GIF_STAT read while the worker has work (memory.cpp): what it will hold
    once the worker has run what is queued, as the EE can tell (devices.cpp),
    checked on the worker in turn; false when it cannot tell, and the read
@@ -358,6 +373,10 @@ u64 Vif1BusyMicroseconds();
 /* How long the EE has waited for it, in all (microseconds): for its queue to
    empty, for it to catch up a frame, for room in the queue. */
 void Vif1WaitMicroseconds(u64* join, u64* frame, u64* full);
+/* The worker's own waits for work, in all: how often its queue ran empty, its
+   time asleep (microseconds), and the time from the command that woke it being
+   queued to the worker starting it (microseconds) - the wake's cost. */
+void Vif1IdleCounts(u64* empties, u64* idle_us, u64* wake_us);
 bool GsFrame(u64 frame);
 /* When the EE ended frame `frame` (GsFrame; ClockNs), 0 if not known. */
 u64 FrameEndedNs(u64 frame);
@@ -704,6 +723,9 @@ void DbcFrame();
    libpad's order - 3 is Start): the keyboard, the game controller and
    --press together. For hooks that act on a button as the game would. */
 u16 PadButtonsHeld();
+/* For a port's own menu pages: PadButtonsHeld with the left stick (a controller's, or the keyboard's W A S D) pushed
+   past ~60 % as d-pad bits (0x10 up, 0x20 right, 0x40 down, 0x80 left) - while HoldGameInput holds too. */
+u16 PadMenuHeld();
 /* The device the player last pressed something on - a key, or a
    controller's button or stick (scripted presses are neither) - and the pad
    read (frame) it was, a press later than the last: kNone before any. */
@@ -820,6 +842,11 @@ void ApplyAnisotropySetting();
    the GS's own filter in the shader, bit for bit; FAST the GPU's sampler where it can (ps2gpu::SetTextureFiltering);
    AUTO (unset) FAST on Android, ACCURATE elsewhere. At the start (the bridge's) and when the setting changes. */
 void ApplyTextureFilteringSetting();
+/* A port's default for palettized textures: false (the toolkit's) decodes their indices, the CLUT looked up per texel
+   in the shader - a new CLUT no new decode; true bakes the CLUT into RGBA texels at decode (the same pixels, as the GS
+   filters after its lookup; one decode a CLUT, none a texel). PS2HOST_GPU_BAKED_CLUT=0 / 1 wins over it; TEXTURE
+   FILTERING FAST bakes regardless. */
+void SetPaletteBakedDefault(bool on);
 /* The GPU pipelines a game is known to draw with (the keys of a
    gpu_pipelines.txt a run kept beside its settings), made from the start in
    the background - none made in the middle of a player's first race

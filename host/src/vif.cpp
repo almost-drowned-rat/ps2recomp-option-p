@@ -26,6 +26,7 @@
 
 #include "ps2host/dma.h"
 #include "ps2host/memory.h"
+#include "ps2host/vif1_split.h"
 #include "ps2host/vu.h"
 
 namespace ps2host {
@@ -133,13 +134,20 @@ void VifStream::WriteElement(const std::uint32_t value[4], bool from_data) {
     const std::uint32_t address = wl <= cl ? u.address + (k / wl) * cl + (k % wl) : u.address + k;
     u.last_address = address;
     if (!vu) return;
-    std::uint32_t* q = vu->Quad(address);
+    const bool shadow = Vif1Shadowing();
     // V3 writes w too: the stream's next component (ps2autotests dma/vif/unpack - the hardware reads on).
     if (from_data && !u.masked && mode == 0) {      // the usual case: the element as it is
-        std::memcpy(q, value, 16);
+        std::memcpy(shadow ? Vif1ShadowQuads(address) : vu->Quad(address), value, 16);
         return;
     }
     const std::uint32_t position = std::min(k % wl, 3u);
+    // The fields written (a write-protected one keeps what VU1's memory holds: with the split, not marked).
+    std::uint32_t lanes = 0;
+    for (std::uint32_t f = 0; f < 4; ++f) {
+        const std::uint32_t m = u.masked ? (mask >> (position * 8 + f * 2)) & 3 : 0;
+        if (m != 3) lanes |= 1u << f;               // (a filling write's 0 becomes 1 below: written too)
+    }
+    std::uint32_t* q = shadow ? Vif1ShadowQuads(address, 1, lanes) : vu->Quad(address);
     for (std::uint32_t f = 0; f < 4; ++f) {
         std::uint32_t m = u.masked ? (mask >> (position * 8 + f * 2)) & 3 : 0;
         if (!from_data && m == 0) m = 1;            // a filling write: the row
@@ -177,7 +185,7 @@ void VifStream::V3Resolve(std::uint32_t first) {
     Unpack& u = unpack_;
     if (!u.w_pending) return;
     u.w_pending = false;
-    if (vu) vu->Quad(u.w_address)[3] = first;
+    if (vu) (Vif1Shadowing() ? Vif1ShadowQuads(u.w_address, 1, 8u) : vu->Quad(u.w_address))[3] = first;
 }
 
 void VifStream::Element(const std::uint8_t* b, std::uint32_t c[4], std::size_t avail, bool* w_missing) const {
@@ -274,10 +282,143 @@ VifStats& Stats() {
 // at the end of a run (main.cpp, before the process is taken down - no destructors run)
 void PrintVifStats() { Stats().Print(); }
 
+/* Stage 2's half of a forwarded UNPACK run (Vif1ForwardUnpack): `elements` whole elements from `words` into VU1's
+   data memory as UnpackRun's usual case stores them - element k + i at address + (k / WL) * CL + k % WL (WL <= CL),
+   past data memory's end wrapping as Vu::Quad does, ROW added under STMOD 1. */
+void UnpackPlain(Vu& vu, const Vif1PlainUnpack& p, const std::uint32_t* words, std::uint32_t elements) {
+    const std::uint32_t wl = p.wl, cl = p.cl;
+    std::uint32_t in_cycle = p.k % wl, base = p.address + (p.k / wl) * cl;
+    const auto next = [&] {
+        if (++in_cycle == wl) {
+            in_cycle = 0;
+            base += cl;
+        }
+    };
+    const bool zero_extend = p.zero_extend;
+#if PS2RT_VU_SSE41
+    const __m128i add = p.offset ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(p.row)) : _mm_setzero_si128();
+    // The elements in spans of consecutive quadwords - to the cycle's end (WL < CL) or data memory's - a pointer
+    // stepped inside each (an address masked and a cycle test an element were UnpackPlain's own 6 %, P1's stage-2
+    // sample on 629815e).
+    const auto spans = [&](auto element) {
+        // WL < CL (God of War II: 58 % of its UNPACK runs, a cycle's WL often one or two) with every element landing
+        // before data memory's end: one loop stepping over the skipped quadwords, as UnpackRun's - spans of a cycle
+        // each made UnpackPlain dearer (13.1 % of stage 2 against 8.8 % element by element, P1's sample on 5057914).
+        if (wl < cl && elements) {
+            const std::uint32_t last = in_cycle + elements - 1;
+            if ((last / wl) * cl + last % wl + 1 <= vu.QuadsToEnd(base)) {
+                __m128i* q = reinterpret_cast<__m128i*>(vu.Quad(base));
+                std::uint32_t at = in_cycle, slot = in_cycle;
+                for (std::uint32_t i = 0; i < elements; ++i) {
+                    _mm_storeu_si128(q + at, _mm_add_epi32(element(i), add));
+                    ++at;
+                    if (++slot == wl) {
+                        slot = 0;
+                        at += cl - wl;
+                    }
+                }
+                return;
+            }
+        }
+        std::uint32_t i = 0;
+        while (i < elements) {
+            const std::uint32_t at = base + in_cycle;
+            const std::uint32_t cycle_left = wl == cl ? ~0u : wl - in_cycle;
+            const std::uint32_t n = std::min(std::min(elements - i, cycle_left), vu.QuadsToEnd(at));
+            __m128i* q = reinterpret_cast<__m128i*>(vu.Quad(at));
+            for (std::uint32_t j = 0; j < n; ++j) _mm_storeu_si128(q + j, _mm_add_epi32(element(i + j), add));
+            i += n;
+            in_cycle += n;
+            if (wl == cl) {
+                base += in_cycle;
+                in_cycle = 0;
+            } else if (in_cycle == wl) {
+                in_cycle = 0;
+                base += cl;
+            }
+        }
+    };
+    switch (p.format) {
+        case 0xC:                                                   // V4-32
+            if (wl == cl && !p.offset) {                            // consecutive quadwords: a run to memory's end
+                std::uint32_t at = p.address + p.k, i = 0;
+                while (i < elements) {
+                    const std::uint32_t n = std::min(elements - i, vu.QuadsToEnd(at));
+                    std::memcpy(vu.Quad(at), words + 4 * i, std::size_t(n) * 16);
+                    i += n;
+                    at += n;
+                }
+                return;
+            }
+            spans([&](std::uint32_t i) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(words + 4 * i)); });
+            return;
+        case 0xD:                                                   // V4-16
+            if (zero_extend)
+                spans([&](std::uint32_t i) {
+                    return _mm_cvtepu16_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(words + 2 * i)));
+                });
+            else
+                spans([&](std::uint32_t i) {
+                    return _mm_cvtepi16_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(words + 2 * i)));
+                });
+            return;
+        case 0xE:                                                   // V4-8
+            if (zero_extend)
+                spans([&](std::uint32_t i) { return _mm_cvtepu8_epi32(_mm_cvtsi32_si128(int(words[i]))); });
+            else
+                spans([&](std::uint32_t i) { return _mm_cvtepi8_epi32(_mm_cvtsi32_si128(int(words[i]))); });
+            return;
+        case 0x5:                                                   // V2-16: x y x y
+            if (zero_extend)
+                spans([&](std::uint32_t i) {
+                    return _mm_shuffle_epi32(_mm_cvtepu16_epi32(_mm_cvtsi32_si128(int(words[i]))), _MM_SHUFFLE(1, 0, 1, 0));
+                });
+            else
+                spans([&](std::uint32_t i) {
+                    return _mm_shuffle_epi32(_mm_cvtepi16_epi32(_mm_cvtsi32_si128(int(words[i]))), _MM_SHUFFLE(1, 0, 1, 0));
+                });
+            return;
+        default: break;
+    }
+#endif
+    auto half = [zero_extend](std::uint32_t h) {
+        return zero_extend ? (h & 0xFFFF) : std::uint32_t(std::int32_t(std::int16_t(std::uint16_t(h))));
+    };
+    auto byte = [zero_extend](std::uint32_t b) {
+        return zero_extend ? (b & 0xFF) : std::uint32_t(std::int32_t(std::int8_t(std::uint8_t(b))));
+    };
+    const std::uint32_t per = p.format == 0xC ? 4 : p.format == 0xD || p.format == 0x4 ? 2 : 1;
+    for (std::uint32_t i = 0; i < elements; ++i) {
+        std::uint32_t* q = vu.Quad(base + in_cycle);
+        const std::uint32_t* w = words + per * i;
+        switch (p.format) {
+            case 0xC: std::memcpy(q, w, 16); break;                                 // V4-32
+            case 0x4: q[0] = w[0]; q[1] = w[1]; q[2] = w[0]; q[3] = w[1]; break;    // V2-32
+            case 0x0: q[0] = q[1] = q[2] = q[3] = w[0]; break;                      // S-32
+            case 0xD: q[0] = half(w[0]); q[1] = half(w[0] >> 16); q[2] = half(w[1]); q[3] = half(w[1] >> 16); break;
+            case 0x5: {                                                             // V2-16
+                const std::uint32_t x = half(w[0]), y = half(w[0] >> 16);
+                q[0] = x; q[1] = y; q[2] = x; q[3] = y;
+                break;
+            }
+            default: q[0] = byte(w[0]); q[1] = byte(w[0] >> 8); q[2] = byte(w[0] >> 16); q[3] = byte(w[0] >> 24); break;
+        }
+        if (p.offset)
+            for (int f = 0; f < 4; ++f) q[f] += p.row[f];
+        next();
+    }
+}
+
 void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
     Unpack& u = unpack_;
     const std::uint32_t vl = u.format & 3, vn = (u.format >> 2) & 3;
     const std::uint32_t size = (vn == 3 && vl == 3) ? 2 : (vn + 1) * (4u >> vl);
+    // Where `n` consecutive quadwords from `at` are written: VU1's memory, or with the split stage 1's shadow
+    // (vif1_split.h), all four fields marked.
+    const bool shadow = Vif1Shadowing();
+    const auto dst = [this, shadow](std::uint32_t at, std::uint32_t n = 1) {
+        return shadow ? Vif1ShadowQuads(at, n) : vu->Quad(at);
+    };
     if (VifStats& st = Stats(); st.on) {
         st.words[u.format & 15][u.masked ? 1 : 0][mode & 3][Wl() > Cl() ? 1 : 0][u.bytes.empty() ? 0 : 1].fetch_add(
             count, std::memory_order_relaxed);
@@ -310,6 +451,26 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
         auto byte = [zero_extend](std::uint32_t b) {
             return zero_extend ? (b & 0xFF) : std::uint32_t(std::int32_t(std::int8_t(std::uint8_t(b))));
         };
+        // With the split and PS2HOST_VIF1_PACKED: the whole elements of this run handed to stage 2 as they came
+        // (Vif1ForwardUnpack), unpacked there straight into VU1's memory (UnpackPlain) - no shadow, no second copy
+        // of the widened quadwords (PCSX2's MTVU shape). Not V3-32: its w may come with the next run.
+        if (shadow && u.format != 0x8 && Vif1PackedUnpacks()) {
+            const std::uint32_t m = std::min((count - used) / per, u.num - k);
+            if (m) {
+                Vif1PlainUnpack p;
+                p.format = u.format;
+                p.address = u.address;
+                p.k = k;
+                p.wl = wl;
+                p.cl = cl;
+                p.zero_extend = zero_extend;
+                p.offset = offset;
+                for (int f = 0; f < 4; ++f) p.row[f] = row[f];
+                Vif1ForwardUnpack(p, words + used, m);
+                used += per * m;
+                k += m;
+            }
+        }
         // V4-32 writing every quadword it passes (WL = CL): the words as they
         // are into consecutive quadwords - a run at a time, up to the end of
         // data memory (the vertices the game sends, most of an UNPACK's data).
@@ -319,7 +480,7 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
                 // (nested std::min: the initializer-list form went out of line to the STL's vectorised minmax_element
                 //  dispatch every run - 11 % of God of War II's VIF1 worker, P1's --sample-vif1 2026-11-27)
                 const std::uint32_t n = std::min(std::min((count - used) / 4, u.num - k), vu->QuadsToEnd(at));
-                std::memcpy(vu->Quad(at), words + used, std::size_t(n) * 16);
+                std::memcpy(dst(at, n), words + used, std::size_t(n) * 16);
                 used += 4 * n;
                 k += n;
             }
@@ -360,10 +521,11 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
                 const std::uint32_t m = std::min(avail, u.num - k);
                 const std::uint32_t last = in_cycle + m - 1;
                 if ((last / wl) * cl + last % wl + 1 <= vu->QuadsToEnd(base)) {
-                    __m128i* q = reinterpret_cast<__m128i*>(vu->Quad(base));
+                    __m128i* q = reinterpret_cast<__m128i*>(shadow ? g_vif1_shadow.quads[base & 0x3FF] : vu->Quad(base));
                     const std::uint32_t* w = words + used;
                     std::uint32_t at = in_cycle, slot = in_cycle;
                     for (std::uint32_t i = 0; i < m; ++i) {
+                        if (shadow) Vif1ShadowQuads(base + at);         // (marked: the quadwords stepped over not)
                         _mm_storeu_si128(q + at, element(w, i));
                         ++at;
                         if (++slot == wl) {
@@ -384,7 +546,7 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
                 const std::uint32_t n = std::min(std::min(avail, u.num - k),
                                                  std::min(cycle_left, vu->QuadsToEnd(at)));
                 avail -= n;
-                __m128i* q = reinterpret_cast<__m128i*>(vu->Quad(at));
+                __m128i* q = reinterpret_cast<__m128i*>(dst(at, n));
                 const std::uint32_t* w = words + used;
                 for (std::uint32_t i = 0; i < n; ++i) _mm_storeu_si128(q + i, element(w, i));
                 used += per * n;
@@ -402,7 +564,7 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
         }
 #endif
         while (count - used >= per && k < u.num) {
-            std::uint32_t* q = vu->Quad(base + in_cycle);
+            std::uint32_t* q = dst(base + in_cycle);
             const std::uint32_t* w = words + used;
             switch (u.format) {
                 case 0xC: std::memcpy(q, w, 16); break;                             // V4-32
@@ -464,7 +626,7 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
                 return zero_extend ? (h & 0xFFFF) : std::uint32_t(std::int32_t(std::int16_t(std::uint16_t(h))));
             };
             auto store = [&](std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t w) {
-                std::uint32_t* q = vu->Quad(base + in_cycle);
+                std::uint32_t* q = dst(base + in_cycle);
                 q[0] = x; q[1] = y; q[2] = z; q[3] = w;
                 u.last_address = base + in_cycle;
                 ++k;
@@ -509,7 +671,7 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
                 return zero_extend ? (b & 0xFF) : std::uint32_t(std::int32_t(std::int8_t(std::uint8_t(b))));
             };
             auto store = [&](std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t w) {
-                std::uint32_t* q = vu->Quad(base + in_cycle);
+                std::uint32_t* q = dst(base + in_cycle);
                 q[0] = x; q[1] = y; q[2] = z; q[3] = w;
                 u.last_address = base + in_cycle;
                 ++k;
@@ -561,7 +723,7 @@ void VifStream::UnpackRun(const std::uint32_t* words, std::uint32_t count) {
     for (std::uint32_t i = 0; i < count; ++i) UnpackData(words[i]);
 }
 
-void VifStream::Start(std::uint32_t pc) {
+void VifStream::Start(std::uint32_t pc, bool resume) {
     if (double_buffered) {
         top = tops;
         dbf ^= 1;
@@ -569,6 +731,10 @@ void VifStream::Start(std::uint32_t pc) {
     }
     itop = itops;
     if (!vu) return;
+    if (Vif1Shadowing()) {          // stage 2 runs it, after the UNPACKs before it (MSCNT: from where VU1 ended)
+        Vif1ForwardStart(pc, resume, top, itop);
+        return;
+    }
     if (g_vif_watch.on && vu->data.size() == 16384 && GuestFrame() >= g_vif_watch.from &&
         g_vif_watch.left.fetch_sub(1) > 0)
         std::fprintf(stderr, "[vifwatch] start pc %04X top %03X itop %03X tops %03X dbf %u\n", unsigned(pc),
@@ -603,7 +769,8 @@ void VifStream::Words(const std::uint32_t* words, std::uint32_t count, std::uint
             pending_ -= run;
             data_words_ += run;
             data_index_ += run;
-            on_direct_block(words + i, run, from + 4 * i);
+            if (Vif1Shadowing()) Vif1ForwardDirect(&on_direct_block, words + i, run, from + 4 * i);
+            else on_direct_block(words + i, run, from + 4 * i);
             i += run;
             if (!pending_ && interrupt_after_) Stall();
             continue;
@@ -699,7 +866,10 @@ void VifStream::Stall() {
             }
         }
     }
-    if (on_interrupt) on_interrupt();
+    if (on_interrupt) {        // (with the split: after the VU1 and GS work before it, as with one stage)
+                    if (Vif1Shadowing()) Vif1Forward([this] { on_interrupt(); });
+                    else on_interrupt();
+                }
 }
 
 void VifStream::SetErr(std::uint32_t err) {
@@ -779,9 +949,16 @@ void VifStream::Word(std::uint32_t word) {
         ++data_words_;
         const std::uint32_t index = data_index_++;
         switch (data_) {
-            case Data::Direct: if (on_direct) on_direct(word); break;
+            case Data::Direct:
+                if (on_direct) {
+                    if (Vif1Shadowing()) Vif1Forward([this, word] { on_direct(word); });
+                    else on_direct(word);
+                }
+                break;
             case Data::Mpg:
-                if (vu) {
+                if (vu && Vif1Shadowing()) {
+                    Vif1ForwardMicro(mpg_address_ + 4 * index, word);
+                } else if (vu) {
                     const std::size_t at = (mpg_address_ + 4 * index) & (vu->micro.size() - 1);
                     // Games upload the same microcode again and again (Burnout 3
                     // every frame): only a word that changes makes the compiled
@@ -888,10 +1065,14 @@ void VifStream::Word(std::uint32_t word) {
         case 0x04: itops = immediate & 0x3FF; break;        // ITOP
         case 0x05: mode = immediate & 3; break;             // STMOD
         case 0x06:                                          // MSKPATH3
-            if (on_mask_path3) on_mask_path3((immediate & 0x8000) != 0);
+            if (on_mask_path3) {
+                const bool masked = (immediate & 0x8000) != 0;
+                if (Vif1Shadowing()) Vif1Forward([this, masked] { on_mask_path3(masked); });
+                else on_mask_path3(masked);
+            }
             break;
         case 0x14: case 0x15: Start(immediate * 8); break;  // MSCAL, MSCALF
-        case 0x17: Start(end_pc_); break;                   // MSCNT
+        case 0x17: Start(end_pc_, true); break;             // MSCNT
         case 0x20: pending_ = 1; data_ = Data::Mask; break; // STMASK
         case 0x30: pending_ = 4; data_ = Data::Row; break;  // STROW
         case 0x31: pending_ = 4; data_ = Data::Col; break;  // STCOL
@@ -911,7 +1092,10 @@ void VifStream::Word(std::uint32_t word) {
             stat_flags_ |= kStatMrk;
             if (word & 0x80000000u) {
                 stat_flags_ |= kStatInt;
-                if (on_interrupt) on_interrupt();
+                if (on_interrupt) {        // (with the split: after the VU1 and GS work before it, as with one stage)
+                    if (Vif1Shadowing()) Vif1Forward([this] { on_interrupt(); });
+                    else on_interrupt();
+                }
             }
             break;
         default: break;                                     // NOP, FLUSH*: nothing waits

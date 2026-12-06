@@ -18,7 +18,16 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0, rgba8) uniform image2D target;
+// DEPTH_SOURCE (shuffle16_depth_comp, src_kind 3): the source a depth buffer itself, a Z16 texture over it - each word
+// as the CT24 / CT32 view at its base would hold it once converted from the depth (zconvert.comp: the same image pixel
+// of the depth for each of the view's), without making that view (God of War II's comb: the view converted at each
+// comb, ~0.6 ms a picture at 5x, P1 12-04). A Z24 word's top byte, which the depth does not hold: memory's (set 3).
+#ifdef DEPTH_SOURCE
+layout(set = 1, binding = 0) uniform sampler2D depth_source;         // Z / 2^32
+layout(std430, set = 3, binding = 0) readonly buffer Memory { uint mem[]; };
+#else
 layout(set = 1, binding = 0, rgba8) uniform readonly image2D source;
+#endif
 
 layout(push_constant) uniform Params {
     uint dst_bp, dst_bw, dst_view;      // the destination image: base (blocks), FBW; the 16-bit view's PSM
@@ -33,13 +42,36 @@ layout(push_constant) uniform Params {
     uint ta0, ta1, flags;               // TEXA; flags: 1 AEM, 2 FBA, 4 destination 16-bit, 8 source 16-bit
     uint img_psm;                       // the source image's PSM (a 16-bit source)
     uint scale_x, scale_y;              // the images' internal resolution (scale.glsl)
+    uint src_scale_x, src_scale_y;      // the source's (its squares; the target's with SHUFFLE_SRC_SCALE=0)
 } p;
 
 #include "scale.glsl"
+#ifdef DEPTH_SOURCE
+#include "zviews.glsl"
+#endif
 
 const uint PSMCT16S = 0x0Au;
 
 uint Bit(uint v, uint i) { return (v >> i) & 1u; }
+
+// n / d for a d the whole dispatch shares (FBW, a scale's 2q), without the GPU's integer division (dozens of
+// instructions; ~10 a pixel were 2.6 of the shuffles' 4.1 ms a picture, God of War II at 5x - P1's what-if on
+// 87de4a4): the float quotient, then made exact - n below 2^26 and d below 2^17 here, so it is at most one off.
+// flags 64 (PS2HOST_GPU_SHUFFLE_EXACT_DIV=1): the integer division (to compare).
+uint Div(uint n, uint d) {
+    if ((p.flags & 64u) != 0u) return n / d;
+    uint q = uint(float(n) / float(d));
+    if (q * d > n) --q;
+    else if ((q + 1u) * d <= n) ++q;
+    return q;
+}
+
+// scale.glsl's ScaleBack, its division by Div.
+uint ScaleBackFast(uint pixel, uint q) {
+    const uint twice = (2u * pixel + 1u) * 1024u;
+    return twice <= q ? 0u : Div(twice - q, 2u * q);
+}
+uvec2 ScaleBackFast(uvec2 pixel, uvec2 q) { return uvec2(ScaleBackFast(pixel.x, q.x), ScaleBackFast(pixel.y, q.y)); }
 
 uint To16(uint c) {
     return ((c >> 3) & 31u) | (((c >> 11) & 31u) << 5) | (((c >> 19) & 31u) << 10) | ((c >> 31) << 15);
@@ -69,7 +101,8 @@ uvec2 Pixel32(uint word, uint bp, uint bw) {
     const uint x = Bit(c, 0u) | (Bit(c, 2u) << 1u) | (Bit(c, 3u) << 2u);
     const uint y = Bit(c, 1u) | (Bit(c, 4u) << 1u) | (Bit(c, 5u) << 2u);
     const uint w = max(bw, 1u);
-    return uvec2((page % w) * 64u + bx * 8u + x, (page / w) * 32u + by * 8u + y);
+    const uint row = Div(page, w);
+    return uvec2((page - row * w) * 64u + bx * 8u + x, row * 32u + by * 8u + y);
 }
 
 const uint PSMZ16 = 0x32u, PSMZ16S = 0x3Au;
@@ -103,11 +136,44 @@ uvec2 Pixel16(uint half_word, uint bp, uint bw, uint psm) {
     const uint x = Bit(c, 1u) | (Bit(c, 3u) << 1u) | (Bit(c, 4u) << 2u) | (Bit(c, 0u) << 3u);
     const uint y = Bit(c, 2u) | (Bit(c, 5u) << 1u) | (Bit(c, 6u) << 2u);
     const uint w = max(bw, 1u);
-    return uvec2((page % w) * 64u + bx * 16u + x, (page / w) * 64u + by * 8u + y);
+    const uint row = Div(page, w);
+    return uvec2((page - row * w) * 64u + bx * 16u + x, row * 64u + by * 8u + y);
+}
+
+// The source's image size, and its 32-bit word at image pixel `at` of GS pixel `s` (a colour image's pixel; with
+// DEPTH_SOURCE, the view's pixel - converted from the depth as zconvert.comp converts it).
+ivec2 SourceSize() {
+#ifdef DEPTH_SOURCE
+    return textureSize(depth_source, 0);
+#else
+    return imageSize(source);
+#endif
+}
+
+uint SourceWord(ivec2 at, uvec2 s) {
+#ifdef DEPTH_SOURCE
+    const uvec2 q = uvec2(max(p.scale_x, 1024u), max(p.scale_y, 1024u));
+    uvec2 sub, span;
+    ScaleCore(uvec2(at), s, q, sub, span);
+    const uint word = WordOf(p.img_bp, p.img_bw, 0x00u, s);             // the view's (a colour format's blocks)
+    const uvec2 zs = PixelOf(word, p.img_bp, p.img_bw, p.img_psm);      // the depth's pixel of that word
+    const uint memory = mem[word];
+    ivec2 zat;
+    if (!SquareAt(zs, sub, span, q, uvec2(p.img_w, p.img_h), textureSize(depth_source, 0), zat)) return memory;
+    const float d = texelFetch(depth_source, zat, 0).r;
+    const uint z = d >= 1.0 ? 0xFFFFFFFFu : uint(d * 4294967296.0);
+    return p.img_psm == PSMZ24 ? (z & 0xFFFFFFu) | (memory & 0xFF000000u) : z;
+#else
+    return packUnorm4x8(imageLoad(source, at));
+#endif
 }
 
 bool Covered(ivec2 q) {
-    return q.x >= p.qx0 && q.x < p.qx1 && q.y >= p.qy0 && q.y < p.qy1 && (q.x - p.qx0) % p.period < p.run;
+    if (!(q.x >= p.qx0 && q.x < p.qx1 && q.y >= p.qy0 && q.y < p.qy1)) return false;
+    // (q.x - qx0) % period, never negative here, by Div (a signed % by a value only the dispatch knows: dozens of
+    // instructions, twice a pixel).
+    const uint d = uint(q.x - p.qx0), period = uint(p.period);
+    return int(d - Div(d, period) * period) < p.run;
 }
 
 // The texel for view pixel q: its 16-bit value, as the source holds it; false outside the source.
@@ -119,10 +185,11 @@ bool TexelOf(ivec2 q, uvec2 sub, uvec2 sq, out uint v16) {
     const bool native = (p.flags & 8u) != 0u;
     const uvec2 s = native ? Pixel16(texel_half, p.img_bp, p.img_bw, p.img_psm) : Pixel32(texel_half >> 1u, p.img_bp, p.img_bw);
     if (s.x >= p.img_w || s.y >= p.img_h) return false;
-    // The source's image pixel at the same place in its square (core squares: scale.glsl).
-    const uvec2 lo = ScaleEdge(s, sq), hi = ScaleEdge(s + 1u, sq);
-    const ivec2 at = min(ivec2(min(lo + sub, max(hi, lo + 1u) - 1u)), imageSize(source) - 1);
-    const uint word = packUnorm4x8(imageLoad(source, at));
+    // The source's image pixel at the same place in its square (core squares: scale.glsl) - at its own scale.
+    const uvec2 ssq = uvec2(max(p.src_scale_x, 1024u), max(p.src_scale_y, 1024u));
+    const uvec2 lo = ScaleEdge(s, ssq), hi = ScaleEdge(s + 1u, ssq);
+    const ivec2 at = min(ivec2(min(lo + sub, max(hi, lo + 1u) - 1u)), SourceSize() - 1);
+    const uint word = SourceWord(at, s);
     v16 = native ? To16(word) : (word >> (16u * (texel_half & 1u))) & 0xFFFFu;
     return true;
 }
@@ -152,9 +219,10 @@ bool SourceOf(ivec2 q, out uvec2 s, out uint half_of) {
 
 // The texel's 16-bit value at the source's image pixel `sub` into its square (TexelOf's).
 uint TexelAt(uvec2 s, uint half_of, uvec2 sub, uvec2 sq) {
-    const uvec2 lo = ScaleEdge(s, sq), hi = ScaleEdge(s + 1u, sq);
-    const ivec2 at = min(ivec2(min(lo + sub, max(hi, lo + 1u) - 1u)), imageSize(source) - 1);
-    const uint word = packUnorm4x8(imageLoad(source, at));
+    const uvec2 ssq = uvec2(max(p.src_scale_x, 1024u), max(p.src_scale_y, 1024u));
+    const uvec2 lo = ScaleEdge(s, ssq), hi = ScaleEdge(s + 1u, ssq);
+    const ivec2 at = min(ivec2(min(lo + sub, max(hi, lo + 1u) - 1u)), SourceSize() - 1);
+    const uint word = SourceWord(at, s);
     return (p.flags & 8u) != 0u ? To16(word) : (word >> (16u * half_of)) & 0xFFFFu;
 }
 
@@ -224,35 +292,106 @@ void PerTile() {
     imageStore(target, at, unpackUnorm4x8(value));
 }
 
+// THE GS PIXELS' TABLE (an upscaled target, the default; PS2HOST_GPU_SHUFFLE_TABLE=0 turns it off). The address
+// arithmetic - the view's halves, coverage, the texels' source GS pixels - is the same for all of a GS pixel's image
+// pixels (25 at 5x), and per image pixel it was 2.6 of the shuffles' 4.1 ms a picture (God of War II, P1's what-if on
+// 87de4a4; the copy alone, 1.5 ms, is this GPU's memory bandwidth). A GPU pays it per warp, so neither a loop over a
+// GS pixel's image pixels (7c04e3f: parallelism and coalescing lost) nor a shared tile of an 8x8 group (067e1aa:
+// ~2x2 GS pixels, the warp still issuing it all) saved it. Here a first dispatch (flags 256) of one invocation a GS
+// pixel writes each half's entry into `table` - (rx, ry) the pixel's place in the visit's rectangle, x 2 rx + h -
+// and the image pixels' dispatch (flags 512) reads it: 1 covered, 2 the texel's half of its word, bits 2-15 and
+// 16-31 its source GS pixel. The same values, the same pixels.
+layout(set = 2, binding = 0, rgba8) uniform image2D table;
+
+void TablePass() {
+    const uvec2 k = gl_GlobalInvocationID.xy;
+    if (k.x >= p.cols || k.y >= p.rows) return;
+    const uvec2 gs = uvec2(p.rx0, p.ry0) + k;
+    const bool native = (p.flags & 4u) != 0u;
+    for (uint h = 0u; h < 2u; ++h) {
+        uint entry = 0u;
+        if (h == 0u || !native) {
+            const ivec2 q = native ? ivec2(gs) : ivec2(Pixel16(Word32(p.dst_bp, p.dst_bw, gs) * 2u + h, p.view_bp,
+                                                                   p.dst_bw, p.dst_view));
+            uvec2 s;
+            uint half_of;
+            if (Covered(q) && SourceOf(q, s, half_of)) entry = 1u | half_of << 1u | s.x << 2u | s.y << 16u;
+        }
+        imageStore(table, ivec2(2u * k.x + h, k.y), unpackUnorm4x8(entry));
+    }
+}
+
+// The table's entry for half h of GS pixel `pixel`: false if not covered, else the texel (TexelOf's).
+bool TableTexel(uvec2 pixel, uint h, uvec2 sub, uvec2 sq, out uint v16) {
+    v16 = 0u;
+    const uvec2 k = pixel - uvec2(p.rx0, p.ry0);
+    const uint entry = packUnorm4x8(imageLoad(table, ivec2(2u * k.x + h, k.y)));
+    if ((entry & 1u) == 0u) return false;
+    v16 = TexelAt(uvec2((entry >> 2u) & 0x3FFFu, entry >> 16u), (entry >> 1u) & 1u, sub, sq);
+    return true;
+}
+
 void main() {
     if ((p.flags & 16u) != 0u) {
         PerTile();
         return;
     }
+    if ((p.flags & 256u) != 0u) {
+        TablePass();
+        return;
+    }
+    const bool from_table = (p.flags & 512u) != 0u;
     const uvec2 g = gl_GlobalInvocationID.xy;
     const uvec2 sq = uvec2(max(p.scale_x, 1024u), max(p.scale_y, 1024u));
     const uvec2 first = ScaleEdge(uvec2(p.rx0, p.ry0), sq);
     if (any(greaterThanEqual(first + g, ScaleEdge(uvec2(p.rx0 + p.cols, p.ry0 + p.rows), sq)))) return;
     const ivec2 at = ivec2(first + g);
     if (any(greaterThanEqual(at, imageSize(target)))) return;
-    const uvec2 pixel = ScaleBack(uvec2(at), sq), sub = uvec2(at) - ScaleEdge(pixel, sq);
+    // flags 32: PS2HOST_GPU_WHATIF_SHUFFLE=copy (diagnosis only, wrong pictures): the target's pixel and the
+    // source's at the same place read, the target's written - the traffic without the address arithmetic.
+    if ((p.flags & 32u) != 0u) {
+        const uint t = packUnorm4x8(imageLoad(target, at));
+        const uint s = SourceWord(min(at, SourceSize() - 1), uvec2(0u));
+        imageStore(target, at, unpackUnorm4x8((t & ~p.write16) | (s & p.write16)));
+        return;
+    }
+    const uvec2 pixel = ScaleBackFast(uvec2(at), sq), sub = uvec2(at) - ScaleEdge(pixel, sq);
     uint value = packUnorm4x8(imageLoad(target, at));
+    // flags 1024 (gs_renderer.cpp's FuseShuffles): a 32-bit target whose word's half the sprites cover takes the other
+    // half as its texel, and that other half this one - each half through FRAME's mask and TEXA (Written), both
+    // from the word as it was, at this image pixel. (Upscaled, the triplet itself went through a scratch image of
+    // its own, native scale - ScaleOf: 64 wide - each image pixel's half through the scratch's one pixel for its GS
+    // pixel; the swap is what the triplet does at the native scale, at each image pixel.)
+    if ((p.flags & 1024u) != 0u) {
+        const uint word = Word32(p.dst_bp, p.dst_bw, pixel);
+        bool any = false;
+        for (uint h = 0u; h < 2u; ++h)
+            any = any || Covered(ivec2(Pixel16(word * 2u + h, p.view_bp, p.dst_bw, p.dst_view)));
+        if (!any) return;
+        const uint lo = value & 0xFFFFu, hi = value >> 16u;
+        imageStore(target, at, unpackUnorm4x8(Written(lo, hi) | (Written(hi, lo) << 16u)));
+        return;
+    }
     if ((p.flags & 4u) != 0u) {
         // A 16-bit image: its pixel is the view's.
         const ivec2 q = ivec2(pixel);
         uint v16;
-        if (!Covered(q) || !TexelOf(q, sub, sq, v16)) return;
+        if (from_table ? !TableTexel(pixel, 0u, sub, sq, v16) : !Covered(q) || !TexelOf(q, sub, sq, v16)) return;
         imageStore(target, at, unpackUnorm4x8(From16(Written(To16(value), v16))));
         return;
     }
     // A 32-bit image: its word's two halves in the view. (Both texels read before either half is written - they may
     // be this very word's.)
-    const uint word = Word32(p.dst_bp, p.dst_bw, pixel);
     uint texel[2];
     bool covered[2];
-    for (uint h = 0u; h < 2u; ++h) {
-        const ivec2 q = ivec2(Pixel16(word * 2u + h, p.view_bp, p.dst_bw, p.dst_view));
-        covered[h] = Covered(q) && TexelOf(q, sub, sq, texel[h]);
+    if (from_table) {
+        for (uint h = 0u; h < 2u; ++h) covered[h] = TableTexel(pixel, h, sub, sq, texel[h]);
+    } else {
+        const uint word = Word32(p.dst_bp, p.dst_bw, pixel);
+        for (uint h = 0u; h < 2u; ++h) {
+            const ivec2 q = ivec2(Pixel16(word * 2u + h, p.view_bp, p.dst_bw, p.dst_view));
+            covered[h] = Covered(q) && TexelOf(q, sub, sq, texel[h]);
+        }
     }
     if (!covered[0] && !covered[1]) return;
     for (uint h = 0u; h < 2u; ++h) {

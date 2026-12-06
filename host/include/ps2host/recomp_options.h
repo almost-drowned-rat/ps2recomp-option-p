@@ -68,6 +68,19 @@ void SetButtons(unsigned confirm, unsigned back, unsigned reset = 0);
    page the top line opens; the maintainer 2026-11-26). A start-only line on LANGUAGE's page still counts for
    RESTART NEEDED. */
 void SetTopLines(bool language, bool button_mapping);
+
+/* RESTART NEEDED for a game menu of the port's own (God of War II's OPTIONS with LANGUAGE in it; P1's request
+   2026-12-06 - one implementation for every port). The start-only values: the engine's start-only settings (less
+   SetNoRestart's), the port lines with `restart`, and the keys added here - a value the port sets outside these pages
+   (`get` reads it now; God of War II: "game_language"). They are compared with how they were at the baseline: taken
+   the first time the pages open, NoteRestartBaseline (call it as the game's own menu opens; once a run, later calls
+   do nothing) or RestartNeeded is called. OpenRestartIfNeeded on leaving the game's menu: true = RESTART NEEDED is up
+   (row LATER), drawn and driven as every page (Lines / Input; RESTART NOW = RequestRestart, LATER / Back close it) -
+   the port leaves its menu once IsOpen() is false again. Every leave while they differ, after LATER too. */
+void AddRestartKey(const std::string& name, std::function<std::string()> get);
+void NoteRestartBaseline();
+bool RestartNeeded();
+bool OpenRestartIfNeeded();
 unsigned ConfirmButton();
 unsigned BackButton();
 unsigned ResetButton();

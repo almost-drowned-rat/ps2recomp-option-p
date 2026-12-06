@@ -253,6 +253,11 @@ private:
     struct Path {
         u64 tag_low = 0, tag_high = 0;
         u32 loops = 0, reg = 0, nregs = 0, format = 0;
+        // A PACKED vertex layout Words runs fused (kStqRgbaXyz...): 0 none, 1 ST NOP RGBA XYZ2, 2 ST RGBA XYZ2.
+        u32 fused = 0;
+        // A PACKED tag of vertices alone (BulkVertices): its last descriptor XYZ2 or XYZF2, the others RGBA, ST,
+        // UV, FOG or NOP - any game's layout.
+        bool bulk = false;
         bool in_packet = false;
         u32 pending[4] = {};
         u32 pending_count = 0;
@@ -299,6 +304,13 @@ private:
     void Packed(u32 descriptor, u64 low, u64 high);
     void Kick(bool draw);
     void Draw();
+    // Draw's batch way (on_draw_batch, not shared): the draw of the queue's vertices appended to the batch.
+    void BatchDraw(u64 prim, const Context* context);
+    void DrawRest();                                // Draw's way for a draw not batched (on_draw, trace, rasteriser)
+    /* A PACKED tag's vertices in one loop (Path::bulk, gs_draw.cpp): the latches, the vertex, its kick and its draw
+       as Packed / PushVertex / Kick / Draw take them, the tag's constant state once. Returns the words taken. */
+    u32 BulkVertices(Path& p, const u32* words, u32 count, u32 from);
+    bool BulkReady() const;
     void DrawSprite(const Job& job, int band, int bands);
     void DrawTriangle(const Job& job, int band, int bands);    void DrawLine(const Job& job, int band, int bands);
     /* `cov`: an AA1 edge pixel's coverage, 0-127 (its alpha; no depth written) - or -1, any other pixel. */
@@ -340,6 +352,14 @@ private:
     u32 xyz_source_ = 0;                        // ...and the last vertex (trace)
     Vertex queue_[3];
     u32 queued_ = 0;
+    // Shared vertices (Batching(), PS2HOST_GS_SHARED_VERTICES=1, off by default): each vertex written once, straight into
+    // batch_vertices_, the queue its indices there (queue_ unused) - a strip's triangles, a list's and sprites point
+    // into it (consecutive), no copy each; a fan's are copied. The queue's vertices are carried over when the batch
+    // is handed on (CarryQueue). God of War II 1080p (--sample-gs 37f46ba): the GS thread's vertex copies and a
+    // DrawCall built on the stack (store-forwarding stalls) ~15 %.
+    u32 queue_at_[3] = {};
+    bool Batching() const;
+    void CarryQueue();
     u32 strip_ = 0;                             // vertices since the primitive started
     // Image transfer progress.
     u32 trx_x_ = 0, trx_y_ = 0;

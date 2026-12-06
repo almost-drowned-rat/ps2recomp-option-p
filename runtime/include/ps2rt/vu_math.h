@@ -228,10 +228,11 @@ PS2RT_VU_INLINE void AlignLanes(__m128i& a, __m128i& b) {
 #endif
 
 /* `Daz`: the caller runs with DAZ and FTZ on (compiled VU code), so
-   ClampLanes does what CleanLanes would. */
-template <int Op, int Known = 0, bool Daz = false, bool Macro = false>
+   ClampLanes does what CleanLanes would. `Relaxed` (with Daz): the VU programs' code of the player's choice
+   (VuCoreT's - VU FLOAT, vu_core.h), PS2_VU_RELAXED where not given. */
+template <int Op, int Known = 0, bool Daz = false, bool Macro = false, int Relaxed = PS2_VU_RELAXED>
 PS2RT_VU_INLINE __m128i LanesSse(__m128i a, __m128i b, __m128i acc) {
-    constexpr bool kRelaxed = Macro ? PS2_VU_RELAXED_MACRO != 0 : Daz && PS2_VU_RELAXED != 0;
+    constexpr bool kRelaxed = Macro ? PS2_VU_RELAXED_MACRO != 0 : Daz && Relaxed != 0;
     if constexpr (kRelaxed && Op != kMax_ && Op != kMini) {
         if constexpr (Op == kAdd) return AsBits(_mm_add_ps(AsFloats(a), AsFloats(b)));
         else if constexpr (Op == kSub) return AsBits(_mm_sub_ps(AsFloats(a), AsFloats(b)));

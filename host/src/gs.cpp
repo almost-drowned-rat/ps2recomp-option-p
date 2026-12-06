@@ -156,6 +156,35 @@ void Gs::Words(int path, const u32* words, u32 count, u32 from) {
             i += 4 * qwords;
             continue;
         }
+        // A tag of vertices alone, at a loop's start, in one loop (BulkVertices) - whole loops only.
+        if (p.bulk && p.reg == 0 && p.pending_count == 0 && p.loops && count - i >= 4 * p.nregs && BulkReady()) {
+            i += BulkVertices(p, words + i, count - i, from == kNoSource ? kNoSource : from + 4 * i);
+            continue;
+        }
+        // PACKED vertices fused (Path::fused, at a loop's start): ST, (NOP,) RGBA, XYZ2 a loop - Packed's cases 2, 1
+        // and 5 inline, no descriptor switch each; the vertex through WriteRegister as Packed's. Not traced (the
+        // trace's sources).
+        if (p.fused && p.reg == 0 && p.pending_count == 0 && p.loops && !trace) {
+            const u32 n = p.fused == 1 ? 16 : 12;           // words a loop
+            const u32 rgba_at = p.fused == 1 ? 8 : 4, xyz_at = n - 4;
+            if (count - i >= n) {
+                while (p.loops && count - i >= n) {
+                    const u32* q = words + i;
+                    st_ = u64(q[0]) | u64(q[1]) << 32;      // ST, Q waiting for the RGBA
+                    q_ = AsFloat(q[2]);
+                    const u32* c = q + rgba_at;
+                    rgbaq_ = u64(c[0] & 0xFF) | u64(c[1] & 0xFF) << 8 | u64(c[2] & 0xFF) << 16 | u64(c[3] & 0xFF) << 24 |
+                             u64(q[2]) << 32;
+                    const u32* x = q + xyz_at;
+                    const u64 value = u64(x[0] & 0xFFFF) | u64(x[1] & 0xFFFF) << 16 | u64(x[2]) << 32;
+                    WriteRegister((x[3] >> 15) & 1 ? 0x0D : 0x05, value);   // XYZ2, XYZ3 with ADC
+                    --p.loops;
+                    i += n;
+                }
+                if (from != kNoSource) dma_source_ = from + 4 * (i - 1);
+                continue;
+            }
+        }
         // PACKED: the tag's quadwords in one loop, each straight to its register (Qword's case 0 without a call
         // and a tag check each - 2026-11-19: the GIF's parse was ~6 % of the GS thread in the hangar).
         if (p.pending_count == 0 && p.loops && p.format == 0 && count - i >= 4) {
@@ -194,6 +223,34 @@ void Gs::Qword(int path, u64 low, u64 high) {
         p.nregs = Bits(low, 60, 4);
         if (!p.nregs) p.nregs = 16;
         p.reg = 0;
+        // God of War II's strips (a PCSX2 dump of the 1080p fight: 73 % of all GIF data): ST NOP RGBA XYZ2 and
+        // ST RGBA XYZ2 - Words runs them fused (PCSX2's STQ/RGBA/XYZ packed handlers). PS2HOST_GS_FUSED=0: off.
+        // OFF by default (PS2HOST_GS_FUSED=1 on): exact, but P1's A/B on 4ef6fb3 found GS "at work" +0.7 ms and pics/s
+        // flat (the VIF1 worker the limit).
+        static const bool fused_on = [] {
+            const char* e = std::getenv("PS2HOST_GS_FUSED");
+            return e && *e == '1';
+        }();
+        p.fused = !fused_on || p.format != 0 ? 0
+                  : p.nregs == 4 && (high & 0xFFFF) == 0x51F2 ? 1
+                  : p.nregs == 3 && (high & 0xFFF) == 0x512 ? 2 : 0;
+        // Bulk (BulkVertices; PS2HOST_GS_BULK=0 off): a PACKED tag whose loop is latches then one vertex - its last
+        // descriptor XYZ2 or XYZF2, the others RGBA, ST, UV, FOG or NOP. Any game's layout; anything else (A+D,
+        // XYZ3, PRIM, a vertex mid-loop) goes register by register.
+        static const bool bulk_on = [] {
+            const char* e = std::getenv("PS2HOST_GS_BULK");
+            return !(e && *e == '0');
+        }();
+        p.bulk = false;
+        if (bulk_on && p.format == 0) {
+            const u32 last = u32(high >> (4 * (p.nregs - 1))) & 15;
+            bool ok = last == 0x4 || last == 0x5;
+            for (u32 r = 0; ok && r + 1 < p.nregs; ++r) {
+                const u32 d = u32(high >> (4 * r)) & 15;
+                ok = d == 0x1 || d == 0x2 || d == 0x3 || d == 0xA || d == 0xF;
+            }
+            p.bulk = ok;
+        }
         q_ = 1.0f;
         ++tags_[path];
         if (trace)
@@ -310,12 +367,38 @@ void Gs::WriteRegister(u32 address, u64 value) {
     }
 }
 
+// PS2HOST_HALF_OFFSET=1: a field's half-pixel offset kept (PushVertex).
+const bool kHalfOffset = std::getenv("PS2HOST_HALF_OFFSET") != nullptr;
+
 /* A vertex: position from XYZ(F)2/3, the rest latched (WriteRegister's, and Packed's straight - no generation step,
    no second dispatch: 2026-12-03, the GS front end ~3 ms of God of War II's 1080p frame). */
 void Gs::PushVertex(u32 address, u64 value) {
             if (trace) xyz_source_ = dma_source_ ? dma_source_ : g_dma_source;
             const Context& c = Ctx();
-            Vertex v;
+            // Shared vertices (gs.h): written in place in the batch, the queue its indices.
+            const bool shared = Batching();
+            if (shared && batch_vertices_.size() >= 8192) {
+                if (!batch_calls_.empty()) FlushDraws();    // (carries the queue over)
+                else CarryQueue();
+            }
+            // In place (not shared): the queue shifted first, the vertex written straight into its slot - built on the
+            // stack with narrow stores and copied with wide loads it stalled every vertex (store forwarding: 7 % of
+            // the GS thread on that one copy, P1's --sample-gs on 4ef6fb3). PS2HOST_GS_VERTEX_SCRATCH=1: as before.
+            static const bool via_scratch = [] {
+                const char* e = std::getenv("PS2HOST_GS_VERTEX_SCRATCH");
+                return e && *e == '1';
+            }();
+            Vertex scratch;
+            u32 at = 0;
+            if (shared) {
+                at = u32(batch_vertices_.size());
+                batch_vertices_.emplace_back();
+            } else if (!via_scratch && queued_ == 3) {  // keep the newest two
+                queue_[0] = queue_[1];
+                queue_[1] = queue_[2];
+                queued_ = 2;
+            }
+            Vertex& v = shared ? batch_vertices_.back() : via_scratch ? scratch : queue_[queued_];
             const bool f = address == 0x04 || address == 0x0C;
             v.x = (float(Bits(value, 0, 16)) - float(Bits(c.xyoffset, 0, 16))) / 16.0f;
             // Field mode: a game draws one field half a pixel lower than the
@@ -323,8 +406,7 @@ void Gs::PushVertex(u32 address, u64 value) {
             // the lines. Shown a field at a time on a progressive screen that
             // shook the picture up and down; drawn on the whole pixel, both
             // fields stand still (PS2HOST_HALF_OFFSET=1 keeps the console's).
-            static const bool half_offset = std::getenv("PS2HOST_HALF_OFFSET") != nullptr;
-            const u32 ofy = FieldMode() && !half_offset ? Bits(c.xyoffset, 32, 16) & ~15u : Bits(c.xyoffset, 32, 16);
+            const u32 ofy = FieldMode() && !kHalfOffset ? Bits(c.xyoffset, 32, 16) & ~15u : Bits(c.xyoffset, 32, 16);
             v.y = (float(Bits(value, 16, 16)) - float(ofy)) / 16.0f;
             v.z = f ? Bits(value, 32, 24) : u32(value >> 32);
             v.fog = f ? u8(value >> 56) : fog_;
@@ -334,13 +416,122 @@ void Gs::PushVertex(u32 address, u64 value) {
             v.t = AsFloat(u32(st_ >> 32));
             v.u = Bits(uv_, 0, 14);
             v.v = Bits(uv_, 16, 14);
-            if (queued_ == 3) {                         // keep the newest two
-                queue_[0] = queue_[1];
-                queue_[1] = queue_[2];
-                queued_ = 2;
+            if (shared) {
+                if (queued_ == 3) {                     // keep the newest two
+                    queue_at_[0] = queue_at_[1];
+                    queue_at_[1] = queue_at_[2];
+                    queued_ = 2;
+                }
+                queue_at_[queued_++] = at;
+            } else if (via_scratch) {
+                if (queued_ == 3) {                     // keep the newest two
+                    queue_[0] = queue_[1];
+                    queue_[1] = queue_[2];
+                    queued_ = 2;
+                }
+                queue_[queued_++] = v;
+            } else {
+                ++queued_;                              // (written in place above)
             }
-            queue_[queued_++] = v;
             Kick(address == 0x04 || address == 0x05);
+}
+
+/* BulkVertices' conditions: draws batched (on_draw_batch, Draw's batch way, not shared vertices), no rasteriser,
+   no trace, and PRIM a triangle list, strip or fan (the kicks BulkVertices does itself). */
+bool Gs::BulkReady() const {
+    if (!batch_draws || !on_draw_batch || rasterize || trace || Batching()) return false;
+    const u32 type = u32(Prim() & 7);
+    return type >= 3 && type <= 5;
+}
+
+/* A PACKED tag of vertices alone (Path::bulk): whole loops, each its latches as Packed takes them (RGBA with Q from
+   ST, ST, UV, FOG through its register), then its vertex as WriteRegister / PushVertex / Kick / Draw take it - the
+   same registers, queue, draws and batch - with what stays the same through the tag worked out once: PRIM, the
+   context and its XYOFFSET (only vertex registers are written in it: no generation, no PRIM, no context change; a
+   flush of the batch changes none of them). Big lever R2 (gow2 docs/gs_raw_vertex_design_2026-12-03.md): the
+   front end was ~40 % of God of War II's GS thread, five calls a vertex. */
+u32 Gs::BulkVertices(Path& p, const u32* words, u32 count, u32 from) {
+    const u32 n = p.nregs, per = 4 * n;
+    const u64 prim = Prim();
+    const u32 type = u32(prim & 7);
+    const Context& c = Ctx();
+    const float ox = float(Bits(c.xyoffset, 0, 16));
+    const float oy = float(FieldMode() && !kHalfOffset ? Bits(c.xyoffset, 32, 16) & ~15u : Bits(c.xyoffset, 32, 16));
+    const u64 tag_high = p.tag_high;
+    const bool xyzf = ((tag_high >> (4 * (n - 1))) & 15) == 0x4;
+    u32 used = 0;
+    while (p.loops && count - used >= per) {
+        const u32* q = words + used;
+        for (u32 r = 0; r + 1 < n; ++r) {
+            const u32* w = q + 4 * r;
+            switch (u32(tag_high >> (4 * r)) & 15) {
+                case 0x1: {                             // RGBA, Q from ST
+                    if (from != kNoSource) rgba_source_ = from + 4 * (used + 4 * r + 3);
+                    u32 qbits;
+                    std::memcpy(&qbits, &q_, 4);
+                    rgbaq_ = u64(w[0] & 0xFF) | u64(w[1] & 0xFF) << 8 | u64(w[2] & 0xFF) << 16 |
+                             u64(w[3] & 0xFF) << 24 | u64(qbits) << 32;
+                    break;
+                }
+                case 0x2:                               // ST, Q waiting for the next RGBA
+                    st_ = u64(w[0]) | u64(w[1]) << 32;
+                    q_ = AsFloat(w[2]);
+                    break;
+                case 0x3: uv_ = u64(w[0] & 0x3FFF) | u64(w[1] & 0x3FFF) << 16; break;
+                case 0xA:                               // FOG: its register (a vertex one - no generation)
+                    ++register_writes_[0x0A];
+                    fog_ = u8(w[3] >> 4);
+                    break;
+                default: break;                         // NOP
+            }
+        }
+        // The vertex: XYZF2 / XYZ2 (XYZF3 / XYZ3 with ADC: queued, not drawn), as Packed's value and PushVertex.
+        const u32* x = q + 4 * (n - 1);
+        const bool adc = (x[3] >> 15) & 1;
+        const u32 address = xyzf ? (adc ? 0x0C : 0x04) : (adc ? 0x0D : 0x05);
+        ++register_writes_[address];
+        if (queued_ == 3) {                             // keep the newest two (PushVertex)
+            queue_[0] = queue_[1];
+            queue_[1] = queue_[2];
+            queued_ = 2;
+        }
+        Vertex& v = queue_[queued_];
+        v.x = (float(x[0] & 0xFFFF) - ox) / 16.0f;
+        v.y = (float(x[1] & 0xFFFF) - oy) / 16.0f;
+        if (xyzf) {
+            v.z = (x[2] >> 4) & 0xFFFFFF;
+            v.fog = u8(x[3] >> 4);
+        } else {
+            v.z = x[2];
+            v.fog = fog_;
+        }
+        v.r = u8(rgbaq_); v.g = u8(rgbaq_ >> 8); v.b = u8(rgbaq_ >> 16); v.a = u8(rgbaq_ >> 24);
+        v.q = AsFloat(u32(rgbaq_ >> 32));
+        v.s = AsFloat(u32(st_));
+        v.t = AsFloat(u32(st_ >> 32));
+        v.u = Bits(uv_, 0, 14);
+        v.v = Bits(uv_, 16, 14);
+        ++queued_;
+        // Kick (types 3-5 only: BulkReady), then Draw's batch way.
+        if (queued_ == 3) {
+            if (!adc) {
+                ++primitives_;
+                setup_stale_ = true;
+                BatchDraw(prim, &c);
+            }
+            if (type == 3) {
+                queued_ = 0;
+            } else if (type == 4) {
+                queue_[0] = queue_[1]; queue_[1] = queue_[2]; queued_ = 2;
+            } else {
+                queue_[1] = queue_[2]; queued_ = 2;
+            }
+        }
+        --p.loops;
+        used += per;
+    }
+    if (from != kNoSource) dma_source_ = from + 4 * (used - 1);
+    return used;
 }
 
 /* WriteRegister's other registers (all but PRIM, RGBAQ, ST, UV and the vertices'). */

@@ -221,7 +221,13 @@ MipChoice ChooseLevel(u32 m, float q) {
 
 void Gs::Kick(bool draw) {
     const u32 type = Prim() & 7;
+    const bool shared = Batching();
     auto shift = [&](int keep_first) {
+        if (shared) {
+            if (keep_first) { queue_at_[1] = queue_at_[2]; queued_ = 2; }
+            else { queue_at_[0] = queue_at_[1]; queue_at_[1] = queue_at_[2]; queued_ = 2; }
+            return;
+        }
         if (keep_first) { queue_[1] = queue_[2]; queued_ = 2; }
         else { queue_[0] = queue_[1]; queue_[1] = queue_[2]; queued_ = 2; }
     };
@@ -238,7 +244,8 @@ void Gs::Kick(bool draw) {
         case 2:                                         // line strip
             if (queued_ < 2) return;
             if (draw) Draw();
-            queue_[0] = queue_[1];
+            if (shared) queue_at_[0] = queue_at_[1];
+            else queue_[0] = queue_[1];
             queued_ = 1;
             break;
         case 3:                                         // triangle
@@ -306,7 +313,31 @@ void Gs::FlushDraws() {
     on_draw_batch(batch_calls_.data(), batch_calls_.size());
     if (stats) stats_batch_ticks += ps2rt::Ticks() - began, ++stats_batches;
     batch_calls_.clear();
+    if (Batching()) CarryQueue();
+    else batch_vertices_.clear();
+}
+
+// PS2HOST_GS_SHARED_VERTICES=1: shared vertices (Batching). OFF by default: exact (63/63 5x and native), but P1's
+// interleaved A/B on 589bac1 (1080p 120 Hz, early events) 78.1 vs 81.4 pictures a second - the front end's saving
+// went to OnDraw (+~130 ns a draw, mostly the fast path's misses; cause not found yet).
+const bool kSharedVertices = [] {
+    const char* e = std::getenv("PS2HOST_GS_SHARED_VERTICES");
+    return e && *e == '1';
+}();
+
+bool Gs::Batching() const { return kSharedVertices && batch_draws && on_draw_batch && !rasterize && !trace; }
+
+/* The batch's vertices dropped but the queue's (shared vertices): they move to its start. */
+void Gs::CarryQueue() {
+    Vertex kept[3];
+    const u32 n = std::min<u32>(queued_, 3);
+    for (u32 i = 0; i < n; ++i)
+        if (queue_at_[i] < batch_vertices_.size()) kept[i] = batch_vertices_[queue_at_[i]];
     batch_vertices_.clear();
+    for (u32 i = 0; i < n; ++i) {
+        batch_vertices_.push_back(kept[i]);
+        queue_at_[i] = i;
+    }
 }
 
 void Gs::Draw() {
@@ -325,10 +356,54 @@ void Gs::Draw() {
     if (rasterize) Prepare();
     else setup_stale_ = true;
 #endif
-    // Kept for on_draw_batch (gs.h): appended while the generation, PRIM and context are the batch's.
-    if (batch_draws && on_draw_batch && !rasterize && !trace) {
+    // Kept for on_draw_batch (gs.h), shared vertices: the queue's are in the batch already - pointed at where they
+    // lie one after another (a strip's, a list's, a sprite's), copied after the rest where not (a fan's). The
+    // DrawCall written in place (one built on the stack and copied was a store-forwarding stall each draw).
+    if (Batching()) {
         const u64 prim = Prim();
         const Context* context = &Ctx();
+        if (!batch_calls_.empty() &&
+            (generation_ != batch_generation_ || prim != batch_prim_ || context != batch_context_))
+            FlushDraws();                       // (carries the queue over: its indices change)
+        if (batch_calls_.empty()) {
+            batch_generation_ = generation_;
+            batch_prim_ = prim;
+            batch_context_ = context;
+            NoteDisplayDraw();                  // (the same for every draw of the batch: its context's FRAME)
+        }
+        const u32 n = std::min<u32>(queued_, 3);
+        bool consecutive = true;
+        for (u32 i = 1; i < n; ++i) consecutive = consecutive && queue_at_[i] == queue_at_[0] + i;
+        u32 first = queue_at_[0];
+        if (!consecutive) {
+            Vertex copy[3];
+            for (u32 i = 0; i < n; ++i) copy[i] = batch_vertices_[queue_at_[i]];
+            first = u32(batch_vertices_.size());
+            batch_vertices_.insert(batch_vertices_.end(), copy, copy + n);
+        }
+        batch_calls_.emplace_back();
+        DrawCall& d = batch_calls_.back();
+        d.prim = prim;
+        d.context = context;
+        d.texa = texa_;
+        d.vertices = reinterpret_cast<const Vertex*>(std::uintptr_t(first));     // (an offset until FlushDraws)
+        d.count = queued_;
+        d.fogcol = fogcol_;
+        d.pabe = (pabe_ & 1) != 0;
+        d.colclamp = (colclamp_ & 1) != 0;
+        d.generation = generation_;
+        return;
+    }
+    if (batch_draws && on_draw_batch && !rasterize && !trace) {
+        BatchDraw(Prim(), &Ctx());
+        return;
+    }
+    NoteDisplayDraw();                          // a game that never flips: its pictures (NoteBlankForPictures)
+    DrawRest();
+}
+
+void Gs::BatchDraw(u64 prim, const Context* context) {
+    {
         if (!batch_calls_.empty() &&
             (generation_ != batch_generation_ || prim != batch_prim_ || context != batch_context_ ||
              batch_vertices_.size() + queued_ > 8192))
@@ -339,14 +414,25 @@ void Gs::Draw() {
             batch_context_ = context;
             NoteDisplayDraw();                  // (the same for every draw of the batch: its context's FRAME)
         }
-        // (The vertices' offset in .vertices until FlushDraws points it into batch_vertices_.)
-        batch_calls_.push_back(DrawCall{prim, context, texa_,
-                                        reinterpret_cast<const Vertex*>(std::uintptr_t(batch_vertices_.size())),
-                                        queued_, fogcol_, (pabe_ & 1) != 0, (colclamp_ & 1) != 0, generation_});
+        // (The vertices' offset in .vertices until FlushDraws points it into batch_vertices_.) The DrawCall written
+        // in place: built on the stack with narrow stores and copied with wide loads it stalled each draw
+        // (std::_Construct_in_place 7.4 % of God of War II's GS thread, P1's --sample-gs on 37f46ba).
+        batch_calls_.emplace_back();
+        DrawCall& d = batch_calls_.back();
+        d.prim = prim;
+        d.context = context;
+        d.texa = texa_;
+        d.vertices = reinterpret_cast<const Vertex*>(std::uintptr_t(batch_vertices_.size()));
+        d.count = queued_;
+        d.fogcol = fogcol_;
+        d.pabe = (pabe_ & 1) != 0;
+        d.colclamp = (colclamp_ & 1) != 0;
+        d.generation = generation_;
         batch_vertices_.insert(batch_vertices_.end(), queue_, queue_ + queued_);
-        return;
     }
-    NoteDisplayDraw();                          // a game that never flips: its pictures (NoteBlankForPictures)
+}
+
+void Gs::DrawRest() {
     if (on_draw) {
         Finish();                               // the second renderer reads local memory as of now
         on_draw(DrawCall{Prim(), &Ctx(), texa_, queue_, queued_, fogcol_, (pabe_ & 1) != 0, (colclamp_ & 1) != 0,

@@ -867,6 +867,24 @@ void RecompOptionsPagesNavigate() {
     options::Open();
     options::Input(0, 0x4000u);
     Check(!options::IsOpen(), "the start-only port line as it began: no RESTART NEEDED");
+    // A start-only value set in the game's own menu (God of War II's LANGUAGE in its OPTIONS, P1 2026-12-06).
+    {
+        static std::string game_language = "en";
+        options::AddRestartKey("game_language", [] { return game_language; });
+        Check(!options::RestartNeeded(), "a restart key as it was added: no restart needed");
+        Check(!options::OpenRestartIfNeeded() && !options::IsOpen(), "nothing changed: the game's menu just closes");
+        game_language = "de";
+        Check(options::RestartNeeded(), "the game's LANGUAGE changed: restart needed");
+        Check(options::OpenRestartIfNeeded() && options::CurrentPage() == options::kRestart &&
+                  options::CurrentRow() == 1,
+              "leaving the game's menu: RESTART NEEDED up, on LATER");
+        options::Input(0, 0x4000u);                                 // Back (as LATER)
+        Check(!options::IsOpen(), "Back closes RESTART NEEDED");
+        Check(options::OpenRestartIfNeeded(), "every leave while it differs, after LATER too");
+        options::Close();
+        game_language = "en";
+        Check(!options::RestartNeeded(), "back as the run began: no restart needed");
+    }
     // Reset on the face button the game's menus leave free (the maintainer 2026-11-26).
     options::SetButtons(0x4000u, 0x1000u);
     Check(options::ResetButton() == 0x8000u, "back on Triangle (God of War II): reset on Square");
@@ -3020,6 +3038,44 @@ void ScratchpadDestinationChain() {
           "SPR_FROM destination chain: MADR, SADR after the end tag, STR clear");
 }
 
+/* The EE FPU's inline forms (generated.h) give the out-of-line forms' bits: random patterns and the edges - zeros,
+   denormals, exponent 255, results near FLT_MIN, FLT_MAX and 2**128, cancellations. */
+void EeFpuInlineMatchesOutOfLine() {
+    if (!generated::g_ee_fpu_inline) return;        // (PS2RT_EE_ROUND_NEAREST / PS2RT_EE_FPU_SLOW: nothing inline)
+    static const u32 edges[] = {0x00000000u, 0x80000000u, 0x00000001u, 0x807FFFFFu, 0x00800000u, 0x80800000u,
+                                0x3F800000u, 0xBF800000u, 0x3F800001u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F800000u,
+                                0xFF800000u, 0x7FFFFFFFu, 0x5F800000u, 0x1F800000u, 0x20000000u, 0x3F7FFFFFu,
+                                0x4B800000u, 0x33800000u, 0x7F000000u, 0x00FFFFFFu, 0x3EAAAAABu, 0xC0490FDBu};
+    std::uint64_t x = 0x9E3779B97F4A7C15ull;
+    auto next = [&] {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        const u32 r = u32(x);
+        switch ((x >> 40) & 7u) {
+            case 0: return edges[(x >> 44) % (sizeof edges / sizeof edges[0])];
+            case 1: return (r & 0x807FFFFFu) | (u32(0x60u + ((x >> 48) & 0x3Fu)) << 23);   // near 2**-30..2**33
+            case 2: return (r & 0x807FFFFFu) | (u32(0xF0u + ((x >> 48) & 0x0Fu)) << 23);   // near the top
+            case 3: return (r & 0x807FFFFFu) | (u32(0x00u + ((x >> 48) & 0x0Fu)) << 23);   // near the bottom
+            default: return r;
+        }
+    };
+    int bad = 0;
+    for (int i = 0; i < 2000000 && bad < 5; ++i) {
+        const u32 a = next(), b = next(), c = next();
+        const bool ok = generated::FloatAdd(a, b) == generated::FloatAddSlow(a, b) &&
+                        generated::FloatSub(a, b) == generated::FloatSubSlow(a, b) &&
+                        generated::FloatSub(a, a) == generated::FloatSubSlow(a, a) &&
+                        generated::FloatMul(a, b) == generated::FloatMulSlow(a, b) &&
+                        generated::FloatMulAdd(c, a, b) == generated::FloatMulAddSlow(c, a, b) &&
+                        generated::FloatMulSub(c, a, b) == generated::FloatMulSubSlow(c, a, b) &&
+                        generated::FloatValue(a) == generated::FloatValueSlow(a);
+        if (!ok) {
+            std::printf("  EE FPU inline differs: a %08X b %08X c %08X\n", unsigned(a), unsigned(b), unsigned(c));
+            ++bad;
+        }
+    }
+    Check(bad == 0, "the EE FPU's inline forms give the out-of-line forms' bits");
+}
+
 int main() {
     // The tests check the host as it ships: diagnosis switches a run's environment may carry (port.py runs them in
     // it) are cleared first - PS2HOST_SPU_NO_MIX made twelve SPU2 tests fail (P1's A/B, 2026-12-02).
@@ -3032,6 +3088,7 @@ int main() {
 #endif
     }
     SettingsReadPastAByteOrderMark();
+    EeFpuInlineMatchesOutOfLine();
     GsAntialiasesTriangleEdges();
     GuestBlankRateIsTheSettings();
     VuClampLanesKeepsTheSign();

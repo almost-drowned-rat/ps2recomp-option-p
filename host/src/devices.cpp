@@ -51,6 +51,7 @@
 #include "ps2host/path3.h"
 #include "ps2host/music.h"
 #include "ps2host/run.h"
+#include "ps2host/vif1_split.h"
 #include "ps2host/settings.h"
 #include "ps2host/vif.h"
 #include "ps2host/vu.h"
@@ -93,6 +94,25 @@ constexpr u32 kGsCsr = 0x12001000u;
 constexpr u32 kGsSiglblid = 0x12001080u;
 std::atomic<u32> g_gs_csr_events{0};    // CSR bit 0 SIGNAL, 1 FINISH: set by the GS thread, cleared by a CSR write
 std::atomic<u64> g_gs_siglblid{0};      // SIGLBLID: SIGNAL's ID (low word), LABEL's (high)
+
+// A GS event's effect (SIGNAL 0x60, FINISH 0x61, LABEL 0x62; the A+D value: ID low word, mask high): SIGLBLID,
+// CSR's bit and the GS interrupt unless GsPutIMR masks it. From the GS thread (on_event) or, with early events,
+// from the producer as it hands the write on (SetGsEarlyEvents).
+void RaiseGsEvent(u32 address, u64 value) {
+    const u64 id = value & 0xFFFFFFFFu, mask = value >> 32;
+    if (address == 0x62) {
+        const u64 old = g_gs_siglblid.load(std::memory_order_relaxed);
+        g_gs_siglblid.store((old & ~(mask << 32)) | ((id & mask) << 32), std::memory_order_relaxed);
+        return;
+    }
+    const u32 bit = address == 0x60 ? 1u : 2u;
+    if (address == 0x60) {
+        const u64 old = g_gs_siglblid.load(std::memory_order_relaxed);
+        g_gs_siglblid.store((old & ~mask) | (id & mask), std::memory_order_relaxed);
+    }
+    g_gs_csr_events.fetch_or(bit, std::memory_order_release);
+    if (!(KernelGsImr() & (bit << 8))) PostIntc(0);
+}
 constexpr u32 kGifStat = 0x10003020u;
 constexpr u32 kGifStatM3P = 1u << 1;
 constexpr u32 kGifStatFqcShift = 24, kGifStatFqc = 0x1Fu << kGifStatFqcShift;
@@ -349,7 +369,10 @@ std::shared_ptr<ChainCopy> NewChainCopy() {
     copy->runs.clear();
     return std::shared_ptr<ChainCopy>(copy, [](ChainCopy* done) {
         std::lock_guard<std::mutex> hold(g_chain_pool_lock);
-        if (g_chain_pool.size() < 16) g_chain_pool.push_back(done);
+        // Room for a frame's pieces and more (God of War II at 1080p/120: ~40 pieces of 16384 words a frame, the
+        // worker up to two frames behind - with 16 the rest were freed on the worker and allocated again on the
+        // EE, 2 % _free_base in the worker, P1's sample 2026-12-05).
+        if (g_chain_pool.size() < 128) g_chain_pool.push_back(done);
         else delete done;
     });
 }
@@ -389,12 +412,43 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe, int unwritten = kUn
     // the console its data is taken).
     const bool queued = Vif1Async() && (ch.base == 0x10009000u || ch.base == 0x1000A000u);
     auto copy = queued ? NewChainCopy() : nullptr;
+    // VIF1's words handed to the worker in pieces as the chain is walked (a piece each kStreamWords), not at the
+    // transfer's end: the worker starts at once instead of waiting out the whole copy (God of War II 1080p: a
+    // third of the worker's empty time was the EE copying a transfer, P1 timeline 2026-12-04). The same words in
+    // the same order. PS2HOST_VIF1_STREAM_WORDS=0: whole transfers as before; =n another piece size.
+    static const std::size_t kStreamWords = [] {
+        const char* e = std::getenv("PS2HOST_VIF1_STREAM_WORDS");
+        return e ? std::size_t(std::strtoull(e, nullptr, 10)) : std::size_t(16384);
+    }();
+    auto run_vif1 = [](std::shared_ptr<ChainCopy> piece) {
+        Vif1Run([piece] {
+            const u32* at = piece->words.data();
+            for (const auto& [count, from] : piece->runs) {
+                Vif1().Words(at, count, from);
+                at += count;
+            }
+        });
+    };
     if (queued)
-        sink = [copy, to_vif1, &vif1_masks](const u32* words, u32 count, u32 from) {
-            if (to_vif1) g_vif1_walker.Words(words, count, &vif1_masks);
+        sink = [&copy, &run_vif1, to_vif1, &vif1_masks](const u32* words, u32 count, u32 from) {
+            // The walk over the copy, not the guest's words (P 2026-12-06): it read a VIFcode's word in guest memory
+            // after skipping its data - a cache miss each, 74 % of VifWalker::Words' samples, Words 6.1 % of God of
+            // War II's EE thread (P1's sample on a762e93); the copy streams them in, the walk then reads them from
+            // the cache. The same words, the same masks. PS2HOST_VIF1_WALK_COPY=0: the walk first, as before.
+            static const bool walk_copy = [] {
+                const char* e = std::getenv("PS2HOST_VIF1_WALK_COPY");
+                return !(e && *e == '0');
+            }();
+            if (to_vif1 && !walk_copy) g_vif1_walker.Words(words, count, &vif1_masks);
+            const std::size_t at = copy->words.size();
             copy->words.insert(copy->words.end(), words, words + count);
+            if (to_vif1 && walk_copy) g_vif1_walker.Words(copy->words.data() + at, count, &vif1_masks);
             copy->runs.emplace_back(count, from);
             g_chain_words += count;
+            if (to_vif1 && kStreamWords && copy->words.size() >= kStreamWords) {
+                run_vif1(std::move(copy));
+                copy = NewChainCopy();
+            }
         };
     char text[160] = "";
     try {
@@ -428,10 +482,21 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe, int unwritten = kUn
         }
         if (queued) {
             Vif1Run([copy, gif, fifo] {
+                if (gif) {
+                    // PATH3 (and GIF_STAT's FQC, which MSKPATH3 decides): with the split stage 2's, in turn.
+                    Vif1Forward([copy, fifo] {
+                        const u32* at = copy->words.data();
+                        for (const auto& [count, from] : copy->runs) {
+                            Path3Kept(at, count, from, copy);
+                            at += count;
+                        }
+                        fifo();
+                    });
+                    return;
+                }
                 const u32* at = copy->words.data();
                 for (const auto& [count, from] : copy->runs) {
-                    if (gif) Path3Kept(at, count, from, copy);
-                    else Vif1().Words(at, count, from);
+                    Vif1().Words(at, count, from);
                     at += count;
                 }
                 fifo();
@@ -646,6 +711,22 @@ void FrameTimes(u64 frame) {
                       int(100.0 * double(gs_us - last_gs_us) / 1e6 / seconds + 0.5));
     last_worker_us = worker_us;
     last_gs_us = gs_us;
+    // PS2HOST_VIF1_SPLIT: the worker's own share (stage 1: VIFcodes, UNPACK) - "VIF1's worker busy" is stage 2's.
+    static u64 last_stage1_us = 0;
+    if (const u64 stage1_us = Vif1Stage1BusyMicroseconds(); stage1_us && seconds > 0) {
+        const std::size_t used = std::strlen(job_text);
+        std::snprintf(job_text + used, sizeof job_text - used, ", stage 1 busy %d%%",
+                      int(100.0 * double(stage1_us - last_stage1_us) / 1e6 / seconds + 0.5));
+        last_stage1_us = stage1_us;
+    }
+    // Stage 2's (or the worker's) waits for the GS thread - inside its busy share above: GS-bound, not VU1-bound.
+    static u64 last_gs_wait_ns = 0;
+    if (const u64 gs_wait_ns = GsVif1WaitNanoseconds(); seconds > 0 && gs_wait_ns != last_gs_wait_ns) {
+        const std::size_t used = std::strlen(job_text);
+        std::snprintf(job_text + used, sizeof job_text - used, ", VIF1 waiting for the GS %d%%",
+                      int(100.0 * double(gs_wait_ns - last_gs_wait_ns) / 1e9 / seconds + 0.5));
+        last_gs_wait_ns = gs_wait_ns;
+    }
     // The EE's waits for the worker, when it waited at all.
     static u64 last_join = 0, last_behind = 0, last_full = 0;
     u64 join = 0, behind = 0, full = 0;
@@ -659,6 +740,21 @@ void FrameTimes(u64 frame) {
     last_join = join;
     last_behind = behind;
     last_full = full;
+    // The worker's own waits for work: how often its queue ran empty, its time asleep, the wake's delay.
+    static u64 last_empties = 0, last_idle_us = 0, last_wake_us = 0;
+    u64 empties = 0, worker_idle_us = 0, wake_us = 0;
+    Vif1IdleCounts(&empties, &worker_idle_us, &wake_us);
+    if (seconds > 0 && empties != last_empties) {
+        const u64 n = empties - last_empties;
+        const std::size_t used = std::strlen(job_text);
+        std::snprintf(job_text + used, sizeof job_text - used,
+                      ", VIF1's worker empty %.0f/s (asleep %d%%, wake %.1f us each)", double(n) / seconds,
+                      int(100.0 * double(worker_idle_us - last_idle_us) / 1e6 / seconds + 0.5),
+                      double(wake_us - last_wake_us) / double(n));
+    }
+    last_empties = empties;
+    last_idle_us = worker_idle_us;
+    last_wake_us = wake_us;
     static u64 last_gpu_us = 0;
     const u64 gpu_us = GpuBusyMicroseconds();
     if (gpu_us != last_gpu_us && seconds > 0) {
@@ -1044,7 +1140,9 @@ void FrameDone(u64 frame) {
     // Time passes: unmasked, PATH3 sends what it still holds (in turn with
     // VIF1's, whose state PATH3's is).
     Vif1Run([] {
-        if (!g_path3_masked && !g_path3_held.empty()) ReleasePath3(true);
+        Vif1Forward([] {
+            if (!g_path3_masked && !g_path3_held.empty()) ReleasePath3(true);
+        });
     });
     if (g_until_frame && frame >= g_until_frame && !g_until_reached) {
         g_until_reached = true;
@@ -1132,14 +1230,14 @@ bool Vif1Guess(u32 address, u32* value) {
     g_guessed_last = address;
     const u32 guess = g_gif_shadow.value;
     ++g_guesses;
-    Vif1Run([guess] {
+    Vif1Run([guess] { Vif1Forward([guess] {
         const u32 actual = *Register(kGifStat);
         if (actual == guess) return;
         g_guessing_off = true;
         if (g_wrong.fetch_add(1) < 8)
             std::fprintf(stderr, "[vif1] GIF_STAT guessed 0x%08X, held 0x%08X: no more guesses\n", unsigned(guess),
                          unsigned(actual));
-    });
+    }); });
     *value = guess;
     return true;
 }
@@ -1383,7 +1481,20 @@ void InstallDevices() {
     // it (bit 8 SIGMSK, 9 FINISHMSK). God of War II sets a flag, kicks its draw list (FINISH at its end) and
     // waits for its handler to see CSR.FINISH. SIGNAL and LABEL write SIGLBLID's ID under their mask. The GS
     // does not stall on a second SIGNAL here.
+    // Early events (real time, VIF1's worker; default ON since 2026-12-05 - God of War II 1080p 120 Hz +12 % with the
+    // stream, 63/63 pixel-exact, P1's glitch look clean; PS2HOST_GS_EARLY_EVENTS=0 off): raised as the worker hands
+    // the write to the GS thread's ring, not when the GS thread reaches it (gs_thread.cpp g_early_event; PCSX2's
+    // MTVU does the same). The GS's own on_event then leaves them.
+    static const bool early = [] {
+        const char* e = std::getenv("PS2HOST_GS_EARLY_EVENTS");
+        return !(e && *e == '0');
+    }();
+    if (early)
+        SetGsEarlyEvents([](u32 address, u64 value) {
+            if (Vif1Async()) RaiseGsEvent(address, value);
+        });
     gs::TheGs().on_event = [](u32 address, u64 value) {
+        if (early && Vif1Async()) return;      // raised already, in the stream's order (above)
         // PS2HOST_GS_EVENT_DELAY_US=<n> (diagnosis): the GS thread waits that long before SIGNAL / FINISH take
         // effect - a GS as slow as the software one under --gpu (God of War II hung under --gpu only, its pictures
         // one a blank against the software GS's one in two; P1 2026-11-25).
@@ -1392,19 +1503,7 @@ void InstallDevices() {
             return e ? std::atoll(e) : 0ll;
         }();
         if (delay_us > 0 && address != 0x62) std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
-        const u64 id = value & 0xFFFFFFFFu, mask = value >> 32;
-        if (address == 0x62) {
-            const u64 old = g_gs_siglblid.load(std::memory_order_relaxed);
-            g_gs_siglblid.store((old & ~(mask << 32)) | ((id & mask) << 32), std::memory_order_relaxed);
-            return;
-        }
-        const u32 bit = address == 0x60 ? 1u : 2u;
-        if (address == 0x60) {
-            const u64 old = g_gs_siglblid.load(std::memory_order_relaxed);
-            g_gs_siglblid.store((old & ~mask) | (id & mask), std::memory_order_relaxed);
-        }
-        g_gs_csr_events.fetch_or(bit, std::memory_order_release);
-        if (!(KernelGsImr() & (bit << 8))) PostIntc(0);
+        RaiseGsEvent(address, value);
     };
     // CSR read: the events pending, a vertical blank always (VSINT), FIELD alternating. The event bits are
     // written 1 to clear (what a write left in memory is not read back as an event).
