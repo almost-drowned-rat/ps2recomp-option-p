@@ -59,6 +59,7 @@ namespace {
 
 thread_local bool t_on_worker = false;
 thread_local bool t_stage1 = false;         // VIF1's worker with PS2HOST_VIF1_SPLIT (Vif1Shadowing)
+bool g_split_default = true;                // SetVif1SplitDefault (a port's, before the worker starts)
 
 void SpinPause();
 
@@ -478,11 +479,17 @@ void Rethrow(Worker& w) {
 
 }  // namespace
 
+void SetVif1SplitDefault(bool on) { g_split_default = on; }
+
 void StartVif1Worker() {
     if (g_worker) return;
     // On by default since 2026-12-05 (God of War II 1080/120: 80.4 against 74.9 pictures a second, every picture
-    // the same as with one stage - P1's PS2HOST_VIF1_JOINED checks, 5x and native, 63/63); PS2HOST_VIF1_SPLIT=0 off.
-    if (const char* e = std::getenv("PS2HOST_VIF1_SPLIT"); !(e && *e == '0') && !g_stage2) {
+    // the same as with one stage - P1's PS2HOST_VIF1_JOINED checks, 5x and native, 63/63); PS2HOST_VIF1_SPLIT=0 off,
+    // =1 on. A port may choose its default (SetVif1SplitDefault: ZOE's off, 2026-12-08 - its boss fight's game speed
+    // 92.7 % without against 90.4-91.5 % with, v0.8.7 93.1-93.6 %).
+    const char* e = std::getenv("PS2HOST_VIF1_SPLIT");
+    const bool split = e && *e ? *e != '0' : g_split_default;
+    if (split && !g_stage2) {
         static Stage2 stage2;
         g_stage2 = &stage2;
         g_stage2->thread = std::thread([] {

@@ -275,6 +275,9 @@ void SetPresentAtBlankEnd(bool on);
 void StartVif1Worker();
 /* Whether real time runs VIF1 on its worker (default yes; --vif1-sync: no). */
 void SetVif1Worker(bool on);
+/* A port's default for VIF1's split (vif1_split.h; default on): before the worker starts (RegisterGameOverrides).
+   PS2HOST_VIF1_SPLIT=0 / 1 given for the run wins. */
+void SetVif1SplitDefault(bool on);
 /* Real time: vertical blanks `factor` times as often as the display's (1:
    as they come) - for stretches the game only waits through, a loading
    screen counting frames while it loads (a game's hook turns it on and
@@ -471,21 +474,29 @@ void SetWindowAspect(const std::string& aspect);
 float PictureAspect();
 /* Anti-aliasing (the "antialiasing" setting): "off", the default; "fxaa"
    or "smaa" (SMAA 1x, gpu/third_party/smaa), the picture's edges smoothed
-   before it is scaled to the window; "ssaa2" or "ssaa4", supersampling -
-   drawn at 2 or 4 times the internal resolution (SupersamplingFactor) and
-   averaged down to the window's size. */
+   before it is scaled to the window. SSAA left Option P (the maintainer 2026-12-07): an old "ssaa2" / "ssaa4"
+   reads as "smaa" (AntiAliasingSetting); a RENDER RESOLUTION above the window is always averaged down. */
 void SetWindowAntiAliasing(const std::string& mode);
-u32 SupersamplingFactor();
+std::string AntiAliasingSetting();
 /* Upscaling (the "upscaling" setting): "linear", the default - a picture
    drawn smaller than shown filtered bilinearly up to the window - or
-   "fsr1", AMD's FSR 1 (its edge-adaptive upscale and sharpening). Under it FSR PRESET ("fsr_preset"):
+   "fsr1", AMD's FSR 1 (its edge-adaptive upscale, EASU). Under it FSR PRESET ("fsr_preset"):
    quality (default) / balanced / performance - drawing at the shown size / 1.5, 1.7, 2.0 (FsrPresetRatio;
-   gpu_bridge's WantedScale; RENDER RESOLUTION's own size then unused). FSR SHARPNESS: "fsr_sharpness" low / medium /
-   high (default) / max. */
+   gpu_bridge's WantedScale; RENDER RESOLUTION's own size then unused). */
 void SetWindowUpscaling(const std::string& mode);
-void SetWindowFsrSharpness(const std::string& level);
-float FsrSharpnessStops();
 float FsrPresetRatio();
+/* SHARPENING (the "sharpening" setting, the maintainer 2026-12-07; replaces FSR SHARPNESS): FSR 1's RCAS at the
+   shown size after any scaling - off / low / medium / high / max. Unset: "fsr_sharpness"'s (high its default)
+   under UPSCALING FSR, else off (SharpeningSetting). */
+void SetWindowSharpening(const std::string& level);
+std::string SharpeningSetting();
+float SharpeningStops();
+/* GPU BLENDING (the "gpu_blending" setting, the maintainer 2026-12-07, report 188076): auto (the default: dynamic
+   blending off on AMD's proprietary driver only) / fast (on where offered) / compatible (off, as
+   PS2HOST_GPU_DYNAMIC_BLEND=0). Taken when the device is made - at the next start (ApplyGpuBlendingSetting, before
+   the window's or the bridge's own device). */
+std::string GpuBlendingSetting();
+void ApplyGpuBlendingSetting();
 /* The picture's size in the window as last shown (0 x 0 before the first, or without a window). */
 void WindowShownSize(u32* width, u32* height);
 /* BLOOM (porting guide 4b; off by default): the "bloom" setting on / off and "bloom_strength" 1-10 (5) -
@@ -575,6 +586,9 @@ void SetSelectAllowed(bool (*allowed)());
 bool SelectMenuHere();
 /* The game's inputs held now through the player's bindings (dbc.cpp): bit n the DualShock 2 input n. */
 u16 BoundButtonsNow();
+/* The controllers' left sticks now, pushed past ~60 %, and the keyboard's left-stick keys (W A S D), as d-pad bits (0x10 up, 0x20 right, 0x40 down, 0x80 left) -
+   read from the devices, so also while SELECT's menu makes the game's report neutral (dbc.cpp). */
+u16 StickDpadNow();
 /* The panel's own page shown (F9, or BUTTON MAPPING opened alone by OpenPcMenuControls) - a port's own pages
    step back meanwhile. */
 bool PcPanelOpen();

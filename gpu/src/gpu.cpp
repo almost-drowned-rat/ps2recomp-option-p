@@ -16,6 +16,7 @@
 namespace ps2gpu {
 
 void SetGpuWaitObserver(GpuWaitObserver observer) { g_wait_observer = observer; }
+void SetGpuBlending(GpuBlending mode) { g_gpu_blending.store(int(mode)); }
 
 namespace {
 /* A GPU's preference: PS2HOST_GPU=<part of its name> (any case: "intel",

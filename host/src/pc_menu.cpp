@@ -96,10 +96,11 @@ const std::vector<Choice>& Choices() {
          [] { return Setting("field_of_view", "0"); },
          [](const std::string& v) { SetSetting("field_of_view", v); },
          "FIELD OF VIEW", {"ORIGINAL", "+5", "+10", "+15", "+20", "+25", "+30"}, "How much of the world the camera takes in."},
-        {"Antialiasing", {"off", "fxaa", "smaa", "ssaa2", "ssaa4"}, {"Off", "FXAA", "SMAA", "SSAA 2x", "SSAA 4x"},
-         [] { return Setting("antialiasing", "off"); },
+        // (No SSAA, the maintainer 2026-12-07: a higher RENDER RESOLUTION, averaged down, does its job.)
+        {"Antialiasing", {"off", "fxaa", "smaa"}, {"Off", "FXAA", "SMAA"},
+         [] { return AntiAliasingSetting(); },
          [](const std::string& v) { SetWindowAntiAliasing(v); },
-         "ANTIALIASING", {"OFF", "FXAA", "SMAA", "SSAA 2X", "SSAA 4X"}, "Smoother edges.", kPost},
+         "ANTIALIASING", {"OFF", "FXAA", "SMAA"}, "Smoother edges.", kPost},
         // ANISOTROPIC FILTER (4b; a PC enhancement, off by default): textures on floors and walls seen at a
         // flat angle stay sharp (gs.frag's AnisoSample).
         {"Anisotropic", {"off", "2", "4", "8", "16"}, {"Off", "2x", "4x", "8x", "16x"},
@@ -157,10 +158,12 @@ const std::vector<Choice>& Choices() {
          [](const std::string& v) { SetSetting("fsr_preset", v); },
          "FSR PRESET", {"QUALITY", "BALANCED", "PERFORMANCE"},
          "FSR draws at a part of the window's size: QUALITY the most, PERFORMANCE the least.", kPost},
-        {"FSR sharpness", {"low", "medium", "high", "max"}, {"Low", "Medium", "High", "Max"},
-         [] { return Setting("fsr_sharpness", "high"); },
-         [](const std::string& v) { SetWindowFsrSharpness(v); },
-         "FSR SHARPNESS", {"LOW", "MEDIUM", "HIGH", "MAX"}, "How strongly FSR sharpens the picture.", kPost},
+        // SHARPENING (the maintainer 2026-12-07; was FSR SHARPNESS, FSR's alone): FSR's RCAS after any scaling -
+        // with BILINEAR, FSR or none.
+        {"Sharpening", {"off", "low", "medium", "high", "max"}, {"Off", "Low", "Medium", "High", "Max"},
+         [] { return SharpeningSetting(); },
+         [](const std::string& v) { SetWindowSharpening(v); },
+         "SHARPENING", {"OFF", "LOW", "MEDIUM", "HIGH", "MAX"}, "Sharper textures and details.", kPost},
         {"V-sync", {"off", "on"}, {"Off", "On"},
          [] { return OnOff(WindowVsync()); },
          [](const std::string& v) { SetWindowVsync(v == "on"); },
@@ -206,6 +209,15 @@ const std::vector<Choice>& Choices() {
          [] { return OnOff(SettingOn("shader_notice", true)); },
          [](const std::string& v) { SetSettingOn("shader_notice", v == "on"); },
          "SHADER NOTICE", {"ON", "OFF"}, "BUILDING SHADERS in a corner while new shaders are made.", kRender},
+        // GPU BLENDING (the maintainer 2026-12-07, report 188076: a black picture on AMD's Windows driver with
+        // dynamic blending): AUTO by the driver, FAST dynamic blending, COMPATIBLE blending in each pipeline. At the
+        // next start (the device's features are fixed when it is made: RESTART NEEDED).
+        {"GPU blending", {"auto", "fast", "compatible"}, {"Auto", "Fast", "Compatible"},
+         [] { return GpuBlendingSetting(); },
+         [](const std::string& v) { SetSetting("gpu_blending", v); },
+         "GPU BLENDING", {"AUTO", "FAST", "COMPATIBLE"},
+         "COMPATIBLE if the picture stays black or wrong, FAST the quickest, AUTO picks by driver. At the next start.",
+         kRender},
         // The player's packs (a folder each in "textures" beside the game): Off or one of them, stepped through by
         // Step (the list is the folder's, read at the start).
         {"Texture pack", {"off"}, {"Off"},
@@ -250,7 +262,7 @@ std::string DefaultValue(const std::string& label) {
     if (label == "Display mode") return "windowed";
     if (label == "Aspect ratio") return "4:3";
     if (label == "Field of view") return "0";
-    if (label == "Antialiasing" || label == "Anisotropic" || label == "Bloom" || label == "V-sync" ||
+    if (label == "Antialiasing" || label == "Anisotropic" || label == "Bloom" || label == "V-sync" || label == "Sharpening" ||
         label == "FPS" || label == "Frame time" ||
         label == "Game speed" || label == "Texture pack")
         return "off";
@@ -258,7 +270,7 @@ std::string DefaultValue(const std::string& label) {
     if (label == "Upscaling") return "linear";
     if (label == "Shader compile") return "hybrid";
     if (label == "Shader notice") return "on";
-    if (label == "Texture filtering") return "auto";
+    if (label == "Texture filtering" || label == "GPU blending") return "auto";
     if (label == "Language" || label == "Dub") return "en";
     return "";
 }
@@ -317,8 +329,8 @@ bool Shown(const Choice& c) {
     if (label == "Dub" && (Dubs().size() < 2 || !g_dubs_available || !g_dubs_available())) return false;
     if ((label == "Aspect ratio" || label == "Field of view" || label == "Stretch cutscenes") && !WidescreenSupported())
         return false;
-    // FSR's own lines only under UPSCALING FSR (the maintainer 2026-11-21).
-    if ((label == "FSR preset" || label == "FSR sharpness") && Setting("upscaling", "linear").rfind("fsr", 0) != 0)
+    // FSR's own line only under UPSCALING FSR (the maintainer 2026-11-21).
+    if (label == "FSR preset" && Setting("upscaling", "linear").rfind("fsr", 0) != 0)
         return false;
     return true;
 }
@@ -427,7 +439,7 @@ std::vector<std::pair<std::string, std::string>> g_snapshot;     // label, value
 
 bool NeedsRestart(const Choice& c) {
     const std::string label = c.label;
-    return label == "Language" || label == "Dub" || label == "Core hints";
+    return label == "Language" || label == "Dub" || label == "Core hints" || label == "GPU blending";
 }
 
 void TakeSnapshot() {
@@ -903,7 +915,10 @@ void UpdateSelectMenu() {
     // what is bound to Select, the directions, Circle, Cross, Triangle; Esc goes back too.
     const u16 bound = BoundButtonsNow();
     auto button = [&](int bit) { return ((bound >> bit) & 1) != 0; };
-    const bool select = button(0), up = button(4), down = button(6), left = button(7), right = button(5),
+    // (the left stick as the d-pad too - StickDpadNow: the game's report is neutral while the menu is open)
+    const u16 stick = StickDpadNow();
+    const bool select = button(0), up = button(4) || (stick & 0x10u), down = button(6) || (stick & 0x40u),
+               left = button(7) || (stick & 0x80u), right = button(5) || (stick & 0x20u),
                accept = button(13), back = button(14) || (WindowFocused() && HostKeyDown(key::kEscape)),
                deflt = button(12);
     static bool before[7] = {};

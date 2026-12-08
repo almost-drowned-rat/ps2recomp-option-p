@@ -225,6 +225,34 @@ u16 BoundButtonsNow() {
     return held;
 }
 
+// The maintainer 2026-12-08 (ZOE v0.8.8 test): the stick did nothing in SELECT's menu - its pad report neutral while
+// the menu is open (PadData), so PadMenuHeld's bits 0 there. Read from the devices as BoundButtonsNow does.
+u16 StickDpadNow() {
+    if (!WindowFocused()) return 0;
+    constexpr int kTilt = 0x50;                             // (PadMenuHeld's)
+    u16 held = 0;
+    // The keyboard's left stick (W A S D by default: its binding's kStick* controls, as PadData reads them) - the
+    // maintainer's next look the same day: Enter's menu, W A S D still nothing.
+    const bind::Map& km = bind::KeyboardMap();
+    auto key = [&](int control) {
+        for (int i = 0; i < bind::kSources; ++i)
+            if (km.src[control][i] && HostKeyDown(VirtualKeyOfSource(km.src[control][i]))) return true;
+        return false;
+    };
+    if (key(bind::kStickUp)) held |= 0x10u;
+    if (key(bind::kStickRight)) held |= 0x20u;
+    if (key(bind::kStickDown)) held |= 0x40u;
+    if (key(bind::kStickLeft)) held |= 0x80u;
+    for (const HostDevice& d : WindowControllers()) {
+        HostPadState pad;
+        if (!WindowControllerPad(d.id, &pad)) continue;
+        const int x = int(pad.sticks[2]) - 0x80, y = int(pad.sticks[3]) - 0x80;     // the left stick (X, Y)
+        held |= u16((y < -kTilt ? 0x10u : 0u) | (x > kTilt ? 0x20u : 0u) | (y > kTilt ? 0x40u : 0u) |
+                    (x < -kTilt ? 0x80u : 0u));
+    }
+    return held;
+}
+
 namespace {
 
 void PadData(u32 port, u8* data) {

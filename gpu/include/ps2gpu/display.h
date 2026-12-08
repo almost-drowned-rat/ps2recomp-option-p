@@ -104,17 +104,16 @@ public:
     /* The screen's own shape (its desktop mode), 0 when not known: ASPECT RATIO 21:9 takes an ultrawide
        screen's exact one. */
     virtual float ScreenAspect() const { return 0.0f; }
-    /* Anti-aliasing: the picture shown as drawn (the default); its edges
+    /* Anti-aliasing: the picture shown as drawn (the default), or its edges
        smoothed (FXAA, or SMAA's three passes) before it is scaled to the
-       window; or, drawn larger than shown (supersampling), averaged down to
-       the shown size rather than scaled. */
-    enum class AntiAliasing { kOff, kFxaa, kDownsample, kSmaa };
+       window. (SSAA left Option P, the maintainer 2026-12-07: a picture drawn
+       larger than shown is always averaged down - downsample.comp - instead.) */
+    enum class AntiAliasing { kOff, kFxaa, kSmaa };
     virtual void SetAntiAliasing(AntiAliasing mode) { (void)mode; }
     /* Upscaling: a picture drawn smaller than it is shown, brought up to the
-       shown size - filtered bilinearly (the default), or by FSR 1 (AMD's
-       FidelityFX Super Resolution: its edge-adaptive upscale and sharpening,
-       after anti-aliasing). A picture as large as shown or larger is shown
-       as before either way. */
+       shown size - filtered bilinearly (the default), or by FSR 1's
+       edge-adaptive upscale (EASU, after anti-aliasing). A picture larger than
+       shown is averaged down either way. SHARPENING (SetSharpening) after it. */
     enum class Upscaling { kLinear, kFsr };
     virtual void SetUpscaling(Upscaling mode) { (void)mode; }
     /* The picture's left `x` columns and top `y` rows left out of what is shown (PresentImage, PresentImageAt):
@@ -123,8 +122,10 @@ public:
     /* The last picture given (PresentImage / PresentImageAt) shown again now, with the overlay as it is: a game
        held still behind a menu (the host's SELECT menu). False when there is none. */
     virtual bool RepeatLast() { return false; }
-    /* FSR's sharpening (RCAS) in its stops: 0 the sharpest, each stop half as sharp (FSR SHARPNESS). */
-    virtual void SetFsrSharpness(float stops) { (void)stops; }
+    /* SHARPENING (the maintainer 2026-12-07; was FSR SHARPNESS): FSR 1's RCAS on the picture at the shown size,
+       after the scaling - bilinear, FSR or none - in its stops: 0 the sharpest, each stop half as sharp; below 0
+       none (the default). */
+    virtual void SetSharpening(float stops) { (void)stops; }
     /* The picture's size in the window as last shown (its letterbox's inside), 0 x 0 before the first: FSR's
        presets draw at a fraction of it. */
     virtual void ShownSize(std::uint32_t* width, std::uint32_t* height) const { *width = *height = 0; }

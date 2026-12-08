@@ -528,7 +528,7 @@ static_assert(sizeof(Shuffle16Params) <= 128, "push constants");
 constexpr std::uint32_t kDepthRows = 512;   // a depth buffer's rows (DrawTriangles; the bridge's)
 constexpr VkDeviceSize kLocalMemory = 4u << 20;
 constexpr VkDeviceSize kLinear = VkDeviceSize(2048) * 1024 * 4;    // the largest image, a value a pixel (at scale 1)
-constexpr std::uint32_t kMaxScale = 8 * kScaleOne;  // across at most: RENDER RESOLUTION's, times supersampling's
+constexpr std::uint32_t kMaxScale = 8 * kScaleOne;  // across at most: RENDER RESOLUTION's
 // down at most: a game drawing fields (224 lines shown) needs 9.6x for 2160 lines (RENDER RESOLUTION 4K)
 constexpr std::uint32_t kMaxScaleY = 10 * kScaleOne;
 
@@ -1773,8 +1773,9 @@ bool VulkanGsRenderer::Init(std::string* error) {
             vkGetDeviceProcAddr(g_.device, "vkCmdSetColorWriteMaskEXT"));
         dynamic_blend_ = set_blend_enable_ && set_blend_equation_ && set_write_mask_;
     }
-    std::fprintf(stderr, "[gpu] blending: %s\n", dynamic_blend_ ? "dynamic state (VK_EXT_extended_dynamic_state3)"
-                                                               : "in each pipeline");
+    std::fprintf(stderr, "[gpu] blending: %s (%s)\n",
+                 dynamic_blend_ ? "dynamic state (VK_EXT_extended_dynamic_state3)" : "in each pipeline",
+                 g_dynamic_blend_why.load());
     OpenPipelineCache();
     {
         VkPhysicalDeviceProperties properties;

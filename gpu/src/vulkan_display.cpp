@@ -143,7 +143,7 @@ public:
     void SetAspect(float aspect) override { aspect_.store(aspect); }
     void SetAntiAliasing(AntiAliasing mode) override { anti_aliasing_.store(int(mode)); }
     void SetUpscaling(Upscaling mode) override { upscaling_.store(int(mode)); }
-    void SetFsrSharpness(float stops) override { fsr_sharpness_.store(stops); }
+    void SetSharpening(float stops) override { sharpening_.store(stops); }
     void SetPictureCrop(std::uint32_t x, std::uint32_t y) override {
         crop_x_.store(x);
         crop_y_.store(y);
@@ -415,9 +415,7 @@ private:
     bool Submit(std::uint32_t index);
     bool dual_source_ = false;
     // ANTI-ALIASING (SetAntiAliasing): the picture copied into post_in_, and
-    // smoothed by fxaa.comp into post_out_ (its size), or brought down to the
-    // shown size by downsample.comp (supersampling's) - which goes to the
-    // window instead.
+    // smoothed by fxaa.comp into post_out_ (its size) - or SMAA's passes.
     std::atomic<int> anti_aliasing_{int(AntiAliasing::kOff)};
     VkImage post_in_ = VK_NULL_HANDLE, post_out_ = VK_NULL_HANDLE;
     VkDeviceMemory post_in_memory_ = VK_NULL_HANDLE, post_out_memory_ = VK_NULL_HANDLE;
@@ -427,14 +425,15 @@ private:
     VkDescriptorPool post_descriptors_ = VK_NULL_HANDLE;
     VkDescriptorSet post_set_ = VK_NULL_HANDLE;
     VkPipelineLayout post_layout_ = VK_NULL_HANDLE;
-    VkPipeline fxaa_pipeline_ = VK_NULL_HANDLE, downsample_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline fxaa_pipeline_ = VK_NULL_HANDLE;
     std::uint32_t post_in_width_ = 0, post_in_height_ = 0, post_out_width_ = 0, post_out_height_ = 0;
     bool post_failed_ = false;              // the passes could not be made: pictures shown as drawn
-    // UPSCALING: FSR 1 (SetUpscaling) - the picture copied into fsr_image_[0] (its size), EASU into [1] and
-    // RCAS into [2] (both the shown size: fsr.comp), [2] blitted 1:1. A set each pass: a sampled image, a
-    // storage image (fxaa.comp's layout).
+    // SCALING + SHARPENING (RecordScale): the picture brought to the shown size in fsr_image_[1] - a copy (the
+    // same size), the bilinear blit, FSR 1's EASU (UPSCALING FSR, SetUpscaling) or downsample.comp's average (a
+    // picture drawn larger: [0] the picture copied, sampled) - then RCAS into [2] (SHARPENING, SetSharpening);
+    // the last of them blitted 1:1. A set each pass: a sampled image, a storage image (fxaa.comp's layout).
     std::atomic<int> upscaling_{int(Upscaling::kLinear)};
-    std::atomic<float> fsr_sharpness_{0.25f};      // RCAS's stops (SetFsrSharpness)
+    std::atomic<float> sharpening_{-1.0f};         // RCAS's stops (SetSharpening), below 0 none
     std::atomic<bool> shown_seen_{false};          // a picture shown (ShownSize)
     std::atomic<std::uint32_t> crop_x_{0}, crop_y_{0};     // SetPictureCrop's
     std::mutex last_lock_;                                  // RepeatLast's picture: the last one given
@@ -450,7 +449,7 @@ private:
     VkDescriptorPool fsr_descriptors_ = VK_NULL_HANDLE;
     VkDescriptorSet fsr_sets_[2] = {};
     VkPipelineLayout fsr_layout_ = VK_NULL_HANDLE;
-    VkPipeline fsr_pipelines_[2] = {};      // EASU, RCAS
+    VkPipeline fsr_pipelines_[3] = {};      // EASU, RCAS, downsample.comp (fsr_layout_ holds its push constants)
     std::uint32_t fsr_in_width_ = 0, fsr_in_height_ = 0, fsr_out_width_ = 0, fsr_out_height_ = 0;
     bool fsr_failed_ = false;               // could not be made: the bilinear blit instead
     bool EnsureFsr(std::uint32_t in_width, std::uint32_t in_height, std::uint32_t out_width, std::uint32_t out_height);
@@ -517,8 +516,12 @@ private:
     /* `source` (TRANSFER_SRC, width x height) with its glow into bloom_image_[3] (left TRANSFER_SRC). */
     void RecordBloom(VkImage source, std::uint32_t width, std::uint32_t height);
     void DestroyFsr();
-    /* `source` (TRANSFER_SRC, width x height) through EASU and RCAS into fsr_image_[2] (left TRANSFER_SRC). */
-    void RecordFsr(VkImage source, std::uint32_t width, std::uint32_t height);
+    /* How a picture reaches the shown size (RecordScale): as it is (the same size), the bilinear blit, FSR's
+       EASU, or downsample.comp's average (drawn larger). */
+    enum class Scale { kCopy, kBlit, kEasu, kDown };
+    /* `source` (TRANSFER_SRC, width x height) brought to the shown size (EnsureFsr's) into fsr_image_[1], then
+       RCAS into [2] when `sharpen`; the image to show returned (left TRANSFER_SRC). */
+    VkImage RecordScale(VkImage source, std::uint32_t width, std::uint32_t height, Scale scale, bool sharpen);
     /* The pipelines (once) and the images at these sizes; false when there are none. */
     bool EnsurePost(std::uint32_t in_width, std::uint32_t in_height, std::uint32_t out_width,
                     std::uint32_t out_height);
@@ -1174,9 +1177,8 @@ bool VulkanDisplay::EnsurePost(std::uint32_t width, std::uint32_t height, std::u
         pli.pPushConstantRanges = &size;
         if (!Check(vkCreatePipelineLayout(device_, &pli, nullptr, &post_layout_), "FXAA pipeline layout"))
             return false;
-        const struct { const std::uint32_t* code; std::size_t bytes; VkPipeline* pipeline; } shaders[2] = {
+        const struct { const std::uint32_t* code; std::size_t bytes; VkPipeline* pipeline; } shaders[1] = {
             {spirv_fxaa_comp, sizeof spirv_fxaa_comp, &fxaa_pipeline_},
-            {spirv_downsample_comp, sizeof spirv_downsample_comp, &downsample_pipeline_},
         };
         for (const auto& shader : shaders) {
             VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -1357,9 +1359,10 @@ bool VulkanDisplay::EnsureFsr(std::uint32_t width, std::uint32_t height, std::ui
         pli.pushConstantRangeCount = 1;
         pli.pPushConstantRanges = &params;
         if (!Check(vkCreatePipelineLayout(device_, &pli, nullptr, &fsr_layout_), "FSR pipeline layout")) return false;
-        const struct { const std::uint32_t* code; std::size_t bytes; } shaders[2] = {
-            {spirv_fsr_easu_comp, sizeof spirv_fsr_easu_comp}, {spirv_fsr_rcas_comp, sizeof spirv_fsr_rcas_comp}};
-        for (int i = 0; i < 2; ++i) {
+        const struct { const std::uint32_t* code; std::size_t bytes; } shaders[3] = {
+            {spirv_fsr_easu_comp, sizeof spirv_fsr_easu_comp}, {spirv_fsr_rcas_comp, sizeof spirv_fsr_rcas_comp},
+            {spirv_downsample_comp, sizeof spirv_downsample_comp}};
+        for (int i = 0; i < 3; ++i) {
             VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             smi.codeSize = shaders[i].bytes;
             smi.pCode = shaders[i].code;
@@ -1391,7 +1394,9 @@ bool VulkanDisplay::EnsureFsr(std::uint32_t width, std::uint32_t height, std::ui
     }
     const struct { VkImageUsageFlags usage; std::uint32_t width, height; } made[kFsrImages] = {
         {VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, width, height},
-        {VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, out_width, out_height},
+        // [1]: EASU's / downsample's result, or the picture blitted in; shown itself without SHARPENING.
+        {VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+             VK_IMAGE_USAGE_TRANSFER_SRC_BIT, out_width, out_height},
         {VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, out_width, out_height},
     };
     for (int i = 0; i < kFsrImages; ++i) {
@@ -1420,7 +1425,7 @@ bool VulkanDisplay::EnsureFsr(std::uint32_t width, std::uint32_t height, std::ui
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         if (!Check(vkCreateImageView(device_, &vci, nullptr, &fsr_view_[i]), "vkCreateImageView (FSR)")) return false;
     }
-    // EASU: [0] sampled -> [1]; RCAS: [1] sampled -> [2].
+    // EASU / downsample: [0] sampled -> [1]; RCAS: [1] sampled -> [2].
     for (int pass = 0; pass < 2; ++pass) {
         const VkDescriptorImageInfo in{fsr_sampler_, fsr_view_[pass], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         const VkDescriptorImageInfo out{VK_NULL_HANDLE, fsr_view_[pass + 1], VK_IMAGE_LAYOUT_GENERAL};
@@ -1445,43 +1450,74 @@ bool VulkanDisplay::EnsureFsr(std::uint32_t width, std::uint32_t height, std::ui
     return true;
 }
 
-void VulkanDisplay::RecordFsr(VkImage source, std::uint32_t width, std::uint32_t height) {
-    // The picture as RGBA (a blit converts the display's BGRA), to be sampled; the last present's reads of all
-    // three images done before they are written.
-    Barrier(cmd_, fsr_image_[0], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+VkImage VulkanDisplay::RecordScale(VkImage source, std::uint32_t width, std::uint32_t height, Scale scale,
+                                   bool sharpen) {
+    // The last present's reads of the images (RCAS's / the shader passes' in compute, the window's blit in a
+    // transfer) done before they are written.
+    constexpr VkPipelineStageFlags kLastReads = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const std::uint32_t ow = fsr_out_width_, oh = fsr_out_height_;
     VkImageBlit region{};
     region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.dstSubresource = region.srcSubresource;
     region.srcOffsets[1] = {std::int32_t(width), std::int32_t(height), 1};
-    region.dstOffsets[1] = region.srcOffsets[1];
-    vkCmdBlitImage(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fsr_image_[0],
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
-    Barrier(cmd_, fsr_image_[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    Barrier(cmd_, fsr_image_[1], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    // [1]'s layout once written: RCAS samples it, or it is shown itself.
+    const VkImageLayout one_after = sharpen ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const VkAccessFlags one_read = sharpen ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+    const VkPipelineStageFlags one_stage = sharpen ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (scale == Scale::kCopy || scale == Scale::kBlit) {
+        // The picture blitted straight into [1] at the shown size (as RGBA: a blit converts the display's BGRA) -
+        // 1:1, or filtered up bilinearly as the window's own blit would have.
+        Barrier(cmd_, fsr_image_[1], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, kLastReads, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        region.dstOffsets[1] = {std::int32_t(ow), std::int32_t(oh), 1};
+        vkCmdBlitImage(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fsr_image_[1],
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
+                       scale == Scale::kBlit ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        Barrier(cmd_, fsr_image_[1], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, one_after, VK_ACCESS_TRANSFER_WRITE_BIT,
+                one_read, VK_PIPELINE_STAGE_TRANSFER_BIT, one_stage);
+    } else {
+        // The picture as RGBA into [0], to be sampled; EASU or downsample.comp from it into [1].
+        Barrier(cmd_, fsr_image_[0], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        region.dstOffsets[1] = region.srcOffsets[1];
+        vkCmdBlitImage(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fsr_image_[0],
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+        Barrier(cmd_, fsr_image_[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        Barrier(cmd_, fsr_image_[1], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                kLastReads, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_layout_, 0, 1, &fsr_sets_[0], 0, nullptr);
+        if (scale == Scale::kEasu) {
+            struct { float in_view[2], in_size[2], out_size[2], sharpness, pad; } params{
+                {float(width), float(height)}, {float(width), float(height)}, {float(ow), float(oh)}, 0.0f, 0.0f};
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[0]);
+            vkCmdPushConstants(cmd_, fsr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
+            vkCmdDispatch(cmd_, (ow + 15) / 16, (oh + 15) / 16, 1);
+        } else {
+            struct { float texel[2]; std::int32_t size[2]; } size{{1.0f / float(width), 1.0f / float(height)},
+                                                                 {std::int32_t(ow), std::int32_t(oh)}};
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[2]);
+            vkCmdPushConstants(cmd_, fsr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof size, &size);
+            vkCmdDispatch(cmd_, (ow + 7) / 8, (oh + 7) / 8, 1);
+        }
+        Barrier(cmd_, fsr_image_[1], VK_IMAGE_LAYOUT_GENERAL, one_after, VK_ACCESS_SHADER_WRITE_BIT, one_read,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, one_stage);
+    }
+    if (!sharpen) return fsr_image_[1];
+    // SHARPENING: RCAS from [1] into [2] at the shown size.
     struct { float in_view[2], in_size[2], out_size[2], sharpness, pad; } params{
-        {float(width), float(height)}, {float(width), float(height)},
-        {float(fsr_out_width_), float(fsr_out_height_)}, fsr_sharpness_.load(), 0.0f};
-    const std::uint32_t gx = (fsr_out_width_ + 15) / 16, gy = (fsr_out_height_ + 15) / 16;
-    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[0]);
-    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_layout_, 0, 1, &fsr_sets_[0], 0, nullptr);
-    vkCmdPushConstants(cmd_, fsr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
-    vkCmdDispatch(cmd_, gx, gy, 1);
-    Barrier(cmd_, fsr_image_[1], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        {float(ow), float(oh)}, {float(ow), float(oh)}, {float(ow), float(oh)}, sharpening_.load(), 0.0f};
     Barrier(cmd_, fsr_image_[2], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[1]);
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_layout_, 0, 1, &fsr_sets_[1], 0, nullptr);
     vkCmdPushConstants(cmd_, fsr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
-    vkCmdDispatch(cmd_, gx, gy, 1);
+    vkCmdDispatch(cmd_, (ow + 15) / 16, (oh + 15) / 16, 1);
     Barrier(cmd_, fsr_image_[2], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
+    return fsr_image_[2];
 }
 
 void VulkanDisplay::DestroyBloomImages() {
@@ -2268,22 +2304,14 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     shown_w_.store(std::max(dw, 1));
     shown_seen_.store(true);
     shown_h_.store(std::max(dh, 1));
-    // Anti-aliasing: FXAA at the picture's size; supersampling's picture,
-    // larger than shown, averaged down to the shown size (then copied 1:1).
+    // Anti-aliasing: FXAA or SMAA at the picture's size.
     const AntiAliasing mode = AntiAliasing(anti_aliasing_.load());
-    const bool larger = width > std::uint32_t(dw) || height > std::uint32_t(dh);
     if (mode == AntiAliasing::kFxaa && EnsurePost(width, height, width, height)) {
         RecordPost(source, width, height, fxaa_pipeline_);
         source = post_out_;
     } else if (mode == AntiAliasing::kSmaa && EnsurePost(width, height, width, height) && EnsureSmaa(width, height)) {
         RecordSmaa(source, width, height);
         source = post_out_;
-    } else if (mode == AntiAliasing::kDownsample && larger && dw > 0 && dh > 0 &&
-               EnsurePost(width, height, std::uint32_t(dw), std::uint32_t(dh))) {
-        RecordPost(source, width, height, downsample_pipeline_);
-        source = post_out_;
-        width = std::uint32_t(dw);
-        height = std::uint32_t(dh);
     }
     // BLOOM: the bright parts' glow added, after the anti-aliasing, at the picture's size (before it is scaled).
     bool rgba = source == post_out_;
@@ -2297,13 +2325,18 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
         source = label_image_[1];
         rgba = true;
     }
-    // UPSCALING: FSR 1 for a picture smaller than shown (each way at most as large, one smaller), after the
-    // anti-aliasing; then copied 1:1. Bilinear (the blit's) otherwise, or where its images could not be made.
-    if (Upscaling(upscaling_.load()) == Upscaling::kFsr && dw > 0 && dh > 0 && width <= std::uint32_t(dw) &&
-        height <= std::uint32_t(dh) && (width < std::uint32_t(dw) || height < std::uint32_t(dh)) &&
+    // To the shown size (RecordScale), then copied 1:1: a picture drawn larger averaged down (downsample.comp -
+    // what SSAA did, for every render size above the window); smaller, FSR 1's EASU for a picture at most as
+    // large each way (UPSCALING FSR) or bilinear; then SHARPENING (RCAS) whatever came before. Nothing to do -
+    // bilinear or the same size, no sharpening - or its images not made: the window's blit (bilinear) alone.
+    const bool sharpen = sharpening_.load() >= 0.0f;
+    const bool larger = width > std::uint32_t(dw) || height > std::uint32_t(dh);
+    const bool smaller = !larger && (width < std::uint32_t(dw) || height < std::uint32_t(dh));
+    const bool easu = smaller && Upscaling(upscaling_.load()) == Upscaling::kFsr;
+    if (dw > 0 && dh > 0 && (larger || easu || sharpen) &&
         EnsureFsr(width, height, std::uint32_t(dw), std::uint32_t(dh))) {
-        RecordFsr(source, width, height);
-        source = fsr_image_[2];
+        const Scale scale = larger ? Scale::kDown : easu ? Scale::kEasu : smaller ? Scale::kBlit : Scale::kCopy;
+        source = RecordScale(source, width, height, scale, sharpen);
         width = std::uint32_t(dw);
         height = std::uint32_t(dh);
         rgba = true;
@@ -3327,7 +3360,6 @@ VulkanDisplay::~VulkanDisplay() {
     DestroySmaa();
     DestroyFsr();
     if (fxaa_pipeline_) vkDestroyPipeline(device_, fxaa_pipeline_, nullptr);
-    if (downsample_pipeline_) vkDestroyPipeline(device_, downsample_pipeline_, nullptr);
     if (post_layout_) vkDestroyPipelineLayout(device_, post_layout_, nullptr);
     if (post_descriptors_) vkDestroyDescriptorPool(device_, post_descriptors_, nullptr);
     if (post_set_layout_) vkDestroyDescriptorSetLayout(device_, post_set_layout_, nullptr);

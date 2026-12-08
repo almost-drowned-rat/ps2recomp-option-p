@@ -34,6 +34,7 @@
 #include <SDL3/SDL_scancode.h>
 
 #include "ps2gpu/display.h"
+#include "ps2gpu/gs_renderer.h"
 #endif
 
 namespace ps2host {
@@ -113,14 +114,10 @@ void PresentFallback() {
 }
 
 #ifdef PS2HOST_VULKAN
-/* The "antialiasing" setting as the display takes it: supersampling's
-   pictures (drawn larger, SupersamplingFactor) averaged down. */
+/* The "antialiasing" setting as the display takes it (AntiAliasingSetting's values). */
 ps2gpu::Display::AntiAliasing DisplayAntiAliasing(const std::string& mode) {
     using AA = ps2gpu::Display::AntiAliasing;
-    return mode == "fxaa"                        ? AA::kFxaa
-           : mode == "smaa"                      ? AA::kSmaa
-           : mode == "ssaa2" || mode == "ssaa4" ? AA::kDownsample
-                                                 : AA::kOff;
+    return mode == "fxaa" ? AA::kFxaa : mode == "smaa" ? AA::kSmaa : AA::kOff;
 }
 #endif
 
@@ -166,6 +163,7 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
     if (!GameTitle().empty()) narrow = GameTitle();
     g_title = narrow;
     std::string error;
+    ApplyGpuBlendingSetting();          // before the device is made
     g_display = ps2gpu::CreateVulkanDisplay(narrow.c_str(), width, height, &error);
     if (g_display) {
         Note("window", "window: Vulkan on " + g_display->Describe());
@@ -189,10 +187,10 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
         });
         if (SettingOn("vsync")) g_display->SetVsync(true);
         g_display->SetAspect(SettingAspect());
-        g_display->SetAntiAliasing(DisplayAntiAliasing(Setting("antialiasing", "off")));
+        g_display->SetAntiAliasing(DisplayAntiAliasing(AntiAliasingSetting()));
         g_display->SetUpscaling(Setting("upscaling", "linear").rfind("fsr", 0) == 0
                                     ? ps2gpu::Display::Upscaling::kFsr : ps2gpu::Display::Upscaling::kLinear);
-        g_display->SetFsrSharpness(FsrSharpnessStops());
+        g_display->SetSharpening(SharpeningStops());
         g_display->SetBloom(BloomStrength());
         // Where the player left it (KeepWindowRect): its place and height, its width from the opening shape.
         int x = 0, y = 0, w = 0, h = 0;
@@ -725,22 +723,50 @@ void SetWindowUpscaling(const std::string& mode) {
     if (g_display) {
         g_display->SetUpscaling(mode.rfind("fsr", 0) == 0 ? ps2gpu::Display::Upscaling::kFsr
                                                          : ps2gpu::Display::Upscaling::kLinear);
-        g_display->SetFsrSharpness(FsrSharpnessStops());
+        g_display->SetSharpening(SharpeningStops());     // (an unset SHARPENING follows FSR's: SharpeningSetting)
     }
 #endif
 }
 
-// FSR SHARPNESS (the "fsr_sharpness" setting) in RCAS's stops: low 1.0, medium 0.5, high 0.25 (FSR's own until
-// 2026-11-20, the default), max 0.
-float FsrSharpnessStops() {
-    const std::string v = Setting("fsr_sharpness", "high");
-    return v == "low" ? 1.0f : v == "medium" ? 0.5f : v == "max" ? 0.0f : 0.25f;
+std::string AntiAliasingSetting() {
+    const std::string v = Setting("antialiasing", "off");
+    if (v == "ssaa2" || v == "ssaa4") return "smaa";        // SSAA left Option P (2026-12-07): its players get SMAA
+    return v == "fxaa" || v == "smaa" ? v : std::string("off");
 }
 
-void SetWindowFsrSharpness(const std::string& level) {
-    SetSetting("fsr_sharpness", level);
+std::string SharpeningSetting() {
+    const std::string v = Setting("sharpening", "");
+    if (v == "off" || v == "low" || v == "medium" || v == "high" || v == "max") return v;
+    // Unset (a settings file from before 2026-12-07): FSR's players keep FSR SHARPNESS's ("fsr_sharpness",
+    // high its default), the others none - nobody's picture changes by the update.
+    if (Setting("upscaling", "linear").rfind("fsr", 0) != 0) return "off";
+    const std::string fsr = Setting("fsr_sharpness", "high");
+    return fsr == "low" || fsr == "medium" || fsr == "max" ? fsr : std::string("high");
+}
+
+// SHARPENING in RCAS's stops: low 1.0, medium 0.5, high 0.25 (FSR's own), max 0; off below 0 (none).
+float SharpeningStops() {
+    const std::string v = SharpeningSetting();
+    return v == "off" ? -1.0f : v == "low" ? 1.0f : v == "medium" ? 0.5f : v == "max" ? 0.0f : 0.25f;
+}
+
+std::string GpuBlendingSetting() {
+    const std::string v = Setting("gpu_blending", "auto");
+    return v == "fast" || v == "compatible" ? v : std::string("auto");
+}
+
+void ApplyGpuBlendingSetting() {
 #ifdef PS2HOST_VULKAN
-    if (g_display) g_display->SetFsrSharpness(FsrSharpnessStops());
+    const std::string v = GpuBlendingSetting();
+    ps2gpu::SetGpuBlending(v == "fast" ? ps2gpu::GpuBlending::kFast
+                           : v == "compatible" ? ps2gpu::GpuBlending::kCompatible : ps2gpu::GpuBlending::kAuto);
+#endif
+}
+
+void SetWindowSharpening(const std::string& level) {
+    SetSetting("sharpening", level);
+#ifdef PS2HOST_VULKAN
+    if (g_display) g_display->SetSharpening(SharpeningStops());
 #endif
 }
 
@@ -768,11 +794,6 @@ void ApplyBloomSetting() {
 #ifdef PS2HOST_VULKAN
     if (g_display) g_display->SetBloom(BloomStrength());
 #endif
-}
-
-u32 SupersamplingFactor() {
-    const std::string mode = Setting("antialiasing", "off");
-    return mode == "ssaa2" ? 2 : mode == "ssaa4" ? 4 : 1;
 }
 
 void SetGameLabel(const std::string& text, float x, float y, float height, u32 colour) {

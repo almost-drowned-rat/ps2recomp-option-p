@@ -55,25 +55,55 @@ inline std::atomic<std::uint64_t> g_gpu_wait_ns{0};
    copies its program state, ~20 % of the renderer's thread). Taken where the device offers all three, unless
    PS2HOST_GPU_DYNAMIC_BLEND=0; set by whoever makes the device (the window's, or VulkanGpu's own). */
 inline std::atomic<bool> g_dynamic_blend{false};
+/* GPU BLENDING (SetGpuBlending; the maintainer 2026-12-07, report 188076: an RX 6800 on AMD's Windows driver 2.0.353
+   drew a black picture, only lights, with dynamic blending - fine with it off): AUTO leaves it off on AMD's
+   proprietary driver (every version: the cost is small on the desktop cards it runs on), on elsewhere (RADV,
+   NVIDIA, Turnip, ...); FAST on wherever offered; COMPATIBLE off. The renderer's "[gpu] blending:" line says why. */
+inline std::atomic<int> g_gpu_blending{int(GpuBlending::kAuto)};
+inline std::atomic<const char*> g_dynamic_blend_why{"not offered"};
 /* The device's offer: true with `f3` filled in (all three on) and the extension's name added to `extensions` - the
    caller chains `f3` into its features and enables them, then sets g_dynamic_blend. */
 inline bool OfferDynamicBlend(VkPhysicalDevice gpu, VkPhysicalDeviceExtendedDynamicState3FeaturesEXT* f3,
                               std::vector<const char*>* extensions) {
-    if (const char* e = std::getenv("PS2HOST_GPU_DYNAMIC_BLEND"); e && e[0] == '0') return false;
+    if (const char* e = std::getenv("PS2HOST_GPU_DYNAMIC_BLEND"); e && e[0] == '0') {
+        g_dynamic_blend_why = "PS2HOST_GPU_DYNAMIC_BLEND=0";
+        return false;
+    }
+    const GpuBlending mode = GpuBlending(g_gpu_blending.load());
+    if (mode == GpuBlending::kCompatible) {
+        g_dynamic_blend_why = "GPU BLENDING compatible";
+        return false;
+    }
+    if (mode == GpuBlending::kAuto) {
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &driver;
+        vkGetPhysicalDeviceProperties2(gpu, &p2);
+        if (driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY) {
+            g_dynamic_blend_why = "auto: AMD proprietary driver";
+            return false;
+        }
+    }
+    g_dynamic_blend_why = mode == GpuBlending::kFast ? "GPU BLENDING fast" : "auto";
     std::uint32_t count = 0;
     vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr);
     std::vector<VkExtensionProperties> offered(count);
     vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, offered.data());
     bool has = false;
     for (const auto& e : offered) has = has || std::string(e.extensionName) == VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
-    if (!has) return false;
+    if (!has) {
+        g_dynamic_blend_why = "not offered";
+        return false;
+    }
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.pNext = &query;
     vkGetPhysicalDeviceFeatures2(gpu, &f2);
     if (!query.extendedDynamicState3ColorBlendEnable || !query.extendedDynamicState3ColorBlendEquation ||
-        !query.extendedDynamicState3ColorWriteMask)
+        !query.extendedDynamicState3ColorWriteMask) {
+        g_dynamic_blend_why = "not offered";
         return false;
+    }
     *f3 = VkPhysicalDeviceExtendedDynamicState3FeaturesEXT{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     f3->extendedDynamicState3ColorBlendEnable = VK_TRUE;
     f3->extendedDynamicState3ColorBlendEquation = VK_TRUE;

@@ -4664,7 +4664,8 @@ void WriteBmp(const std::string& path, const std::vector<u32>& rgba, u32 stride,
    picture where the GPU has none), on the thread the GS runs on. */
 /* RENDER RESOLUTION (the ports' rule, porting guide 4; Orta's RECOMP OPTIONS): display sizes per shape
    (RenderSizes below), NATIVE first. A step the device cannot hold (its image limits, or images that failed to
-   allocate at it) is refused. Supersampling (ANTIALIASING SSAA) multiplies both, at most 8x each way. */
+   allocate at it) is refused. (No supersampling since 2026-12-07: a size above the window is averaged down by the
+   display.) */
 namespace {
 constexpr u32 kOne = ps2gpu::kScaleOne;
 std::atomic<u32> g_unfit{~0u};      // the lowest scale (larger axis, 1/1024ths) whose images failed to allocate: it and above refused
@@ -4736,15 +4737,14 @@ u32 ShownLinesReal() {
     return lines >= 64 && lines < sh ? lines : sh;
 }
 
-// The renderer's scale for a size (supersampling `ss` times it, at most 8x the columns and 10x the lines, the shape
-// kept).
-ps2gpu::GsScale ScaleOfSize(const RenderSize& s, u32 ss) {
+// The renderer's scale for a size (at most 8x the columns and 10x the lines, the shape kept).
+ps2gpu::GsScale ScaleOfSize(const RenderSize& s) {
     u32 sw = 0, sh = 0;
     Shown(&sw, &sh);
-    double x = double(kOne) * ss, y = double(kOne) * ss;
+    double x = double(kOne), y = double(kOne);
     if (s.w) {
-        x = double(s.w) * kOne / sw * ss;
-        y = double(s.h) * kOne / ShownLinesReal() * ss;
+        x = double(s.w) * kOne / sw;
+        y = double(s.h) * kOne / ShownLinesReal();
     }
     if (x > 8.0 * kOne || y > 10.0 * kOne) {
         const double down = std::min(8.0 * kOne / x, 10.0 * kOne / y);
@@ -4776,7 +4776,7 @@ u32 PresentedLines() {
 ps2gpu::GsScale ScaleFor(u32 q) { return ps2gpu::GsScale{std::max(kOne, q), std::max(kOne, q)}; }
 
 bool RenderFits(const RenderSize& s) {
-    const ps2gpu::GsScale k = ScaleOfSize(s, SupersamplingFactor());
+    const ps2gpu::GsScale k = ScaleOfSize(s);
     if (s.w && std::max(k.x, k.y) >= g_unfit.load()) return false;
     if (!g_bridge) return true;
     u32 w = 0, h = 0;
@@ -4819,9 +4819,9 @@ ps2gpu::GsScale WantedScale() {
     if (render_4x) return ScaleFor(4 * kOne);
 #endif
     const RenderSize preset = FsrPresetSize();
-    if (preset.w) return ScaleOfSize(preset, 1);
+    if (preset.w) return ScaleOfSize(preset);
     const std::vector<RenderSize> sizes = RenderSizes();
-    return ScaleOfSize(sizes[RenderSizeIndex(sizes)], SupersamplingFactor());
+    return ScaleOfSize(sizes[RenderSizeIndex(sizes)]);
 }
 
 std::string RenderResolutionText() {
@@ -5047,6 +5047,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
     // On the window's device when there is a window: one Vulkan device for both.
     ps2gpu::Gpu* device = WindowGpu();
     if (!device) {
+        ApplyGpuBlendingSetting();      // GPU BLENDING, before the device is made
         bridge.gpu = ps2gpu::CreateGpu(error);
         if (!bridge.gpu) return false;
         device = bridge.gpu.get();
@@ -5155,7 +5156,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
                 // Images that did not fit the device's memory at this scale: back to the last one that ran, the
                 // factor and those above it refused from now on (RenderFits), the saved value undone.
                 const ps2gpu::GsScale failed = g_bridge->renderer->Scale();
-                g_unfit = std::min(g_unfit.load(), std::max(failed.x, failed.y));   // the scale, supersampling in it
+                g_unfit = std::min(g_unfit.load(), std::max(failed.x, failed.y));   // the scale
                 std::fprintf(stderr, "[gpu] internal resolution %.3fx %.3fx failed to allocate - back to %.3fx %.3fx\n",
                              failed.x / double(kOne), failed.y / double(kOne), g_good.x / double(kOne),
                              g_good.y / double(kOne));
@@ -5164,8 +5165,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
                     const std::vector<RenderSize> sizes = RenderSizes();
                     std::size_t keep = 0;
                     for (std::size_t i = 0; i < sizes.size(); ++i)
-                        if (sizes[i].w && std::max(ScaleOfSize(sizes[i], SupersamplingFactor()).x,
-                                                   ScaleOfSize(sizes[i], SupersamplingFactor()).y) < g_unfit.load())
+                        if (sizes[i].w && std::max(ScaleOfSize(sizes[i]).x, ScaleOfSize(sizes[i]).y) < g_unfit.load())
                             keep = i;
                     SetSetting(SizeKey(), SizeText(sizes[keep]));
                 }

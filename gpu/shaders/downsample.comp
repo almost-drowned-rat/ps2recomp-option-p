@@ -1,6 +1,6 @@
 #version 450
-// Supersampling's last step (ANTI-ALIASING, SSAA): a picture drawn larger
-// than the window shows it, brought down to the shown size by averaging all
+// A picture drawn larger than the window shows it (a RENDER RESOLUTION above
+// the window's; SSAA's job until 2026-12-07), brought down to the shown size by averaging all
 // of it - each shown pixel the mean of an even grid of samples over the
 // source pixels it covers (exact boxes at a whole ratio), where a single
 // bilinear sample (a blit) would leave most of them out and alias again.

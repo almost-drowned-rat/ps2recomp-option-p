@@ -77,6 +77,12 @@ inline std::uint32_t ScaleBack(std::uint32_t pixel, std::uint32_t q) {
 using GpuWaitObserver = void (*)(const char* why, std::uint64_t from_ns, std::uint64_t to_ns);
 void SetGpuWaitObserver(GpuWaitObserver observer);
 
+/* GPU BLENDING (the "gpu_blending" setting, the maintainer 2026-12-07): whether the renderer's colour blending is
+   dynamic state (VK_EXT_extended_dynamic_state3) - AUTO by the driver (off on AMD's proprietary one), FAST on where
+   offered, COMPATIBLE off. Taken when a device is made: set it before the window opens. */
+enum class GpuBlending { kAuto, kFast, kCompatible };
+void SetGpuBlending(GpuBlending mode);
+
 /* Called first thing on the threaded renderer's own thread (MakeThreadedGsRenderer) - for the host's sampling
    profiler (--sample-render), which samples the thread it is started on. */
 using RenderThreadStart = void (*)();
