@@ -263,9 +263,12 @@ std::atomic<bool> g_gs_keeps_back{false};
 struct Feed {
     std::vector<u32> ring = std::vector<u32>(kRing);
     // Positions in words, counted from the start (the ring index is mod kRing).
-    std::atomic<u64> head{0};                   // written up to, by the EE thread
-    std::atomic<u64> tail{0};                   // done up to, by the GS thread
-    std::atomic<bool> stop{false};
+    // Each on a cache line of its own (P 2026-12-09, as VIF1's stage-2 ring): head (the feeding thread stores it every
+    // publish) and tail (the GS thread as it goes) shared one with sleeping / has_failed, which the feeder reads every
+    // publish and reserve - the line went between the cores. Only where they lie changes.
+    alignas(64) std::atomic<u64> head{0};       // written up to, by the EE thread
+    alignas(64) std::atomic<u64> tail{0};       // done up to, by the GS thread
+    alignas(64) std::atomic<bool> stop{false};
     std::atomic<bool> sleeping{false};
     std::mutex mutex;
     std::condition_variable wake;
@@ -452,6 +455,7 @@ struct Feed {
                             break;
                         case kFrame:
                             g.Flush(gs::Gs::kFlushFrame);
+                            g.RecordFrameEnd();         // (a capture's stream: the frame's end, for --gs-replay)
                             if (g_frame_handler) {
                                 const u64 frame = u64(e[1]) | u64(e[2]) << 32;
                                 // (The steady clock, as the blank's stamp: ClockNs goes on from a virtual clock's
@@ -660,6 +664,7 @@ bool GsFrame(u64 frame) {
         return true;
     }
     if (!g_feed) {
+        gs::TheGs().RecordFrameEnd();               // (a capture's stream: the frame's end, for --gs-replay)
         g_frame_handler(frame);
         return true;
     }

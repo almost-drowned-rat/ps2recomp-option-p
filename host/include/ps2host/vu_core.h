@@ -57,6 +57,8 @@ struct Vu::Pending {
     bool q_set = false;             // compiled code: Q's next value (q_value), not through vc_after
     u32 q_value = 0;
     bool clean = false;             // compiled code: every field of `value` as Clean leaves it
+    int vi = 0;                     // compiled code: MTIR's one VI (1-15) and its value, not through vc_after
+    u32 vi_value = 0;               // (128 bytes copied in and back out for one register: 3.6 % of stage 2, 12-09)
 };
 
 inline void Vu::LandNow() {
@@ -437,9 +439,8 @@ struct VuCoreT {
     static PS2HOST_VU_INLINE void Mtir(Vu& v, Vu::Pending& out, int it, int fs, int fsf) {
         const u32 value = v.regs.vf[fs][fsf] & 0xFFFF;
         if (value == v.regs.vc[it]) return;
-        out.vc = true;
-        std::memcpy(out.vc_after, v.regs.vc, sizeof out.vc_after);
-        out.vc_after[it] = value;
+        out.vi = it;
+        out.vi_value = value;
     }
     static PS2HOST_VU_INLINE void Divide(Vu::Pending& out, u32 q, int latency) {
         out.q_set = true;
@@ -917,6 +918,7 @@ struct VuCoreT {
             if (pending.vc) pending.vc_after[lifted::kRegQ] = v.regs.vc[lifted::kRegQ];
         }
         if (pending.vc) std::memcpy(v.regs.vc, pending.vc_after, sizeof pending.vc_after);
+        if (pending.vi) v.regs.vc[pending.vi] = pending.vi_value;   // (MTIR: never Q, so after Q's as vc's was)
         if (pending.p) {
             v.p_next_ = pending.p_value;
             v.p_ready_ = cycle + u64(pending.p_latency ? pending.p_latency : 1);

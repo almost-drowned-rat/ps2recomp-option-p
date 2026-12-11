@@ -141,10 +141,20 @@ std::vector<KeyPress>& KeyScript() {
 u64 g_frame = 0;
 
 bool Pressed(int key) { return (WindowFocused() || KeysScripted()) && HostKeyDown(key); }
+// A keyboard binding's source down now: a key, or a mouse button (KEYBOARD & MOUSE, the maintainer 2026-12-08).
+bool SourceDown(u16 src) {
+    if (bind::IsMouseSource(src)) return WindowFocused() && (HostMouseHeld() & bind::MouseBit(src)) != 0;
+    return HostKeyDown(VirtualKeyOfSource(src));
+}
+bool SourcePressed(u16 src) {
+    if (bind::IsMouseSource(src)) return SourceDown(src);
+    return Pressed(VirtualKeyOfSource(src));
+}
 u16 g_held = 0;                     // PadButtonsHeld: port 0's
 u16 g_stick_dpad = 0;               // PadMenuHeld: port 0's left stick as d-pad bits
 std::atomic<bool> g_hold_game_input{false};     // HoldGameInput
 u16 (*g_pad_hook)() = nullptr;      // SetPadHook
+bool (*g_stick_hook)(u8*, u8*) = nullptr;   // SetStickHook
 void (*g_controller_filter)(HostPadState*) = nullptr;     // SetControllerFilter
 u16 (*g_keyboard_mapper)() = nullptr;                       // SetKeyboardMapper
 // LastInputDevice: the device of the last press, and when; what each held.
@@ -213,13 +223,13 @@ u16 BoundButtonsNow() {
     const bind::Map& km = bind::KeyboardMap();
     for (int c = 0; c < bind::kPadControls; ++c)
         for (int i = 0; i < bind::kSources; ++i)
-            if (km.src[c][i] && WindowFocused() && HostKeyDown(VirtualKeyOfSource(km.src[c][i]))) held |= u16(1u << c);
+            if (km.src[c][i] && WindowFocused() && SourceDown(km.src[c][i])) held |= u16(1u << c);
     if (!WindowFocused()) return held;
     for (const HostDevice& d : WindowControllers()) {
         HostPadState pad;
         if (!WindowControllerPad(d.id, &pad)) continue;
         u8 pressure[16] = {};
-        bind::ApplyPad(bind::PadMap(d.name), &pad.buttons, pressure);
+        bind::ApplyPad(bind::PadMap(d.name), &pad.buttons, pressure, pad.extra);
         held |= pad.buttons;
     }
     return held;
@@ -236,7 +246,7 @@ u16 StickDpadNow() {
     const bind::Map& km = bind::KeyboardMap();
     auto key = [&](int control) {
         for (int i = 0; i < bind::kSources; ++i)
-            if (km.src[control][i] && HostKeyDown(VirtualKeyOfSource(km.src[control][i]))) return true;
+            if (km.src[control][i] && SourceDown(km.src[control][i])) return true;
         return false;
     };
     if (key(bind::kStickUp)) held |= 0x10u;
@@ -260,6 +270,7 @@ void PadData(u32 port, u8* data) {
     u8 pressure[16] = {};                                   // each input's, the most any source gives
     u16 keys = 0;
     int key_lx = 0x80, key_ly = 0x80;                       // W A S D: the left stick (centred: none)
+    int key_rx = 0x80, key_ry = 0x80;                       // the right stick's keys, or W A S D under DODGE
     if (Drives(port, kKeyboardDevice)) {
         if (g_keyboard_mapper) {
             keys = g_keyboard_mapper();
@@ -270,18 +281,26 @@ void PadData(u32 port, u8* data) {
         const bind::Map& km = bind::KeyboardMap();
         auto held = [&](int control) {
             for (int i = 0; i < bind::kSources; ++i)
-                if (km.src[control][i] && Pressed(VirtualKeyOfSource(km.src[control][i]))) return true;
+                if (km.src[control][i] && SourcePressed(km.src[control][i])) return true;
             return false;
         };
         if (!g_keyboard_mapper)
             for (int c = 0; c < bind::kPadControls; ++c)
                 if (held(c)) keys |= u16(1u << c), pressure[c] = 0xFF;
-        if (held(bind::kStickLeft)) key_lx = 0x00;
-        if (held(bind::kStickRight)) key_lx = key_lx == 0x00 ? 0x80 : 0xFF;
-        if (held(bind::kStickUp)) key_ly = 0x00;
-        if (held(bind::kStickDown)) key_ly = key_ly == 0x00 ? 0x80 : 0xFF;
+        // A stick from four keys: both of a pair held, centred.
+        auto axis = [&](int minus, int plus, int* v) {
+            if (held(minus)) *v = 0x00;
+            if (held(plus)) *v = *v == 0x00 ? 0x80 : 0xFF;
+        };
+        // DODGE held (God of War II #2): the left stick's keys push the right stick - the left one stays centred.
+        const bool dodge = held(bind::kDodge);
+        axis(bind::kStickLeft, bind::kStickRight, dodge ? &key_rx : &key_lx);
+        axis(bind::kStickUp, bind::kStickDown, dodge ? &key_ry : &key_ly);
+        if (key_rx == 0x80) axis(bind::kRStickLeft, bind::kRStickRight, &key_rx);
+        if (key_ry == 0x80) axis(bind::kRStickUp, bind::kRStickDown, &key_ry);
     }
     const bool key_stick = key_lx != 0x80 || key_ly != 0x80;
+    const bool key_rstick = key_rx != 0x80 || key_ry != 0x80;
     buttons &= u16(~keys);
     // PS2HOST_SCRIPT_CONTROLLER=1: scripted presses as a controller's (a
     // game's controller filter sees them; L2's and R2's pressure the
@@ -329,7 +348,7 @@ void PadData(u32 port, u8* data) {
         // The controller's binding (CONTROLS > BUTTON MAPPING): its buttons by place onto the inputs; the
         // triggers' travel follows L2 / R2 wherever they come from.
         if (n < pad_names.size()) {
-            bind::ApplyPad(bind::PadMap(pad_names[n]), &p.buttons, p.pressure);
+            bind::ApplyPad(bind::PadMap(pad_names[n]), &p.buttons, p.pressure, p.extra);
             p.l2 = (p.buttons & (1u << 8)) ? p.pressure[8] : 0;
             p.r2 = (p.buttons & (1u << 9)) ? p.pressure[9] : 0;
         }
@@ -396,6 +415,10 @@ void PadData(u32 port, u8* data) {
         data[4] = u8(key_lx);
         data[5] = u8(key_ly);
     }
+    if (key_rstick && !PcMenuOpen()) {                      // (the right stick's keys / DODGE: data 2, 3)
+        data[2] = u8(key_rx);
+        data[3] = u8(key_ry);
+    }
     // PadMenuHeld: the left stick (a controller's, or W A S D) as the d-pad for the port's own pages, taken before a
     // hold makes the game's report neutral (the maintainer's fresh-user session 2026-12-06: W A S D did nothing in
     // God of War II's OPTIONS, only in the game's main menu).
@@ -405,6 +428,15 @@ void PadData(u32 port, u8* data) {
         const int x = int(data[4]) - 0x80, y = int(data[5]) - 0x80;
         g_stick_dpad = u16((y < -kTilt ? 0x10u : 0u) | (x > kTilt ? 0x20u : 0u) | (y > kTilt ? 0x40u : 0u) |
                            (x < -kTilt ? 0x80u : 0u));
+    }
+    // The game's own left stick (SetStickHook), after the merge and PadMenuHeld's look (a port's pages keep the
+    // player's stick); asked once a frame, both ports the same.
+    if (g_stick_hook && Everyones(port) && !PcMenuOpen()) {
+        static u64 stick_frame = ~0ull;
+        static bool stick_on = false;
+        static u8 stick_x = 0x80, stick_y = 0x80;
+        if (stick_frame != g_frame) stick_on = g_stick_hook(&stick_x, &stick_y), stick_frame = g_frame;
+        if (stick_on) data[4] = stick_x, data[5] = stick_y;
     }
     static const int kPressure[12] = {5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9};
     for (u32 i = 0; i < 12; ++i) data[6 + i] = (buttons >> kPressure[i]) & 1 ? 0 : pressure[kPressure[i]];
@@ -684,7 +716,7 @@ bool ScriptPress(const std::string& spec, u64 from, u64 to, u8 pressure) {
 
 std::vector<HostDevice> HostDevices() {
     std::vector<HostDevice> list;
-    list.push_back({kKeyboardDevice, "Keyboard", ControllerFamily::kOther});
+    list.push_back({kKeyboardDevice, "Keyboard & mouse", ControllerFamily::kOther});
     for (const HostDevice& d : WindowControllers()) list.push_back(d);
     for (u32 n : ScriptedDevices())
         list.push_back({kScriptedDevice + n, "Scripted controller " + std::to_string(n), ControllerFamily::kOther});
@@ -991,6 +1023,7 @@ InputDevice LastInputDevice(u64* frame) {
 }
 
 void SetPadHook(u16 (*hook)()) { g_pad_hook = hook; }
+void SetStickHook(bool (*hook)(u8* lx, u8* ly)) { g_stick_hook = hook; }
 
 void HoldGameInput(bool hold) { g_hold_game_input.store(hold, std::memory_order_relaxed); }
 bool GameInputHeld() { return g_hold_game_input.load(std::memory_order_relaxed); }

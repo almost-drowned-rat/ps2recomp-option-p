@@ -407,7 +407,13 @@ def _forget_other_compiler(binary: str, compiler: str | None) -> None:
     clang = "clang-cl" in configured.lower()
     # The same text CMake is given (build: forward slashes), not merely the same file: CMake that sees any other
     # spelling deletes its cache itself and configures again without the -D values.
-    if clang == (compiler is not None) and (compiler is None or configured == compiler.replace("\\", "/")):
+    # (And with clang-cl, the resource compiler: a folder configured with the Windows SDK's rc.exe, before llvm-rc was
+    # named - CMake's own cache deletion over it configured twice without the -D values and both failed, P1 2026-12-11.)
+    rc = os.path.join(os.path.dirname(compiler), "llvm-rc.exe") if compiler else ""
+    configured_rc = re.search(r"^CMAKE_RC_COMPILER:[A-Z]+=(.*)$", text, re.M)
+    configured_rc = configured_rc.group(1).strip() if configured_rc else ""
+    rc_same = not (rc and os.path.isfile(rc)) or configured_rc == rc.replace("\\", "/")
+    if clang == (compiler is not None) and (compiler is None or configured == compiler.replace("\\", "/")) and rc_same:
         return
     print("build: %s now (the folder had %s) - configuring again"
           % (compiler or "MSVC", configured or "another compiler"))
@@ -533,6 +539,12 @@ def build(game, generated: str, sse4: bool = False, pgo: str = "") -> str:
     _forget_other_compiler(binary, clang)
     compilers = (' -DCMAKE_C_COMPILER="%s" -DCMAKE_CXX_COMPILER="%s"' % ((clang.replace("\\", "/"),) * 2)
                  if clang else "")
+    # With clang-cl, LLVM's llvm-rc beside it for the icon's resource: CMake preprocesses a .rc with the C compiler
+    # (cmake_llvm_rc), and clang-cl's output carries GNU line markers ('# 1 "file"') that the Windows SDK's rc.exe
+    # rejects (RC2019) - the build failed at gow2_icon.rc.res once a reconfigure dropped the old .res (P1 2026-12-11).
+    rc = os.path.join(os.path.dirname(clang), "llvm-rc.exe") if clang else ""
+    if rc and os.path.isfile(rc):
+        compilers += ' -DCMAKE_RC_COMPILER="%s"' % rc.replace("\\", "/")
     # Named every time (CMake keeps what it was last told).
     profile = ""
     if clang and pgo == "generate":

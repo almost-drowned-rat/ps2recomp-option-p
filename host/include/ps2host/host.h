@@ -184,6 +184,7 @@ struct Options {
     bool audio = false;            /* play the SPU2's output on the sound device */
     std::string audio_wav;         /* record the SPU2's output to this WAV file */
     std::string memcard;           /* --memcard DIR: a memory card in slot 1, kept as this directory (mc2.h) */
+    std::string memcard2;          /* --memcard2 DIR: one in slot 2 (libmc2 games; none: slot 2 empty) */
     std::vector<std::string> settings;   /* --setting KEY=VALUE: a PC setting for this run, not saved */
     struct Press { std::string button; u64 from, to; u8 pressure = 0xFF; };
     std::vector<Press> presses;    /* --press BUTTON@FRAME (six frames) or BUTTON@FROM-TO (held), and

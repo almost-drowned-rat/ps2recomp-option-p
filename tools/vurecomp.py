@@ -522,6 +522,42 @@ def direct_loads(lower_lines: list, upper: int, upper_written: int) -> bool:
     return True
 
 
+def ready_stores(block: list, pairs: dict) -> set:
+    """The block's pairs whose upper must store its result's ready cycle (FinishUpper's vf_ready_): a pair i's
+    result lands at its issue cycle + 4, and a pair takes a cycle at least, so it has landed by the end of pair
+    i + 3. Nothing reads the store but a stall check (C::Wait, which takes the larger of it and the cycle - one
+    landed is any other landed one: the cycle only grows, a store left out leaves an older, smaller one) - so it
+    is left out where no pair i + 1 .. i + 3 of the block reads the register (needless_wait's checks there read
+    it) and the block cannot leave after pair i, i + 1 or i + 2 (the next block's first pairs check it): a pair
+    leaves after itself where it is the last, the first (a delay slot or E bit pending from before the block) or
+    follows an E bit or a branch (emit_pair's may_stop / may_branch). Exact: the same stalls, the same cycles
+    (God of War II's VU1: the pipeline bookkeeping 17 % of stage 2, P1's nopipe fixed work 2026-12-10 - nopipe
+    itself visibly wrong). PS2_VU_ALL_READY_STORES=1: every one stored, as before."""
+    if os.environ.get("PS2_VU_ALL_READY_STORES", "") not in ("", "0"):
+        return set(range(len(block)))
+    last = len(block) - 1
+
+    def leaves_after(j):
+        if j >= last or j == 0:
+            return True
+        lower, upper = pairs[block[j - 1]]
+        return bool(upper & 0x40000000) or is_branch(lower, upper)[0]
+
+    def reads(k):
+        lower, upper = pairs[block[k]]
+        return {r for r, _ in upper_reads(upper) + ([] if upper & 0x80000000 else lower_reads(lower))}
+
+    stores = set()
+    for i, pc in enumerate(block):
+        reg = emit_upper(pairs[pc][1])[1]
+        if reg <= 0:
+            continue
+        if i + 3 > last or any(leaves_after(j) for j in range(i, i + 3)) or \
+                any(reg in reads(k) for k in range(i + 1, min(i + 4, last + 1))):
+            stores.add(i)
+    return stores
+
+
 def needless_wait(r: int, lane: int, index: int, written: dict) -> bool:
     """Whether a stall check on (r, lane) at the block's pair `index` can never
     stall: VF0 is never written; a field written by the block's pair j lands
@@ -640,7 +676,8 @@ def leave_to(pc: int, chain: dict) -> str:
 def emit_pair(pc: int, lower: int, upper: int, mask: int, last: bool, index: int = 0,
               written: dict = None, clean: dict = None, dead_flags: bool = False,
               after: tuple = None, no_flags: bool = False, chain: dict = None, fl: Flags = None,
-              quiet: set = frozenset(), no_status: bool = False, follow: int = None) -> list:
+              quiet: set = frozenset(), no_status: bool = False, follow: int = None,
+              ready_store: bool = True) -> list:
     """One pair, as Run runs it, then where the run goes: on to the next pair
     of the block, or (`last`, a branch taken, the program's end) back to the
     driver with s.pc. `index` is its place in the block and `written` where
@@ -741,7 +778,10 @@ def emit_pair(pc: int, lower: int, upper: int, mask: int, last: bool, index: int
             for lane in range(4):
                 if dest & (8 >> lane) and r != 0:
                     clean[(r, lane)] = is_clean
-    written_reg = upper_written
+    # The upper's ready cycle stored only where something can wait for it (ready_stores): else as VF0's - none.
+    # Not with a held lower write (Finish): there the register tells which fields the upper wins over the
+    # lower's - the same register, as ever.
+    written_reg = upper_written if ready_store or upper_written <= 0 or pending else 0
     if immediate:
         # I's value from instruction memory as it is now, not as recorded: a game patches its constants in its
         # microcode (God of War II's 0x2070 between MPGs - one word stale, the whole program interpreted:
@@ -1130,12 +1170,13 @@ def emit_block(name: str, block: list, pairs: dict, mask: int, drops: set = froz
            "    u32 delayed = s.delayed;"]
     written, clean = {}, {}
     dead = dead_flags(block, pairs) - {0}
+    stores = ready_stores(block, pairs)
     fl = Flags()
     head = len(out)
     for i, pc in enumerate(block):
         out += emit_pair(pc, pairs[pc][0], pairs[pc][1], mask, i == len(block) - 1, i, written, clean,
                          i in dead, pairs[block[i - 1]] if i else None, pc in drops, chain, fl, quiet,
-                         no_status, block[i + 1] if i + 1 < len(block) else None)
+                         no_status, block[i + 1] if i + 1 < len(block) else None, i in stores)
     out[head:head] = ["    " + line for line in fl.declared]
     out.append("}")
     drop_unread_macs(out, fl)

@@ -394,6 +394,7 @@ public:
             u8* bytes = m.Translate(Physical(madr), 16);
             if (!bytes) throw MemoryFault{Physical(madr), true};
             std::memcpy(bytes, q.data(), 16);
+            m.NoteBulkWrite(Physical(madr), 16, "IPU out (DMA 3)");
             out.pop_front();
             madr += 16;
             --qwc;

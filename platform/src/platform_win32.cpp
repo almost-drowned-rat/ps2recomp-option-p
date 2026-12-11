@@ -149,7 +149,7 @@ bool HoldToCores(std::uint64_t mask) {
     return mask && SetProcessAffinityMask(GetCurrentProcess(), DWORD_PTR(mask));
 }
 
-bool PreferPhysicalCore(int slot) {
+bool PreferPhysicalCore(int slot, int* chosen) {
     // The physical cores (group 0) with a logical one the process may use: the first such logical one of each.
     DWORD_PTR process = 0, system = 0;
     if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || !process) return false;
@@ -176,7 +176,14 @@ bool PreferPhysicalCore(int slot) {
         at += entry->Size;
     }
     if (firsts.empty()) return false;
-    const std::size_t core = std::size_t(slot) % firsts.size();
+    // Fewer physical cores than the five busy threads: by load, the heaviest each a core of its own, the two lightest
+    // together on the last - God of War II on a Deck's four (P1's approximation, 2026-12-10): VIF1 stage 2 ~100 %,
+    // the EE and the GS ~75-90 %, VIF1's worker ~20 %, the renderer ~10 %. (Modulo, stage 2 had the EE's core.)
+    static constexpr std::size_t kByLoad[5] = {1, 2, 3, 4, 0};     // slot -> its place: stage 2 first
+    const std::size_t core = slot >= 0 && slot < 5 && firsts.size() < 5
+                                 ? std::min(kByLoad[slot], firsts.size() - 1)
+                                 : std::size_t(slot) % firsts.size();
+    if (chosen) *chosen = int(core);
     // PS2HOST_CORE_PIN=1 (a measurement, 2026-12-05): the thread held to that physical core (both its logical ones)
     // - no other heavy thread on its SMT sibling - not just hinted there.
     static const bool pin = [] {

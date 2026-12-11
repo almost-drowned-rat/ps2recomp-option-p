@@ -132,6 +132,18 @@ void Memory::Watched(u32 address, u64 value, u32 size) {
                  static_cast<unsigned long long>(value), unsigned(size), unsigned(in), chain);
 }
 
+void Memory::BulkWatched(u32 address, u32 size, const char* who) {
+    const u32 from = Physical(address);
+    for (u32 w : watched_) {
+        if (w < from || w - from >= size) continue;
+        u32 now = 0;
+        if (const u8* at = Translate(w & ~3u, 4)) std::memcpy(&now, at, 4);
+        const std::vector<u32>& calls = CurrentCalls();
+        std::fprintf(stderr, "[write] 0x%08X now 0x%08X (word): %u bytes at 0x%08X by %s, in 0x%08X\n", unsigned(w),
+                     unsigned(now), unsigned(size), unsigned(from), who, calls.empty() ? 0u : unsigned(calls.back()));
+    }
+}
+
 void Memory::Write(u32 address, u64 value, u32 size) {
     address = Physical(address);
     // VIF1's FIFO excepted: a quadword stored there goes to the worker in turn (devices.cpp).

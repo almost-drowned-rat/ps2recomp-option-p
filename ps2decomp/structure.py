@@ -1122,10 +1122,33 @@ def _fmac_form(word: int) -> bool:
     return index <= 0x0F or 0x18 <= index <= 0x1C or index == 0x1E or 0x20 <= index <= 0x2A or index in (0x2C, 0x2D)
 
 
+# lqc2 / sqc2 as the lifter writes them (one line each): a VF register's four words read from / written to memory.
+_LQC2_LINE = re.compile(r"^\{ u32 q = [^;]*; (?:u32 l\d = \(u32\)ReadU32\(q \+ \d+\); ){4}"
+                        r"c\.vf\[(\d+)\]\[0\] = l0; c\.vf\[\1\]\[1\] = l1; c\.vf\[\1\]\[2\] = l2; c\.vf\[\1\]\[3\] = l3; \}$")
+_SQC2_LINE = re.compile(r"^\{ u32 q = [^;]*; Write32\(q \+ 0, c\.vf\[(\d+)\]\[0\]\); Write32\(q \+ 4, c\.vf\[\1\]\[1\]\); "
+                        r"Write32\(q \+ 8, c\.vf\[\1\]\[2\]\); Write32\(q \+ 12, c\.vf\[\1\]\[3\]\); \}$")
+
+
+def _fmac_vf(word: int) -> set:
+    """The VF registers a macro FMAC may touch (read or write) - fs, ft and fd's fields, all three whatever its
+    form (an accumulator form's fd field is part of its opcode: taken anyway, which only keeps more in place)."""
+    return {(word >> 11) & 0x1F, (word >> 16) & 0x1F, (word >> 6) & 0x1F}
+
+
+def _fmac_vf_written(word: int) -> set:
+    """The VF register a macro FMAC writes: fd for the three-operand forms (funct below 0x3C); the special table's
+    forms _fmac_form takes (the accumulator's: ADDA, MULA, MADDA ... and their broadcasts, Q and I) write ACC only."""
+    return {(word >> 6) & 0x1F} if (word & 0x3F) < 0x3C else set()
+
+
 def macro_chains(lines):
     """Consecutive macro FMACs as one MacroChain (lifted.h: their registers kept in host registers through it), the
     statements between them - touching no VU state, no control flow - moved before it (the EE's and VU0's state are
-    apart, so the order between the two kinds is free). Two FMACs at least."""
+    apart, so the order between the two kinds is free). Two FMACs at least.
+    Also between them (P1's macro sites, 2026-12-09: God of War II's chains of one, split by these): an lqc2 moved
+    before the chain where no FMAC before it touches its VF register (the memory and EE statements keep their order:
+    it moves with them); an sqc2 moved after the chain where no FMAC after it writes its register - and after an
+    sqc2 only FMACs and sqc2s (a statement moved before it could change its address or the memory it writes)."""
     out = []
     k = 0
     while k < len(lines):
@@ -1134,13 +1157,33 @@ def macro_chains(lines):
             out.append(lines[k])
             k += 1
             continue
-        ops, between, last, j = [], [], k, k
+        ops, between, stores, last, j = [], [], [], k, k
+        touched = set()             # the VF registers the chain's FMACs so far touch
+        pending = []                # sqc2s waiting to go after the chain: (line, register)
+        stored = set()              # the registers of the sqc2s going after it (stores)
         while j < len(lines):
             head = lines[j].strip()
             mj = _CHAIN_LINE.match(head)
             if mj and _fmac_form(int(mj.group(2), 16)):
-                ops.append((int(mj.group(2), 16) | ((1 << 32) if mj.group(1) else 0), mj.group(3)))
+                word = int(mj.group(2), 16)
+                # (It writes a register an sqc2 before it stores - one waiting, or one already going after the
+                # chain: the store stays before it. Checked against both: P's F_00179A48, 2026-12-10 - a store moved
+                # past a later vmul of its register, caught by the equivalence check.)
+                if any(reg in _fmac_vf_written(word) for _, reg in pending) or _fmac_vf_written(word) & stored:
+                    break
+                ops.append((word | ((1 << 32) if mj.group(1) else 0), mj.group(3)))
+                touched |= _fmac_vf(word)
+                stores.extend(i for i, _ in pending)
+                stored |= {reg for _, reg in pending}
+                pending = []
                 last = j
+            elif _SQC2_LINE.match(head):
+                pending.append((j, int(_SQC2_LINE.match(head).group(1))))
+            elif pending or stores:
+                break               # (after an sqc2: FMACs and sqc2s only - a statement moved before the chain
+                                    # would go before the store too)
+            elif _LQC2_LINE.match(head) and int(_LQC2_LINE.match(head).group(1)) not in touched:
+                between.append(j)
             elif head and not _VU_STATE.search(head) and head.count("{") == head.count("}"):
                 between.append(j)
             else:
@@ -1154,6 +1197,7 @@ def macro_chains(lines):
         out.extend(lines[i] for i in between if i < last)
         out.append("%sMacroChain<%s>(c);  /* %s */" % (indent, ", ".join("0x%Xull" % op for op, _ in ops),
                                                        "; ".join(name for _, name in ops)))
+        out.extend(lines[i] for i in stores)
         out.extend(lines[i] for i in between if i > last)
         k = last + 1 if not any(i > last for i in between) else max(i for i in between if i > last) + 1
     return out

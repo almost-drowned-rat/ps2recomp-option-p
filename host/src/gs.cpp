@@ -131,6 +131,10 @@ void Gs::RecordBlank() {
     if (record_) std::fputc('V', record_);
 }
 
+void Gs::RecordFrameEnd() {
+    if (record_) std::fputc('F', record_);
+}
+
 void Gs::EndRecord() {
     if (!record_) return;
     std::fputc('V', record_);

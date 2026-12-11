@@ -270,6 +270,9 @@ int main(int argc, char** argv) {
     ps2host::CloseAudio();
     ps2host::ReleaseController();
     ps2host::PrintVifStats();
+    // The VIF1 summary - its "interpreted from" programs and the pairs run compiled (P1 2026-12-10: every play
+    // session a VU coverage sweep) - for a run the player ended (a planned stop's report has it already).
+    if (!ps2host::PlannedStop()) std::printf("VIF1 commands:%s\n", ps2host::Vif1().Summary().c_str());
     std::fflush(nullptr);
 #ifdef PS2HOST_PGO_GENERATE
     __llvm_profile_write_file();            // (the profile's own writer runs at exit, which this skips)

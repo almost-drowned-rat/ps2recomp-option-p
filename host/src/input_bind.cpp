@@ -19,13 +19,16 @@ namespace {
 
 const char* const kControlNames[kControls] = {
     "select", "l3", "r3", "start", "up", "right", "down", "left", "l2", "r2", "l1", "r1",
-    "triangle", "circle", "cross", "square", "lleft", "lright", "lup", "ldown"};
+    "triangle", "circle", "cross", "square", "lleft", "lright", "lup", "ldown",
+    "rleft", "rright", "rup", "rdown", "dodge"};
 
 // The keyboard's default (dbc.cpp's keys until 2026-11-16): Backspace Select, Enter Start, the arrows the D-pad,
-// Z(QWERTZ Y) P U O L2 R2 L1 R1, I L K J Triangle Circle Cross Square, W A S D the left stick.
+// Z(QWERTZ Y) P U O L2 R2 L1 R1, I L K J Triangle Circle Cross Square, W A S D the left stick; the right stick
+// unbound, Left Shift DODGE (2026-12-08).
 const u16 kKeyboardDefault[kControls] = {
     0x0E, 0, 0, 0x1C, 0xE048, 0xE04D, 0xE050, 0xE04B, 0x2C, 0x19, 0x16, 0x18,
-    0x17, 0x26, 0x25, 0x24, 0x1E, 0x20, 0x11, 0x1F};
+    0x17, 0x26, 0x25, 0x24, 0x1E, 0x20, 0x11, 0x1F,
+    0, 0, 0, 0, 0x2A};
 
 std::string Trim(const std::string& s) {
     std::size_t a = 0, b = s.size();
@@ -44,6 +47,8 @@ int ControlOf(const std::string& name) {
 int SourceOf(Kind kind, const std::string& name) {
     if (name == "none") return 0;
     if (kind == Kind::kKeyboard) {
+        if (name.size() == 6 && name.compare(0, 5, "mouse") == 0 && name[5] >= '1' && name[5] < '1' + kMouseButtons)
+            return kMouseSource + (name[5] - '0');
         if (name.size() < 3 || name.compare(0, 2, "sc") != 0) return -1;
         char* end = nullptr;
         const unsigned long v = std::strtoul(name.c_str() + 2, &end, 16);
@@ -52,6 +57,8 @@ int SourceOf(Kind kind, const std::string& name) {
     }
     for (int c = 0; c < kPadControls; ++c)
         if (name == kControlNames[c]) return PadSource(c);
+    for (int e = 0; e < kPadExtras; ++e)
+        if (name == PadExtraName(e)) return PadExtraSource(e);
     return -1;
 }
 
@@ -103,10 +110,17 @@ std::string SourceName(Kind kind, u16 src) {
     if (!src) return "none";
     if (kind == Kind::kKeyboard) {
         char buf[16];
-        std::snprintf(buf, sizeof buf, "sc%X", unsigned(src));
+        if (IsMouseSource(src)) std::snprintf(buf, sizeof buf, "mouse%u", unsigned(src - kMouseSource));
+        else std::snprintf(buf, sizeof buf, "sc%X", unsigned(src));
         return buf;
     }
+    if (IsPadExtraSource(src)) return PadExtraName(src - kPadControls - 1);
     return src <= kPadControls ? kControlNames[src - 1] : "none";
+}
+
+const char* PadExtraName(int extra) {
+    static const char* const kNames[kPadExtras] = {"l4", "r4", "l5", "r5", "quickaccess", "guide"};
+    return extra >= 0 && extra < kPadExtras ? kNames[extra] : "none";
 }
 
 bool Parse(Kind kind, const std::string& text, const Map& def, Map* out) {
@@ -231,7 +245,7 @@ void StorePad(const std::string& controller, const Map& m) {
     SetSetting(Key(controller), Format(Kind::kPad, m, def));
 }
 
-void ApplyPad(const Map& m, u16* buttons, u8 pressure[16]) {
+void ApplyPad(const Map& m, u16* buttons, u8 pressure[16], u8 extra) {
     const u16 in = *buttons;
     u8 in_pressure[16];
     std::memcpy(in_pressure, pressure, sizeof in_pressure);
@@ -240,6 +254,11 @@ void ApplyPad(const Map& m, u16* buttons, u8 pressure[16]) {
         u8 most = 0;
         for (int i = 0; i < kSources; ++i) {
             const u16 s = m.src[c][i];
+            if (IsPadExtraSource(s) && (extra >> (s - kPadControls - 1) & 1)) {
+                out |= u16(1u << c);
+                most = 0xFF;                    // (a grip has no pressure: all the way)
+                continue;
+            }
             if (!s || s > kPadControls) continue;
             const int b = s - 1;
             if (in & (1u << b)) {

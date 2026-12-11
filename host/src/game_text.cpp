@@ -103,9 +103,9 @@ float Advance(const Font& f, const std::vector<int>& cps, float scale) {
 }
 
 // One text's coverage added into `cover` (w x h, 0..255), its pen starting at (x, baseline); `sx` / `sy` the
-// scales across and down.
+// scales across and down. `box` (x0, y0, x1, y1) grown by the glyphs' rectangles within the picture.
 void Coverage(const Font& f, const std::vector<int>& cps, float sx, float sy, float x, float baseline,
-              std::vector<unsigned char>& cover, int w, int h) {
+              std::vector<unsigned char>& cover, int w, int h, int* box) {
     std::vector<unsigned char> glyph;
     const float scale = sx;
     for (std::size_t i = 0; i < cps.size(); ++i) {
@@ -122,6 +122,8 @@ void Coverage(const Font& f, const std::vector<int>& cps, float sx, float sy, fl
             glyph.assign(std::size_t(gw) * gh, 0);
             stbtt_MakeCodepointBitmapSubpixel(&info, glyph.data(), gw, gh, gw, gsx, gsy, shift_x, shift_y, cps[i]);
             const int ox = int(std::floor(x)) + x0, oy = int(std::floor(baseline)) + y0;
+            box[0] = std::min(box[0], std::max(ox, 0)), box[1] = std::min(box[1], std::max(oy, 0));
+            box[2] = std::max(box[2], std::min(ox + gw, w)), box[3] = std::max(box[3], std::min(oy + gh, h));
             for (int gy = 0; gy < gh; ++gy) {
                 const int py = oy + gy;
                 if (py < 0 || py >= h) continue;
@@ -168,6 +170,40 @@ void DrawMask(const GameText& t, int w, int h, std::vector<std::uint32_t>* out) 
     }
 }
 
+// A port's picture (GameText::image) into its rectangle, sampled bilinear with its alpha (colours weighted by it:
+// no dark fringe), over what is there.
+void DrawImage(const GameText& t, int w, int h, std::vector<std::uint32_t>* out) {
+    const int iw = int(t.image_w), ih = int(t.image_h);
+    if (iw <= 0 || ih <= 0 || t.image.size() < std::size_t(iw) * ih || t.width <= 0 || t.height <= 0) return;
+    const float x0 = t.x * w, y0 = t.y * h, rw = t.width * w, rh = t.height * h;
+    for (int py = std::max(0, int(y0)); py < std::min(h, int(y0 + rh) + 2); ++py) {
+        for (int px = std::max(0, int(x0)); px < std::min(w, int(x0 + rw) + 2); ++px) {
+            const float u = (px + 0.5f - x0) / rw * iw - 0.5f, v = (py + 0.5f - y0) / rh * ih - 0.5f;
+            const int ix = int(std::floor(u)), iy = int(std::floor(v));
+            const float fx = u - ix, fy = v - iy;
+            float c[4] = {};                    // premultiplied R, G, B and alpha (0..1)
+            const float weights[4] = {(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy};
+            for (int k = 0; k < 4; ++k) {
+                const int sx = ix + (k & 1), sy = iy + (k >> 1);
+                if (sx < 0 || sy < 0 || sx >= iw || sy >= ih) continue;
+                const std::uint32_t s = t.image[std::size_t(sy) * iw + sx];
+                const float a = (s >> 24) / 255.0f * weights[k];
+                c[0] += (s & 0xFF) * a, c[1] += ((s >> 8) & 0xFF) * a, c[2] += ((s >> 16) & 0xFF) * a, c[3] += a;
+            }
+            const float a = c[3];
+            if (a <= 0) continue;
+            std::uint32_t& p = (*out)[std::size_t(py) * w + px];
+            const float under = (p >> 24) / 255.0f, total = a + under * (1.0f - a);
+            auto mix = [&](float top_premultiplied, std::uint32_t below) {
+                return std::uint32_t(std::min(255.0f, (top_premultiplied + below * under * (1.0f - a)) /
+                                                          std::max(total, 1e-6f) + 0.5f));
+            };
+            p = (std::uint32_t(total * 255.0f + 0.5f) << 24) | (mix(c[0], (p >> 16) & 0xFF) << 16) |
+                (mix(c[1], (p >> 8) & 0xFF) << 8) | mix(c[2], p & 0xFF);
+        }
+    }
+}
+
 }  // namespace
 
 void SetGameTextFallbackFont(const unsigned char* data, std::size_t size) {
@@ -190,15 +226,39 @@ float GameTextWidth(const std::string& text, float height, std::uint32_t width, 
 }
 
 bool DrawGameTexts(const std::vector<GameText>& texts, std::uint32_t width, std::uint32_t height,
-                   std::vector<std::uint32_t>* out) {
+                   std::vector<std::uint32_t>* out, int* box) {
     const Font& f = TheFont();
     if (!f.ok || !width || !height) return false;
     const int w = int(width), h = int(height);
-    out->assign(std::size_t(w) * h, 0);
-    std::vector<unsigned char> cover(std::size_t(w) * h), edge(std::size_t(w) * h);
+    // Clear: the whole picture, or (box given, *out its size) only where something may be from before.
+    if (box && out->size() == std::size_t(w) * h) {
+        const int cx0 = std::clamp(box[0], 0, w), cx1 = std::clamp(box[2], 0, w);
+        const int cy0 = std::clamp(box[1], 0, h), cy1 = std::clamp(box[3], 0, h);
+        if (cx1 > cx0)
+            for (int y = cy0; y < cy1; ++y)
+                std::fill_n(out->begin() + std::ptrdiff_t(std::size_t(y) * w + cx0), cx1 - cx0, 0u);
+    } else {
+        out->assign(std::size_t(w) * h, 0);
+    }
+    int drawn[4] = {w, h, 0, 0};
+    auto grow = [&](int x0, int y0, int x1, int y1) {
+        drawn[0] = std::min(drawn[0], x0), drawn[1] = std::min(drawn[1], y0);
+        drawn[2] = std::max(drawn[2], x1), drawn[3] = std::max(drawn[3], y1);
+    };
+    // The letters' coverage and their edge's: kept clear between texts (only each text's rectangle used and cleared
+    // again), made once for a picture size - not two pictures' worth allocated and cleared each call.
+    thread_local std::vector<unsigned char> cover, edge;
+    thread_local int cover_w = 0, cover_h = 0;
     for (const GameText& t : texts) {
-        if (!t.mask.empty()) {
-            DrawMask(t, w, h, out);
+        if (!t.image.empty() || !t.mask.empty()) {
+            // DrawImage / DrawMask's rows and columns.
+            if (t.width > 0 && t.height > 0) {
+                const float x0 = t.x * w, y0 = t.y * h, rw = t.width * w, rh = t.height * h;
+                grow(std::max(0, int(x0)), std::max(0, int(y0)), std::min(w, int(x0 + rw) + 2),
+                     std::min(h, int(y0 + rh) + 2));
+            }
+            if (!t.image.empty()) DrawImage(t, w, h, out);
+            else DrawMask(t, w, h, out);
             continue;
         }
         if (t.text.empty() || t.height <= 0) continue;
@@ -208,12 +268,19 @@ bool DrawGameTexts(const std::vector<GameText>& texts, std::uint32_t width, std:
         const float left = t.right ? t.x * w - advance : t.centre ? t.x * w - advance * 0.5f : t.x * w;
         const float baseline = (t.y + t.height) * h;
         const float off = std::max(1.0f, t.height * h / 12.0f);
-        std::fill(cover.begin(), cover.end(), 0);
-        std::fill(edge.begin(), edge.end(), 0);
-        Coverage(f, cps, sx, sy, left, baseline, cover, w, h);
-        Coverage(f, cps, sx, sy, left + off, baseline + off, edge, w, h);
+        if (cover_w != w || cover_h != h) {
+            cover.assign(std::size_t(w) * h, 0);
+            edge.assign(std::size_t(w) * h, 0);
+            cover_w = w, cover_h = h;
+        }
+        int glyphs[4] = {w, h, 0, 0};
+        Coverage(f, cps, sx, sy, left, baseline, cover, w, h, glyphs);
+        Coverage(f, cps, sx, sy, left + off, baseline + off, edge, w, h, glyphs);
+        if (glyphs[2] <= glyphs[0] || glyphs[3] <= glyphs[1]) continue;
+        grow(glyphs[0], glyphs[1], glyphs[2], glyphs[3]);
         const std::uint32_t rgb = t.colour & 0xFFFFFFu;
-        for (std::size_t i = 0; i < cover.size(); ++i) {
+        for (int y = glyphs[1]; y < glyphs[3]; ++y)
+        for (std::size_t i = std::size_t(y) * w + glyphs[0], end = std::size_t(y) * w + glyphs[2]; i < end; ++i) {
             if (!cover[i] && !edge[i]) continue;
             // The letters over their dark edge: alpha = coverage + edge's (under the letters), colour mixed.
             const float a = cover[i] / 255.0f, e = edge[i] / 255.0f * 0.85f;
@@ -232,7 +299,13 @@ bool DrawGameTexts(const std::vector<GameText>& texts, std::uint32_t width, std:
             p = (std::uint32_t(total * 255.0f + 0.5f) << 24) | (mix(r, (p >> 16) & 0xFF) << 16) |
                 (mix(g, (p >> 8) & 0xFF) << 8) | mix(b, p & 0xFF);
         }
+        // Clear again for the next text: only its rectangle.
+        for (int y = glyphs[1]; y < glyphs[3]; ++y) {
+            std::fill_n(cover.begin() + std::ptrdiff_t(std::size_t(y) * w + glyphs[0]), glyphs[2] - glyphs[0], 0);
+            std::fill_n(edge.begin() + std::ptrdiff_t(std::size_t(y) * w + glyphs[0]), glyphs[2] - glyphs[0], 0);
+        }
     }
+    if (box) std::copy_n(drawn, 4, box);
     return true;
 }
 

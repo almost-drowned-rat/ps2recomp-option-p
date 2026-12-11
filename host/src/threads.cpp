@@ -1771,10 +1771,11 @@ void HintCore(int slot) {
         return SettingOn("core_hints", false);
     }();
     if (!on) return;
-    const bool done = ps2platform::PreferPhysicalCore(slot);
-    static const char* const kNames[4] = {"EE", "GS", "VIF1 worker", "renderer"};
-    std::fprintf(stderr, "[cores] %s: physical core %d of the process's%s\n", slot >= 0 && slot < 4 ? kNames[slot] : "?",
-                 slot, done ? "" : " - not done (no hint here)");
+    int core = slot;
+    const bool done = ps2platform::PreferPhysicalCore(slot, &core);
+    static const char* const kNames[5] = {"EE", "GS", "VIF1 worker", "renderer", "VIF1 stage 2"};
+    std::fprintf(stderr, "[cores] %s: physical core %d of the process's%s\n", slot >= 0 && slot < 5 ? kNames[slot] : "?",
+                 core, done ? "" : " - not done (no hint here)");
 }
 
 }  // namespace ps2host

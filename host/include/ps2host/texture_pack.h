@@ -97,6 +97,22 @@ std::shared_ptr<const Image> MakeImage(std::vector<std::uint32_t> rgba, std::uin
 bool SetOverride(const std::string& name, std::shared_ptr<const Image> image);
 void ClearOverrides();
 
+/* Parts of a texture painted over (keyboard & mouse prompts, prompts.h: a game's button symbols as cells of an
+   atlas - God of War II's shell texture): the texture `name` names is decoded as the game has it, then each
+   cell's rectangle (texels of level 0) holds these pixels instead - RGBA8, rows top down, alpha as the GS's (0x80
+   opaque). Empty clears. Each change bumps Generation (the texture comes back once). False for a name that
+   cannot be read or a cell whose pixels are not w x h. */
+struct Cell {
+    std::uint32_t x = 0, y = 0, w = 0, h = 0;
+    std::vector<std::uint32_t> rgba;
+};
+bool SetCells(const std::string& name, std::vector<Cell> cells);
+/* The cells for `name` (the bridge's, after a decode); false for none. */
+bool CellsFor(const Name& name, std::vector<Cell>* out);
+/* The cells painted into `pixels` (width x height, level 0 at the top). */
+void PaintCells(const std::vector<Cell>& cells, std::vector<std::uint32_t>* pixels, std::uint32_t width,
+                std::uint32_t height);
+
 /* Whether anything could be replaced: overrides, or a pack that is on. Inline, one flag kept up to date by
    Open, SetEnabled and the overrides (asked for every texture lookup: 1 % of the GS thread as a call). */
 namespace detail {
@@ -106,6 +122,24 @@ inline bool Active() { return detail::g_active.load(std::memory_order_relaxed); 
 /* Whether a texture of these bits (PSM | TW << 6 | TH << 10) could be: the
    cheap test before NameOf's hashing. */
 bool Wanted(std::uint32_t bits);
+/* The same for a port's own overrides and cells alone (SetOverride, SetCells - prompt icons), not a pack's files:
+   a texture of these bits is then named even where the GPU holds its newest blocks (read back first). */
+bool OverrideWanted(std::uint32_t bits);
+/* Whether a texture of these bits at this TBP is read back for its name (above): any of its class, unless every
+   override of the class is pinned (ReadBackOnlyAt) - then only at their TBPs. */
+bool ReadBack(std::uint32_t bits, std::uint32_t tbp);
+/* An override (SetOverride's name) read back only where the game keeps it - its TBPs: for a mapped texture whose
+   size and format the world's textures share (God of War II's 3D Circle sign, 64x64 T4). Empty: anywhere again.
+   Elsewhere it is named from the CPU's copy as any texture is. */
+bool ReadBackOnlyAt(const std::string& name, const std::vector<std::uint32_t>& tbps);
+
+/* The draws of the texture `name` names in another colour (prompts::TintTexture - God of War II's orange ring around
+   its 3D Circle sign, coloured by its vertices alone): each vertex's RGB becomes `rgb` (0xRRGGBB) times its own
+   brightness (its largest channel) over `reference`, at most 255 - the shading kept, the hue the tint's. Negative
+   clears. Pinned with ReadBackOnlyAt as an override is. Each change bumps Generation. False for a bad name. */
+bool SetTint(const std::string& name, std::int32_t rgb, std::uint32_t reference = 0x80);
+/* The tint for `name` (the bridge's, when it names a texture): its RGB, `*reference` its reference; -1 none. */
+std::int32_t TintFor(const Name& name, std::uint32_t* reference);
 
 }  // namespace texture_pack
 }  // namespace ps2host

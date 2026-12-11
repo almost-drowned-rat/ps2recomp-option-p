@@ -89,6 +89,15 @@ struct VertexRange {
    ~70 % of ZOE's batches in a fight ended on a new CLUT, the Odin 2's GPU busy with ~4,500 draws a frame).
    PS2HOST_GPU_CLUT_FLUSH=1: a batch per CLUT, as before (to compare). */
 const bool g_clut_per_primitive = std::getenv("PS2HOST_GPU_CLUT_FLUSH") == nullptr;
+/* A primitive's CLUT word (gs.vert's clut, gs.frag's draw_clut): its first entry in the ring (a multiple of 256: bits
+   8-21, bit 22 of it in bit 28), CSA in bits 22-26, 8-bit in bit 27; the low byte is the vertex's fog. The ring's
+   parts past the fourth start at 4 M entries - bit 22 of the entry: before 2026-12-11 it went into CSA's place and
+   the 22-bit mask lost it, so at 5 or 6 GPU slots the draws of every fifth and sixth recording read the first part's
+   CLUTs (God of War II's dark hand with prompt icons at 5 slots, P1's replay; PS2HOST_GPU_SLOTS 5 by default since
+   b09576b). */
+inline std::uint32_t ClutWord(std::uint32_t entry, std::uint32_t csa, bool eight) {
+    return (entry & 0x3FFF00u) | ((entry >> 22) & 1u) << 28 | (csa & 31u) << 22 | (eight ? 1u : 0u) << 27;
+}
 // The vertex ring hands out 256-byte aligned runs, a batch's first vertex
 // found by its offset: whole vertices to 256 bytes.
 static_assert(256 % sizeof(PackedVertex) == 0, "a vertex must divide the ring's alignment");
@@ -283,6 +292,18 @@ std::atomic<bool> g_alpha_test_fast{[] {
     const char* w = std::getenv("PS2HOST_GPU_WHATIF");
     return (e && *e && *e != '0') || (w && std::string(w) == "nobreak");
 }()};
+// A lambda kept out of line (its locals not in the caller's frame): DrawTriangles' rare paths.
+#if defined(__clang__) || defined(__GNUC__)
+#define GS_OUT_OF_LINE __attribute__((noinline))
+#else
+#define GS_OUT_OF_LINE
+#endif
+// SetFeedbackFast (FEEDBACK FAST): no batch end where a primitive's texture - its own target - covers what the batch
+// drew already; PS2HOST_GPU_FEEDBACK_FAST=1 (or 0) on (off) from the start.
+std::atomic<bool> g_feedback_fast{[] {
+    const char* e = std::getenv("PS2HOST_GPU_FEEDBACK_FAST");
+    return e && *e && *e != '0';
+}()};
 // SetSoftDate: FBP in bits 0-8, the radius (GS pixels) 16-23, the multiply (128ths) 24-31; 0 off.
 // PS2HOST_GPU_SOFT_DATE=<fbp hex>,<radius>[,<multiply>]: on from the start (a GS replay's, a test's).
 std::uint32_t PackSoftDate(std::uint32_t fbp, std::uint32_t radius, std::uint32_t multiply) {
@@ -319,6 +340,9 @@ std::uint64_t g_batches = 0;            /* batches recorded (Flush with somethin
 std::uint64_t g_two_pass_breaks[4][4] = {};
 std::map<std::string, std::uint64_t> g_two_pass_kinds;   /* PS2HOST_GPU_COUNT: what the two-pass breakers are */
 std::uint64_t g_two_pass_kept = 0;      /* two-pass primitives kept in the batch: boxes touched, triangles not */
+/* DrawTriangles' primitives by the way they took (PS2HOST_GPU_COUNT): alpha folded, feedback / shader blend / two
+   passes, sprite, flat (upscaled), the plain rest; and of all, how many came with the state of the one before. */
+std::uint64_t g_prim_paths[6] = {};
 /* Target breaks by what changed: 0 FBP, 1 FBW/PSM only, 2 FBMSK only; 3: FBP back to the one before the last
    (A, B, A). Texture breaks: 0 only the texture differs (the rest of the state equal), 1 sampling a target is
    involved, 2 the texture and more; 3: the texture used two batches back again. */
@@ -799,7 +823,43 @@ public:
     bool HasTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm) const override {
         return targets_.count(Key{fbp, fbw, psm}) != 0;
     }
-    void DrawTriangles(const GsDrawState& state, const GsVertex* vertices, std::size_t count) override;
+    void DrawTriangles(const GsDrawState& state, const GsVertex* vertices, std::size_t count) override {
+        DrawTop(state, vertices, count, false);
+    }
+    void DrawTrianglesSame(const GsDrawState& state, const GsVertex* vertices, std::size_t count) override {
+        DrawTop(state, vertices, count, !env_.same_hint_off);
+    }
+    /* DrawTriangles' switches, read once with the renderer (after the port has set them): a function's static
+       checked its guard every primitive - ~3.6 % of God of War II's renderer thread (P1's play sample on b039). */
+    struct Env {
+        static bool Set(const char* name) { return std::getenv(name) != nullptr; }
+        static bool Is(const char* name, char c) {
+            const char* e = std::getenv(name);
+            return e && *e == c;
+        }
+        const bool same_hint_off = Is("PS2HOST_GPU_SAME_HINT", '0');
+        const bool no_texel_fold = Set("PS2HOST_GPU_NO_TEXEL_ALPHA_FOLD");
+        const bool no_atest_fold = Set("PS2HOST_GPU_NO_ATEST_FOLD");
+        const bool count = Set("PS2HOST_GPU_COUNT");
+        const bool two_pass_box = Set("PS2HOST_GPU_TWO_PASS_BOX");
+        const bool tris_always = Set("PS2HOST_GPU_TRIS_ALWAYS");
+        const bool snap_all = Is("PS2HOST_GPU_SNAP_ALL", '1');
+        const bool snap_scalar = Is("PS2HOST_GPU_SNAP_SCALAR", '1');
+        const bool snap_one = Is("PS2HOST_GPU_SNAP_ONE", '1');      // the test a triangle at a time (SnapAnyFour)
+        const bool snap_check = Is("PS2HOST_GPU_SNAP_CHECK", '1');  // both, their differences said
+    };
+    const Env env_{};
+    /* DrawTriangles: the alpha test's fold (DrawTop), then the primitive (DrawCore). `same_input`: the state's bytes
+       those of the last call's (DrawTrianglesSame) - DrawTop's; DrawCore's: those of the last DrawCore's. */
+    void DrawTop(const GsDrawState& state, const GsVertex* vertices, std::size_t count, bool same_input);
+    void DrawCore(const GsDrawState& state, const GsVertex* vertices, std::size_t count, bool same_input);
+    // The last DrawTop's fold (-1 none known, 0 not folded, 1 all passing, 2 all failing), its folded state, and
+    // whether state_'s bytes are the last DrawCore's state's (set at its store; SwapBatch clears it) - and that
+    // DrawCore's state-only answers (its feedback, shader blend and two passes, before `count >= 3`).
+    int last_fold_ = -1;
+    GsDrawState folded_;
+    bool state_is_last_core_ = false;
+    bool last_feedback_ = false, last_shader_blend_ = false, last_two_pass_ = false;
     void Flush() override;          // every open batch, oldest first
     void FlushOne();                // the batch being filled (DrawTriangles)
     void Kick() override {
@@ -937,6 +997,12 @@ private:
        picture before them - a fainter blur). */
     bool drawn_any_ = false;
     bool batch_snap_ = false;       // a primitive of the batch may need gs.frag's snap (kSnap; DrawTriangles)
+    // The batch's triangles (pending_'s vertices first to end) whose snap test waits for FlushOne (SnapAnyFour).
+    struct SnapRun {
+        std::uint32_t first, end;
+        float tw, th;
+    };
+    std::vector<SnapRun> snap_runs_;
     int drawn_x0_ = 0, drawn_y0_ = 0, drawn_x1_ = 0, drawn_y1_ = 0;     /* pixels, inclusive */
     /* The two-pass triangles the batch drew (GS coordinates) and their boxes (M4, 2026-11-13). A two-pass
        primitive must start a batch of its own only where it overlaps one of them: 63 % of ZOE's two-pass breaks
@@ -956,6 +1022,9 @@ private:
         std::vector<int> head;                      // per cell: its last entry, -1 none (made on the first push)
         std::vector<std::pair<int, int>> entries;   // (triangle, the cell's entry before)
         std::vector<int> touched, wide;
+        // Some of the batch's two-pass triangles not pushed (ALPHA TEST FAST: no overlap test asks them): an overlap
+        // test after a switch back finds overlap (the batch ends, as for one too long) - never a missed one.
+        bool partial = false;
         std::size_t size() const { return tris.size(); }
         static int CellOf(float c) {
             const float k = c / float(kCell);
@@ -967,6 +1036,7 @@ private:
             entries.clear();
             wide.clear();
             tris.clear();
+            partial = false;
         }
         void push(const BatchTri& t) {
             const int index = int(tris.size());
@@ -1032,6 +1102,7 @@ private:
     }
     bool OverlapsBatch(const GsVertex* v, std::size_t count) const {
         if (batch_tris_.size() > 2048) return true;     // the test is per pair: a batch this long breaks as before
+        if (batch_tris_.partial) return true;           // (triangles left out under ALPHA TEST FAST: TriSet)
         for (std::size_t i = 0; i + 2 < count; i += 3) {
             const BatchTri n = MakeTri(v + i);
             if (batch_tris_.Any(n, [&](const BatchTri& t) {
@@ -1214,6 +1285,7 @@ private:
         PendingVertices pending;
         bool drawn_any = false;
         bool snap = false;
+        std::vector<SnapRun> snap_runs;
         int drawn_x0 = 0, drawn_y0 = 0, drawn_x1 = 0, drawn_y1 = 0;
         TriSet tris;
         std::vector<SpriteSpan> sprites;
@@ -1265,7 +1337,8 @@ private:
         return n ? std::clamp(std::atoi(n), 1, 16) : 4;      // (ChooseBatch looks at 16 at most)
     }();
     void SwapBatch(OpenBatch& b);
-    void ChooseBatch(const GsDrawState& state, const float* box, bool& same);
+    // (`known_same`: the state's bytes known to be the batch being filled's - no comparing first.)
+    void ChooseBatch(const GsDrawState& state, const float* box, bool& same, bool known_same = false);
     /* Vertex data for what is recorded: appended to chunks of host-visible
        memory, all reusable once the submission that reads them has run. */
     struct VertexChunk {
@@ -2932,7 +3005,9 @@ void VulkanGsRenderer::ChannelShuffle(const GsShuffle& s) {
 int WhatIfPasses() {
     static const int which = [] {
         const char* w = std::getenv("PS2HOST_GPU_WHATIF");
-        return !w ? 0 : std::string(w) == "noshuffle" ? 1 : std::string(w) == "noconvert" ? 2 : 0;
+        // (noz16 / no16, P1 2026-12-11: only the Z16 shuffles from the depth buffer, or only the 16-bit ones.)
+        return !w ? 0 : std::string(w) == "noshuffle" ? 1 : std::string(w) == "noconvert" ? 2
+                      : std::string(w) == "noz16" ? 3 : std::string(w) == "no16" ? 4 : 0;
     }();
     return which;
 }
@@ -3114,7 +3189,29 @@ void VulkanGsRenderer::RecordOneShuffle(const QueuedShuffle& q) {
     if (WhatIfPasses() == 1) return;
     GsShuffle s = q.s;
     const std::int32_t run = q.run, period = q.period;
-    if (s.src_kind != 0) return RecordShuffle16(s, run, period, q.swap);
+    if (s.src_kind != 0) {
+        if (WhatIfPasses() == 4) return;
+        return RecordShuffle16(s, run, period, q.swap);
+    }
+    if (WhatIfPasses() == 3) return;
+    // PS2HOST_GPU_LOG_Z16=<n> (P1 2026-12-11, shuffle-draw branch): the n-th Z16 shuffle and the 60 after it, one line
+    // each - which halves and bits a game's shuffles write (FRAME's mask), their rectangles, run/period and offsets.
+    {
+        static const long log_from = [] {
+            const char* e = std::getenv("PS2HOST_GPU_LOG_Z16");
+            return e ? std::atol(e) : -1L;
+        }();
+        static long seen = 0;
+        if (log_from >= 0 && seen >= log_from && seen < log_from + 60)
+            std::fprintf(stderr, "[ps2gpu] z16 #%ld: into %X/%u view %X/%02X x %d-%d y %d-%d run %d period %d du %d "
+                         "dv %d tex %X/%u/%02X z %X %ux%u write16 %04X ta %02X/%02X flags %s%s\n",
+                         seen, unsigned(s.fbp), unsigned(s.fbw), unsigned(s.view_fbp), unsigned(s.view_psm),
+                         int(s.x0), int(s.x1), int(s.y0), int(s.y1), int(run), int(period), int(s.du), int(s.dv),
+                         unsigned(s.tbp), unsigned(s.tbw), unsigned(s.tex_psm), unsigned(s.zbp),
+                         unsigned(s.zwidth), unsigned(s.zheight), unsigned(s.write16), unsigned(s.ta0),
+                         unsigned(s.ta1), s.aem ? "AEM " : "", s.fba ? "FBA" : "");
+        ++seen;
+    }
     auto target = targets_.find(Key{s.fbp, s.fbw, 0x00});
     auto depth = depths_.find(Key{s.zbp, s.zwidth, s.zheight});
     if (!shuffle_pipeline_ || target == targets_.end() || depth == depths_.end()) return;
@@ -3162,6 +3259,141 @@ void VulkanGsRenderer::RecordOneShuffle(const QueuedShuffle& q) {
         g_compute_px[0] += std::uint64_t(t.EdgeX(rx1) - t.EdgeX(rx0)) * (t.EdgeY(ry1) - t.EdgeY(ry0));
     });
 }
+
+/* PS2HOST_GPU_SHUFFLE_MOVE (P1 2026-12-11, item C): a 16-bit shuffle from a 32-bit image's view into a 32-bit target
+   that is a plain move - every target word it touches has the same half covered, filled from one half of the
+   source's word at the SAME pixel, and those words a whole rectangle. shuffle16.comp's address arithmetic (Word32,
+   Pixel16, Covered, Half16, Pixel32 and the source's bounds) run here once per shape over the pixels the dispatch
+   would visit; the answer kept (the shapes repeat each frame). God of War II's comb: 7 of its 15 shuffles a frame
+   (G into A and back over the whole picture), all moves (tools/m1/shuffle16_classify.py on a fight frame). */
+namespace shufflemove {
+inline std::uint32_t Bit(std::uint32_t v, std::uint32_t i) { return (v >> i) & 1u; }
+inline std::uint32_t Word32(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y) {
+    const std::uint32_t bx = (x >> 3) & 7u, by = (y >> 3) & 3u;
+    const std::uint32_t b = (bx & 1u) | ((bx & 2u) << 1) | ((bx & 4u) << 2) | ((by & 1u) << 1) | ((by & 2u) << 2);
+    const std::uint32_t block = bp + 32u * ((y / 32u) * std::max(bw, 1u) + x / 64u) + b;
+    const std::uint32_t column = (x & 1u) | ((x & 6u) << 1) | ((y & 1u) << 1) | ((y & 6u) << 3);
+    return (block * 64u + column) & ((1u << 20) - 1u);
+}
+inline void Pixel32(std::uint32_t word, std::uint32_t bp, std::uint32_t bw, std::uint32_t* px, std::uint32_t* py) {
+    const std::uint32_t rel = (word - bp * 64u) & ((1u << 20) - 1u);
+    const std::uint32_t page = rel / 2048u, inside = rel % 2048u;
+    const std::uint32_t b = inside / 64u, c = inside % 64u;
+    const std::uint32_t bx = Bit(b, 0) | (Bit(b, 2) << 1) | (Bit(b, 4) << 2);
+    const std::uint32_t by = Bit(b, 1) | (Bit(b, 3) << 1);
+    const std::uint32_t x = Bit(c, 0) | (Bit(c, 2) << 1) | (Bit(c, 3) << 2);
+    const std::uint32_t y = Bit(c, 1) | (Bit(c, 4) << 1) | (Bit(c, 5) << 2);
+    const std::uint32_t w = std::max(bw, 1u), row = page / w;
+    *px = (page - row * w) * 64u + bx * 8u + x;
+    *py = row * 32u + by * 8u + y;
+}
+constexpr std::uint32_t kCT16S = 0x0Au, kZ16 = 0x32u, kZ16S = 0x3Au;
+inline std::uint32_t Half16(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t x, std::uint32_t y) {
+    const std::uint32_t bx = (x >> 4) & 3u, by = (y >> 3) & 7u;
+    const bool s = psm == kCT16S || psm == kZ16S;
+    std::uint32_t b = ((bx & 1u) << 1) | (by & 1u);
+    b |= s ? ((bx & 2u) << 3) | ((by & 2u) << 2) | (by & 4u) : ((bx & 2u) << 2) | ((by & 2u) << 1) | ((by & 4u) << 2);
+    if (psm == kZ16 || psm == kZ16S) b ^= 24u;
+    const std::uint32_t block = bp + 32u * ((y / 64u) * std::max(bw, 1u) + x / 64u) + b;
+    const std::uint32_t column = ((x & 1u) << 1) | ((x & 6u) << 2) | ((x & 8u) >> 3) | ((y & 1u) << 2) | ((y & 6u) << 4);
+    return (block * 128u + column) & ((1u << 21) - 1u);
+}
+inline void Pixel16(std::uint32_t half_word, std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t* px,
+                    std::uint32_t* py) {
+    const std::uint32_t rel = (half_word - bp * 128u) & ((1u << 21) - 1u);
+    const std::uint32_t page = rel / 4096u, inside = rel % 4096u;
+    const std::uint32_t b = inside / 128u, c = inside % 128u;
+    std::uint32_t bx, by;
+    if (psm == kCT16S) {
+        by = Bit(b, 0) | (Bit(b, 3) << 1) | (Bit(b, 2) << 2);
+        bx = Bit(b, 1) | (Bit(b, 4) << 1);
+    } else {
+        by = Bit(b, 0) | (Bit(b, 2) << 1) | (Bit(b, 4) << 2);
+        bx = Bit(b, 1) | (Bit(b, 3) << 1);
+    }
+    const std::uint32_t x = Bit(c, 1) | (Bit(c, 3) << 1) | (Bit(c, 4) << 2) | (Bit(c, 0) << 3);
+    const std::uint32_t y = Bit(c, 2) | (Bit(c, 5) << 1) | (Bit(c, 6) << 2);
+    const std::uint32_t w = std::max(bw, 1u), row = page / w;
+    *px = (page - row * w) * 64u + bx * 16u + x;
+    *py = row * 64u + by * 8u + y;
+}
+struct Move {
+    bool ok = false;
+    std::uint32_t half = 0, source_half = 0;        // the target's half written, the source's read
+    std::uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;   // the words' rectangle, GS pixels (ends exclusive)
+    const char* why = "";                           // not a move: the first reason found, at (wx, wy)
+    std::uint32_t wx = 0, wy = 0;
+    // A depth source (src_kind 3): the texel's CT32-view pixel is the target pixel XOR (xor_x, xor_y) - God of War
+    // II's Z16-over-Z24 view: x ^ 32, y ^ 16, the Z formats' block XOR 24 - the same for all (0 for src_kind 1).
+    std::uint32_t xor_x = 0, xor_y = 0;
+};
+inline std::uint64_t g_misses = 0;                  // shapes worked out (cache misses)
+// The shape's answer over the target's GS pixels [rx0, rx1) x [ry0, ry1) - the dispatch's, as shuffle16.comp's main
+// (its 32-bit-target path, not a swap, not a 16-bit source or destination).
+inline Move Of(const ps2gpu::GsShuffle& s, std::int32_t run, std::int32_t period, std::uint32_t rx0, std::uint32_t ry0,
+               std::uint32_t rx1, std::uint32_t ry1) {
+    using Key = std::array<std::uint32_t, 25>;
+    static std::map<Key, Move> known;
+    const Key key{s.fbp, s.fbw, s.view_fbp, s.view_psm, std::uint32_t(s.x0), std::uint32_t(s.y0), std::uint32_t(s.x1),
+                  std::uint32_t(s.y1), std::uint32_t(s.du), std::uint32_t(s.dv), s.tbp, s.tbw, s.tex_psm, s.img_fbp,
+                  s.img_fbw, s.img_psm, s.img_width, s.img_height, std::uint32_t(run), std::uint32_t(period), rx0,
+                  ry0, rx1, ry1, s.src_kind};
+    if (auto it = known.find(key); it != known.end()) return it->second;
+    ++g_misses;
+    Move m;
+    bool fine = period > 0;
+    if (!fine) m.why = "period 0";
+    auto fail = [&](const char* why, std::uint32_t x, std::uint32_t y) {
+        if (fine) m.why = why, m.wx = x, m.wy = y;
+        fine = false;
+    };
+    int half = -1, source_half = -1;
+    std::uint32_t lx = ~0u, ly = ~0u, hx = 0, hy = 0;
+    std::uint64_t words = 0;
+    for (std::uint32_t y = ry0; fine && y < ry1; ++y)
+        for (std::uint32_t x = rx0; fine && x < rx1; ++x) {
+            const std::uint32_t word = Word32(s.fbp * 32u, s.fbw, x, y);
+            int covered_halves = 0;
+            for (std::uint32_t h = 0; h < 2u; ++h) {
+                std::uint32_t qx, qy;
+                Pixel16(word * 2u + h, s.view_fbp * 32u, s.fbw, s.view_psm, &qx, &qy);
+                const std::int32_t ix = std::int32_t(qx), iy = std::int32_t(qy);
+                if (!(ix >= s.x0 && ix < s.x1 && iy >= s.y0 && iy < s.y1)) continue;
+                if (std::int32_t(std::uint32_t(ix - s.x0) % std::uint32_t(period)) >= run) continue;
+                const std::int32_t tx = ix + s.du, ty = iy + s.dv;
+                if (tx < 0 || ty < 0) continue;
+                const std::uint32_t texel_half = Half16(s.tbp, s.tbw, s.tex_psm, std::uint32_t(tx), std::uint32_t(ty));
+                std::uint32_t sx, sy;
+                Pixel32(texel_half >> 1, s.img_fbp * 32u, s.img_fbw, &sx, &sy);
+                if (sx >= s.img_width || sy >= s.img_height) continue;
+                // A covered half: from the same pixel (a depth source: the same XOR of it throughout), one half
+                // into one half throughout.
+                if (half < 0) m.xor_x = sx ^ x, m.xor_y = sy ^ y;
+                if (s.src_kind != 3 ? sx != x || sy != y : (sx ^ x) != m.xor_x || (sy ^ y) != m.xor_y)
+                    fail("texel from another pixel", x, y);
+                if (half < 0) half = int(h), source_half = int(texel_half & 1u);
+                if (half != int(h) || source_half != int(texel_half & 1u)) fail("halves differ", x, y);
+                ++covered_halves;
+            }
+            if (covered_halves > 1) fail("both halves", x, y);
+            if (covered_halves == 1) {
+                lx = std::min(lx, x), ly = std::min(ly, y), hx = std::max(hx, x), hy = std::max(hy, y);
+                ++words;
+            }
+        }
+    if (fine && half < 0) m.why = "nothing covered";
+    else if (fine && words != std::uint64_t(hx - lx + 1) * (hy - ly + 1)) m.why = "not a whole rectangle";
+    if (fine && half >= 0 && words == std::uint64_t(hx - lx + 1) * (hy - ly + 1)) {
+        m.ok = true;
+        m.half = std::uint32_t(half), m.source_half = std::uint32_t(source_half);
+        m.x0 = lx, m.y0 = ly, m.x1 = hx + 1, m.y1 = hy + 1;
+    }
+    if (known.size() > 4096) known.clear();
+    known.emplace(key, m);
+    return m;
+}
+}  // namespace shufflemove
+std::uint64_t g_shuffle_moves = 0, g_shuffle_not_moves = 0, g_shuffle_not_tried[5] = {};
 
 /* A shuffle from a colour image's 16-bit view (src_kind 1, 2): shuffle16.comp on the destination - a 32-bit target
    (its view's 16-bit pixels) or a 16-bit image itself (dst16) - from the source image. */
@@ -3283,6 +3515,54 @@ void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std
                                  s.img_psm, t.scale.x, t.scale.y, ss.x, ss.y};
     Shuffle16Params table_params = params;
     table_params.flags = (params.flags & ~512u) | 256u;
+    // THE SHUFFLE MOVES (P1 2026-12-11, item C; reviewed by P): a plain move (shufflemove::Of) dispatched over its
+    // rectangle as shuffle16.comp's flags 2048 - no table pass, no arithmetic. On by default: pictures byte-identical
+    // (56 replays), God of War II's fight (fast, his settings) 67 % of the 16-bit shuffles moves, the shuffles' GPU time
+    // -24 to -27 % (~0.2 ms a picture), worst windows +2.4 to +3.5 pics/s, the mean unchanged (stage 2 the limit).
+    // PS2HOST_GPU_SHUFFLE_MOVE=0: each shuffle as before (to compare).
+    static const bool move_on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_SHUFFLE_MOVE");
+        return !(e && *e == '0');
+    }();
+    Shuffle16Params move_params = params;
+    bool move = false;
+    // Its lines (the counts, the first rejections) only with PS2HOST_GPU_LOG - not in a player's log.
+    static const bool move_log = std::getenv("PS2HOST_GPU_LOG") != nullptr;
+    // (src_kind 3, a depth source, the same: the CT32 view's word at the same GS pixel, which SourceWord converts.)
+    if (move_on && !swap && !tile && !whatif_copy && !s.dst16 && (s.src_kind == 1 || s.src_kind == 3) &&
+        ss == t.scale) {
+        const shufflemove::Move m = shufflemove::Of(s, run, period, rx0, ry0, rx1, ry1);
+        if (m.ok) {
+            move = true;
+            move_params.rx0 = m.x0, move_params.ry0 = m.y0;
+            move_params.cols = m.x1 - m.x0, move_params.rows = m.y1 - m.y0;
+            move_params.du = std::int32_t(m.half), move_params.dv = std::int32_t(m.source_half);
+            move_params.qx0 = std::int32_t(m.xor_x), move_params.qy0 = std::int32_t(m.xor_y);
+            move_params.flags = (params.flags & ~512u) | 2048u;
+        }
+        else if (move_log && g_shuffle_not_moves < 40)
+            std::fprintf(stderr, "[ps2gpu] SHUFFLE MOVE no: %s at %u,%u - into %X/%u view %X/%02X x %d-%d y %d-%d run %d "
+                         "period %d du %d dv %d from tex %X/%u/%02X img %X/%u/%02X %ux%u kind %u, visited %u-%u x %u-%u\n",
+                         m.why, m.wx, m.wy, s.fbp, s.fbw, s.view_fbp, s.view_psm, s.x0, s.x1, s.y0, s.y1, run, period,
+                         s.du, s.dv, s.tbp, s.tbw, s.tex_psm, s.img_fbp, s.img_fbw, s.img_psm, s.img_width,
+                         s.img_height, s.src_kind, rx0, rx1, ry0, ry1);
+        ++(move ? g_shuffle_moves : g_shuffle_not_moves);
+    } else if (move_on) {
+        // Not tried: why (counted).
+        ++g_shuffle_not_tried[swap ? 0 : s.dst16 ? 1 : (s.src_kind != 1 && s.src_kind != 3) ? 2 : !(ss == t.scale) ? 3 : 4];
+    }
+    if (move_on && move_log) {
+        static std::uint64_t seen = 0;
+        ++seen;
+        if (seen == 1 || seen == 100 || seen == 1000 || seen % 10000 == 0)
+            std::fprintf(stderr, "[ps2gpu] SHUFFLE MOVE: %llu 16-bit shuffles: %llu moves, %llu tried and not moves (%llu "
+                         "shapes worked out); not tried: swap %llu, 16-bit target %llu, 16-bit source %llu, scales "
+                         "differ %llu, other %llu\n", (unsigned long long)seen, (unsigned long long)g_shuffle_moves,
+                         (unsigned long long)g_shuffle_not_moves, (unsigned long long)shufflemove::g_misses,
+                         (unsigned long long)g_shuffle_not_tried[0], (unsigned long long)g_shuffle_not_tried[1],
+                         (unsigned long long)g_shuffle_not_tried[2], (unsigned long long)g_shuffle_not_tried[3],
+                         (unsigned long long)g_shuffle_not_tried[4]);
+    }
     g_.Record([&](VkCommandBuffer cmd) {
         drawn_ = DrawState{};
         // One after another on the same images (two sprites can write the two halves of a pixel; the next reads what
@@ -3325,6 +3605,18 @@ void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                                  1, &b, 0, nullptr, 0, nullptr);
         };
+        if (move) {
+            const std::uint32_t mx1 = move_params.rx0 + move_params.cols, my1 = move_params.ry0 + move_params.rows;
+            vkCmdPushConstants(cmd, layout16, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof move_params, &move_params);
+            ++g_dispatches;
+            vkCmdDispatch(cmd, (t.EdgeX(mx1) - t.EdgeX(move_params.rx0) + 7) / 8,
+                          (t.EdgeY(my1) - t.EdgeY(move_params.ry0) + 7) / 8, 1);
+            g_.Mark(cmd, kProfShuffle);
+            ++g_compute[1];
+            g_compute_px[1] += std::uint64_t(t.EdgeX(mx1) - t.EdgeX(move_params.rx0)) *
+                               (t.EdgeY(my1) - t.EdgeY(move_params.ry0));
+            return;
+        }
         if (use_table) {
             table_barrier();
             vkCmdPushConstants(cmd, layout16, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof table_params, &table_params);
@@ -3848,6 +4140,44 @@ void VulkanGsRenderer::KeepPipeline(std::uint32_t key, VkPipeline pipeline, doub
     if (known_keys_.insert(key).second) cache_dirty_ = true;
 }
 
+/* PS2HOST_PIPELINE_STATS=1 (g_pipeline_stats): a pipeline's statistics as its driver gives them, one line a stage -
+   "[gpu] pipeline stats KEY features F <stage>: name=value; ..." (the fragment stage's what the textured pipelines
+   are about). */
+static void LogPipelineStats(VkDevice device, VkPipeline pipeline, std::uint32_t key, std::uint32_t features) {
+    VkPipelineInfoKHR info{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+    info.pipeline = pipeline;
+    std::uint32_t count = 0;
+    if (vkGetPipelineExecutablePropertiesKHR(device, &info, &count, nullptr) != VK_SUCCESS || !count) return;
+    std::vector<VkPipelineExecutablePropertiesKHR> executables(count, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
+    if (vkGetPipelineExecutablePropertiesKHR(device, &info, &count, executables.data()) != VK_SUCCESS) return;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        VkPipelineExecutableInfoKHR which{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+        which.pipeline = pipeline;
+        which.executableIndex = i;
+        std::uint32_t n = 0;
+        if (vkGetPipelineExecutableStatisticsKHR(device, &which, &n, nullptr) != VK_SUCCESS) continue;
+        std::vector<VkPipelineExecutableStatisticKHR> values(n, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+        if (vkGetPipelineExecutableStatisticsKHR(device, &which, &n, values.data()) != VK_SUCCESS) continue;
+        std::string line;
+        for (const VkPipelineExecutableStatisticKHR& v : values) {
+            char text[160];
+            switch (v.format) {
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+                    std::snprintf(text, sizeof text, "%s=%u; ", v.name, unsigned(v.value.b32)); break;
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+                    std::snprintf(text, sizeof text, "%s=%lld; ", v.name, (long long)v.value.i64); break;
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+                    std::snprintf(text, sizeof text, "%s=%llu; ", v.name, (unsigned long long)v.value.u64); break;
+                default:
+                    std::snprintf(text, sizeof text, "%s=%g; ", v.name, v.value.f64); break;
+            }
+            line += text;
+        }
+        std::fprintf(stderr, "[gpu] pipeline stats %08X features %X %s: %s\n", unsigned(key), unsigned(features),
+                     executables[i].name, line.c_str());
+    }
+}
+
 /* A pipeline for a key: blending and the write mask (PipelineKey), the
    shader's features (Features) as its specialisation. Any thread. */
 VkPipeline VulkanGsRenderer::MakePipeline(std::uint32_t key) {
@@ -3931,9 +4261,12 @@ VkPipeline VulkanGsRenderer::MakePipeline(std::uint32_t key) {
     pci.pDepthStencilState = &depth;
     pci.pDynamicState = &dynamic;
     pci.layout = layout_;
+    const bool stats = g_pipeline_stats.load(std::memory_order_relaxed);
+    if (stats) pci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     VkPipeline pipeline = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(g_.device, cache_, 1, &pci, nullptr, &pipeline) != VK_SUCCESS)
         return VK_NULL_HANDLE;
+    if (stats) LogPipelineStats(g_.device, pipeline, key, features);
     return pipeline;
 }
 
@@ -4230,6 +4563,14 @@ Texture* VulkanGsRenderer::TextureImage(std::uint64_t key, std::uint32_t width, 
 }
 
 void VulkanGsRenderer::TextureFromMemory(std::uint64_t key, const GsTextureDecode& d) {
+    // PS2HOST_GPU_WHATIF_NO_REDECODE=1 (diagnosis only - WRONG pictures): a texture that has an image already is
+    // not decoded again - no flush, pass end, barriers or dispatch for it: what the re-decodes mid-frame cost at most
+    // (God of War II's lightning: ~180 a frame, 166 of its 279 passes ended by them, P 2026-12-10).
+    static const bool what_if_no_redecode = std::getenv("PS2HOST_GPU_WHATIF_NO_REDECODE") != nullptr;
+    if (what_if_no_redecode) {
+        const auto found = textures_.find(key);
+        if (found != textures_.end() && found->second.image.image) return;
+    }
     Flush();                        // what is pending may sample the old contents
     // Mipmap levels below level 0, each at the left edge (gs.frag's Texel).
     const std::uint32_t levels = std::min(7u, std::max(1u, d.levels));
@@ -4446,6 +4787,14 @@ void VulkanGsRenderer::ClutVersion(std::uint64_t version, const std::uint32_t* e
 /* The current CLUT (ClutVersion) in the ring's part for the recording under way, placed there if it is
    not yet: its first entry. Called while recording (the recording's id is the one its draws go into). */
 std::uint32_t VulkanGsRenderer::ClutRingEntry() {
+    // Diagnosis (P 2026-12-11, God of War II's dark hand at 5 slots with prompt icons, right with baked CLUTs):
+    // PS2HOST_GPU_CLUT_RING_WAIT=1 - all the GPU's work waited for before a part is filled again (no part
+    // written while any draw may read it); PS2HOST_GPU_CLUT_RING_FRESH=1 - every primitive's CLUT placed anew
+    // (no lookup of one placed before).
+    static const bool ring_wait = std::getenv("PS2HOST_GPU_CLUT_RING_WAIT") != nullptr;
+    static const bool ring_fresh = std::getenv("PS2HOST_GPU_CLUT_RING_FRESH") != nullptr;
+    if (ring_wait && g_.filling_id() != clut_ring_recording_) g_.Submit("CLUT ring wait (diagnosis)");
+    if (ring_fresh) clut_last_generation_ = 0;
     if (g_.filling_id() != clut_ring_recording_) {
         clut_ring_recording_ = g_.filling_id();
         clut_ring_used_ = 0;
@@ -4457,7 +4806,7 @@ std::uint32_t VulkanGsRenderer::ClutRingEntry() {
     if (clut_last_generation_ == clut_ring_generation_ && clut_last_version_ == clut_version_) return clut_last_entry_;
     const std::uint32_t part = std::uint32_t(g_.slot()) * kClutRingVersions * 256;
     std::uint32_t slot = std::uint32_t((clut_version_ * 0x9E3779B97F4A7C15ull) >> 40) & (kClutPlacedSlots - 1);
-    while (clut_ring_placed_[slot].generation == clut_ring_generation_) {
+    while (!ring_fresh && clut_ring_placed_[slot].generation == clut_ring_generation_) {
         if (clut_ring_placed_[slot].version == clut_version_) {
             clut_last_version_ = clut_version_;
             clut_last_entry_ = clut_ring_placed_[slot].entry;
@@ -4646,7 +4995,7 @@ void VulkanGsRenderer::UploadDepth(std::uint32_t zbp, std::uint32_t width, std::
     });
 }
 
-void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v, std::size_t count) {
+void VulkanGsRenderer::DrawTop(const GsDrawState& state, const GsVertex* v, std::size_t count, bool same_input) {
     // An alpha test the vertices decide (no texel alpha: untextured, or TCC 0 - the alpha is the vertex's, the
     // pixels' between theirs): all pass - no test (one pass, no two-pass batch break); all fail with AFAIL
     // FB_ONLY - the colour without the test, depth not written. The same pixels (ZOE's boss fight, 2026-11-22:
@@ -4656,9 +5005,8 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
     // texels' and the vertices' by TFX - MODULATE At * Af / 128, DECAL and HIGHLIGHT2 At, HIGHLIGHT At + Af -
     // widened by one each way (the shader's rounding).
     const bool texel_alpha = state.textured && state.tcc;
-    static const bool no_texel_fold = std::getenv("PS2HOST_GPU_NO_TEXEL_ALPHA_FOLD") != nullptr;
     if (state.alpha_test && state.atst != 1 && count >= 3 &&
-        (!texel_alpha || (!no_texel_fold && state.tex_alpha_lo <= state.tex_alpha_hi))) {
+        (!texel_alpha || (!env_.no_texel_fold && state.tex_alpha_lo <= state.tex_alpha_hi))) {
         int amin = 255, amax = 0;
         for (std::size_t i = 0; i < count; ++i) amin = std::min<int>(amin, v[i].a), amax = std::max<int>(amax, v[i].a);
         if (texel_alpha) {
@@ -4689,19 +5037,109 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
                 default: all_pass = true; all_fail = false; break;                         // ALWAYS
             }
         }
-        static const bool off = std::getenv("PS2HOST_GPU_NO_ATEST_FOLD") != nullptr;
-        if (!off && (all_pass || (all_fail && state.afail == 1))) {
-            GsDrawState folded = state;
-            folded.alpha_test = false;
-            folded.atst = 1;
-            folded.aref = 0;
-            folded.afail = 0;
-            if (!all_pass) folded.depth_write = false;
-            DrawTriangles(folded, v, count);
+        if (!env_.no_atest_fold && (all_pass || (all_fail && state.afail == 1))) {
+            if (env_.count) ++g_prim_paths[0];         // (each counted again by the way its folded state takes)
+            // The folded state kept (folded_): the last call's, of the same state and fold, as it is - no copy, and
+            // DrawCore told its bytes are its last state's.
+            const int fold = all_pass ? 1 : 2;
+            const bool reuse = same_input && last_fold_ == fold;
+            if (!reuse) [&]() GS_OUT_OF_LINE {          // (out of line: the copy not in this frame)
+                folded_ = state;
+                folded_.alpha_test = false;
+                folded_.atst = 1;
+                folded_.aref = 0;
+                folded_.afail = 0;
+                if (!all_pass) folded_.depth_write = false;
+            }();
+            last_fold_ = fold;
+            DrawCore(folded_, v, count, reuse);
             return;
         }
     }
-    RecordShuffle();
+    const bool core_same = same_input && last_fold_ == 0;
+    last_fold_ = 0;
+    DrawCore(state, v, count, core_same);
+}
+
+#if defined(__SSE2__) || defined(_M_X64)
+/* DrawCore's snap test (below) four triangles at a time, one a lane, and without a division (P 2026-12-11: the
+   test a triangle at a time, its six divisions, 18 % of God of War II's renderer thread in the fight, P1's
+   --sample-render with TEXTURE FILTERING fast - the renderer thread and the GPU the chain there). Whether any of
+   the `tris` triangles from `v` (a list, three vertices each) may need the snap: q of no one sign, or each of its
+   four texel steps' ranges within 1/8 of a copy's. The same bound as the test a triangle at a time, the
+   divisions by det and q^2 (both of a known sign) multiplied to the other side instead: the same answer but at a
+   bound's last bit - 1/8 against the shader's 1/64 (PS2HOST_GPU_SNAP_CHECK=1 runs both and says where they
+   differ). A last group of fewer than four repeats its last triangle.
+   Run over a whole batch's vertices when it is flushed (FlushOne, snap_runs_), not a draw at a time: God of War II
+   draws a triangle a draw - four lanes of one triangle cost more than the test a triangle at a time (P1's bench
+   and sample on 4b9a148: no gain, SnapAnyFour 19 %). A vertex: GsVertex or PackedVertex, x, y and s, t, q at
+   the start of two quads of its own. */
+static_assert(sizeof(GsVertex) == 32 && offsetof(GsVertex, s) == 16, "SnapAnyFour loads a vertex as two quads");
+static_assert(offsetof(PackedVertex, s) + 16 <= sizeof(PackedVertex), "SnapAnyFour loads a vertex as two quads");
+template <class V>
+GS_OUT_OF_LINE static bool SnapAnyFour(const V* v, std::size_t tris, float tw, float th) {
+    const __m128 sign = _mm_set1_ps(-0.0f), tiny = _mm_set1_ps(1e-6f), zero = _mm_setzero_ps();
+    const __m128 vtw = _mm_set1_ps(tw), vth = _mm_set1_ps(th);
+    const __m128 e = _mm_set1_ps(0.125f), one = _mm_set1_ps(1.0f);
+    const __m128 one_lo = _mm_sub_ps(one, e), one_hi = _mm_add_ps(one, e), zero_lo = _mm_sub_ps(zero, e);
+    for (std::size_t t = 0; t < tris; t += 4) {
+        const V* tri[4];
+        for (std::size_t i = 0; i < 4; ++i) tri[i] = v + 3 * std::min(t + i, tris - 1);
+        __m128 X[3], Y[3], S[3], T[3], Q[3];
+        for (int c = 0; c < 3; ++c) {
+            __m128 a0 = _mm_loadu_ps(&tri[0][c].x), a1 = _mm_loadu_ps(&tri[1][c].x);
+            __m128 a2 = _mm_loadu_ps(&tri[2][c].x), a3 = _mm_loadu_ps(&tri[3][c].x);
+            _MM_TRANSPOSE4_PS(a0, a1, a2, a3);
+            X[c] = a0, Y[c] = a1;
+            __m128 b0 = _mm_loadu_ps(&tri[0][c].s), b1 = _mm_loadu_ps(&tri[1][c].s);
+            __m128 b2 = _mm_loadu_ps(&tri[2][c].s), b3 = _mm_loadu_ps(&tri[3][c].s);
+            _MM_TRANSPOSE4_PS(b0, b1, b2, b3);
+            S[c] = b0, T[c] = b1, Q[c] = b2;
+        }
+        const __m128 ax = _mm_sub_ps(X[1], X[0]), ay = _mm_sub_ps(Y[1], Y[0]);
+        const __m128 bx = _mm_sub_ps(X[2], X[0]), by = _mm_sub_ps(Y[2], Y[0]);
+        const __m128 det = _mm_sub_ps(_mm_mul_ps(ax, by), _mm_mul_ps(bx, ay));
+        const __m128 det_sign = _mm_and_ps(det, sign), det_abs = _mm_andnot_ps(sign, det);
+        const __m128 valid = _mm_cmpnlt_ps(det_abs, tiny);     // (|det| < 1e-6: no area, no pixels)
+        // The gradients times det: (a * by - b * ay, ax * b - bx * a) of s, t and q.
+        auto grad = [&](const __m128* f, __m128& gx, __m128& gy) {
+            const __m128 a = _mm_sub_ps(f[1], f[0]), b = _mm_sub_ps(f[2], f[0]);
+            gx = _mm_sub_ps(_mm_mul_ps(a, by), _mm_mul_ps(b, ay));
+            gy = _mm_sub_ps(_mm_mul_ps(ax, b), _mm_mul_ps(bx, a));
+        };
+        __m128 sx, sy, tx, ty, qx, qy;
+        grad(S, sx, sy);
+        grad(T, tx, ty);
+        grad(Q, qx, qy);
+        const __m128 qlo = _mm_min_ps(_mm_min_ps(Q[0], Q[1]), Q[2]), qhi = _mm_max_ps(_mm_max_ps(Q[0], Q[1]), Q[2]);
+        const __m128 q_bad = _mm_andnot_ps(_mm_or_ps(_mm_cmpgt_ps(qlo, zero), _mm_cmplt_ps(qhi, zero)),
+                                           _mm_castsi128_ps(_mm_set1_epi32(-1)));
+        const __m128 alo = _mm_andnot_ps(sign, qlo), ahi = _mm_andnot_ps(sign, qhi);
+        const __m128 aq_lo = _mm_min_ps(alo, ahi), aq_hi = _mm_max_ps(alo, ahi);
+        // q^2's ends times |det|: the step (fd q - f qd) / (det q^2) * scale within [lo, hi] somewhere over the
+        // triangle as (fd q - f qd) * scale * sign(det) reaches lo |det| q^2 / hi |det| q^2 at some end of q^2.
+        const __m128 d_lo = _mm_mul_ps(det_abs, _mm_mul_ps(aq_lo, aq_lo)), d_hi = _mm_mul_ps(det_abs, _mm_mul_ps(aq_hi, aq_hi));
+        auto steps_near = [&](const __m128* f, __m128 fd, __m128 qd, __m128 scale, __m128 lo, __m128 hi) {
+            __m128 n[3];
+            for (int k = 0; k < 3; ++k)
+                n[k] = _mm_xor_ps(_mm_mul_ps(_mm_sub_ps(_mm_mul_ps(fd, Q[k]), _mm_mul_ps(f[k], qd)), scale), det_sign);
+            const __m128 nlo = _mm_min_ps(_mm_min_ps(n[0], n[1]), n[2]), nhi = _mm_max_ps(_mm_max_ps(n[0], n[1]), n[2]);
+            const __m128 up = _mm_or_ps(_mm_cmpge_ps(nhi, _mm_mul_ps(lo, d_lo)), _mm_cmpge_ps(nhi, _mm_mul_ps(lo, d_hi)));
+            const __m128 down = _mm_or_ps(_mm_cmple_ps(nlo, _mm_mul_ps(hi, d_lo)), _mm_cmple_ps(nlo, _mm_mul_ps(hi, d_hi)));
+            return _mm_and_ps(up, down);
+        };
+        __m128 copy = steps_near(S, sx, qx, vtw, one_lo, one_hi);
+        copy = _mm_and_ps(copy, steps_near(S, sy, qy, vtw, zero_lo, e));
+        copy = _mm_and_ps(copy, steps_near(T, tx, qx, vth, zero_lo, e));
+        copy = _mm_and_ps(copy, steps_near(T, ty, qy, vth, one_lo, one_hi));
+        if (_mm_movemask_ps(_mm_and_ps(valid, _mm_or_ps(q_bad, copy)))) return true;
+    }
+    return false;
+}
+#endif
+
+void VulkanGsRenderer::DrawCore(const GsDrawState& state, const GsVertex* v, std::size_t count, bool same_input) {
+    if (shuffle_pending_ || !shuffle_queue_.empty()) RecordShuffle();     // (the call itself 1-3 % a primitive)
     // What it covers, and the open batch it goes to (ChooseBatch: the one being filled after it).
     float box[4] = {1e30f, 1e30f, -1e30f, -1e30f};
     for (std::size_t i = 0; i < count; ++i) {
@@ -4711,15 +5149,20 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
     // Whether the state's bytes are the batch's: compared once a primitive here - ChooseBatch, the check below and
     // the store at the end each compared the whole state, ~16 % of God of War II's renderer thread (P1's
     // --sample-render, 2026-12-02). state_ stays as it is from here to the store (Flush swaps each batch back).
+    // (DrawTrianglesSame: the state's bytes the last DrawCore's, and state_'s too unless a batch was swapped in since
+    //  - SwapBatch clears state_is_last_core_: then the same, without the compare.)
+    const bool known_same = same_input && state_is_last_core_;
     bool same;
-    if (open_batches_ > 1 && count >= 3) ChooseBatch(state, box, same);
-    else same = SameStateBytes(state, state_);
+    if (open_batches_ > 1 && count >= 3) ChooseBatch(state, box, same, known_same);
+    else same = known_same || SameStateBytes(state, state_);
     if (!same && !SameBatch(state, state_, true)) {
         if (!pending_.empty()) {
             const BatchBreak why = BreakWhy(state, state_);
             ++g_batch_breaks[why];
             static const bool count_breaks = std::getenv("PS2HOST_GPU_COUNT") != nullptr;
-            if (count_breaks) {
+            // (PS2HOST_GPU_COUNT's statistics out of line - a state's copy and their locals in DrawTriangles' own
+            // frame made every primitive's prologue and epilogue dearer: ~6 % of God of War II's renderer thread.)
+            if (count_breaks) [&]() GS_OUT_OF_LINE {
                 static std::uint32_t fbp_before = ~0u;
                 static std::uint64_t tex_before = ~0ull;
                 if (why == kBreakTarget) {
@@ -4754,15 +5197,24 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
                 }
                 if (state.fbp != state_.fbp) fbp_before = state_.fbp;
                 if (state.texture != state_.texture) tex_before = state_.texture;
-            }
+            }();
         }
         FlushOne();     // (ChooseBatch parked the others; with one batch open, the same as Flush)
     }
     // A primitive sampling the target it draws into, where the batch has
     // drawn already: the batch so far first (the next takes a new copy).
-    const bool feedback = state.textured && state.texture_target && state.tex_fbp == state.fbp &&
-                          state.tex_fbw == state.fbw && count >= 3;
-    const bool shader_blend = ShaderBlend(state) && count >= 3;
+    // (Of the state alone - the last DrawCore's answers where its state's bytes are these; not under DATE, where
+    //  ShaderBlend asks SOFT DATE's setting too.)
+    if (!same_input || state.date) {
+        last_feedback_ = state.textured && state.texture_target && state.tex_fbp == state.fbp &&
+                         state.tex_fbw == state.fbw;
+        last_shader_blend_ = ShaderBlend(state);
+        last_two_pass_ = state.alpha_test && state.atst != 1 &&
+                         (((state.afail == 1 || state.afail == 2) && state.depth && state.depth_write) ||
+                          (state.afail == 3 && !RgbOnlyOnePass(state, g_.dual_source, g_.logic_op)));
+    }
+    const bool feedback = last_feedback_ && count >= 3;
+    const bool shader_blend = last_shader_blend_ && count >= 3;
     // An alpha test whose failing pixels still write (AFAIL FB_ONLY or
     // ZB_ONLY with depth written, RGB_ONLY) is drawn in two passes over the
     // batch - the passing pixels of all its primitives, then the failing
@@ -4771,10 +5223,8 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
     // (Burnout 3's crash titles: the black outline drawn four times, the
     // letters' fill over them - the outline's soft edges came out on top, as
     // dark streaks through the letters).
-    const bool depth_written = state.depth && state.depth_write;
-    const bool two_pass = state.alpha_test && state.atst != 1 && count >= 3 &&
-                          (((state.afail == 1 || state.afail == 2) && depth_written) ||
-                           (state.afail == 3 && !RgbOnlyOnePass(state, g_.dual_source, g_.logic_op)));
+    // (last_two_pass_, above: AFAIL FB_ONLY / ZB_ONLY with depth written, or RGB_ONLY not in one pass.)
+    const bool two_pass = last_two_pass_ && count >= 3;
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     if (feedback || shader_blend || two_pass) {
         float fx0 = 1e30f, fy0 = 1e30f, fx1 = -1e30f, fy1 = -1e30f;
@@ -4803,10 +5253,16 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
         const int tu1 = int(std::ceil(u1 + b)) - 1, tv1 = int(std::ceil(v1 + b)) - 1;
         const auto overlaps = [&](int l, int t, int r, int bottom) {
             return drawn_any_ && r >= drawn_x0_ && l <= drawn_x1_ && bottom >= drawn_y0_ && t <= drawn_y1_;
-        };        const bool reads_drawn = feedback && overlaps(tu0, tv0, tu1, tv1);
+        };
+        // FEEDBACK FAST (SetFeedbackFast, as PCSX2 draws them: one draw, one copy of its target as it began): a
+        // primitive reading its own target where the batch drew already does not end the batch - it reads the target
+        // as the batch began (God of War II's lightning: heat-haze fans reading their picture a few pixels off,
+        // ~2800 in a row of one state, each a batch, copy and pass end: GPU 60 ms a picture at 1080p, ~25 without).
+        const bool feedback_fast = g_feedback_fast.load(std::memory_order_relaxed);
+        const bool reads_drawn = feedback && !feedback_fast && overlaps(tu0, tv0, tu1, tv1);
         // A two-pass primitive over the batch's: by the triangles themselves, the box only as the quick reject
         // (PS2HOST_GPU_TWO_PASS_BOX=1: the box alone, as before 2026-11-13).
-        static const bool box_only = std::getenv("PS2HOST_GPU_TWO_PASS_BOX") != nullptr;
+        const bool box_only = env_.two_pass_box;
         // ALPHA TEST FAST (SetAlphaTestFast, PCSX2's default; the maintainer's "A now" 2026-12-03): no two-pass
         // batch break at all - pictures may differ where a batch's primitives overlap (God of War II's fight
         // ~1,450 breaks a frame, AFAIL RGB_ONLY under ZTST GEQUAL, mostly single triangles).
@@ -4820,7 +5276,7 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
                 if (!reads_drawn && !shader_blend) {
                     ++g_two_pass_breaks[state.afail & 3u][state.depth ? (state.ztst & 3u) : 0u];
                     static const bool count_kinds = std::getenv("PS2HOST_GPU_COUNT") != nullptr;
-                    if (count_kinds) {
+                    if (count_kinds) [&]() GS_OUT_OF_LINE {        // (out of line: DrawTriangles' frame)
                         int amin = 255, amax = 0;
                         std::uint32_t zmin = ~0u, zmax = 0;
                         for (std::size_t i = 0; i < count; ++i) {
@@ -4837,7 +5293,7 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
                                       int(state.blend), zmin == zmax ? "zconst" : "zvar",
                                       state.sprite_prim ? "sprite" : "tri", count / 3);
                         ++g_two_pass_kinds[k];
-                    }
+                    }();
                 }
             }
             Flush();
@@ -4866,6 +5322,7 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
     // Copied only where it differs: most primitives bring the batch's state as it is, and the copy (216 bytes,
     // out of line) was 2.6 % of God of War II's renderer thread at 120 Hz (P1's --sample-render, 2026-11-27).
     if (!same) state_ = state;
+    state_is_last_core_ = true;         // (till a batch is swapped in: SwapBatch)
     if (feedback || shader_blend || two_pass) {
         if (!drawn_any_) {
             drawn_x0_ = x0;
@@ -4879,7 +5336,11 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
             drawn_y1_ = std::max(drawn_y1_, y1);
         }
         drawn_any_ = true;
-        if (two_pass)
+        // (Under ALPHA TEST FAST no overlap test reads them - not pushed, the set marked partial: 1.8 % of God of
+        // War II's renderer thread, P1's --sample-render on b08057c. PS2HOST_GPU_TRIS_ALWAYS=1: pushed, as before.)
+        if (two_pass && g_alpha_test_fast.load(std::memory_order_relaxed) && !env_.tris_always)
+            batch_tris_.partial = true;
+        else if (two_pass)
             for (std::size_t i = 0; i + 2 < count; i += 3) batch_tris_.push(MakeTri(v + i));
     }
     // gs.frag's snap (kSnap) where it can change a pixel: a sprite's range clamp, or a copy - a primitive whose
@@ -4888,15 +5349,23 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
     // textured triangle on a target drawn larger ran the snap's derivatives per pixel, ~1.0 ms a picture of God of
     // War II at 5x (P1's nosnap, 12-04: 212-299 pixels a frame changed without it - the copies). PS2HOST_GPU_SNAP_ALL=1:
     // every textured draw, as before.
+    // Tested over the batch when it is flushed (snap_runs_, SnapAnyFour); PS2HOST_GPU_SNAP_ONE=1 here, a triangle at a
+    // time, as before; PS2HOST_GPU_SNAP_CHECK=1 here, both, where they differ said.
+    bool snap_later = false;
     if (state.textured && !batch_snap_ && scale_.Upscaled()) {
-        static const bool snap_all = [] {
-            const char* e = std::getenv("PS2HOST_GPU_SNAP_ALL");
-            return e && *e == '1';
-        }();
-        if (snap_all || state.sprite || !state.tw || !state.th || count < 3) {
+        if (env_.snap_all || state.sprite || !state.tw || !state.th || count < 3) {
             batch_snap_ = true;
-        } else {
+#if defined(__SSE2__) || defined(_M_X64)
+        } else if (!env_.snap_one && !env_.snap_scalar && !env_.snap_check) {
+            snap_later = true;
+#endif
+        } else [&]() GS_OUT_OF_LINE {
+            // (Out of line: its SSE registers - callee-saved on Windows x64 - not saved and restored by every
+            // primitive's prologue and epilogue, ~7 % of God of War II's renderer thread, P's replay sample on f109.)
             const float tw = float(state.tw), th = float(state.th);
+#if defined(__SSE2__) || defined(_M_X64)
+            const int four = env_.snap_check ? int(SnapAnyFour(v, count / 3, tw, th)) : -1;
+#endif
             for (std::size_t i = 0; i + 2 < count && !batch_snap_; i += 3) {
                 const GsVertex* p = v + i;
                 const float ax = p[1].x - p[0].x, ay = p[1].y - p[0].y, bx = p[2].x - p[0].x, by = p[2].y - p[0].y;
@@ -4908,11 +5377,7 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
                 // operations in the same order a lane (no contraction: -ffp-contract=off), std::min(x, y) as
                 // _mm_min_ps(y, x), std::max(x, y) as _mm_max_ps(y, x): the same picks, NaN and zeros alike.
                 // PS2HOST_GPU_SNAP_SCALAR=1: the scalar loop below, as before.
-                static const bool snap_scalar = [] {
-                    const char* e = std::getenv("PS2HOST_GPU_SNAP_SCALAR");
-                    return e && *e == '1';
-                }();
-                if (!snap_scalar) {
+                if (!env_.snap_scalar) {
                     const __m128 vdet = _mm_set1_ps(det);
                     // Lanes s, t, q (, 0): (a * by - b * ay) / det and (ax * b - bx * a) / det.
                     const __m128 va = _mm_setr_ps(p[1].s - p[0].s, p[1].t - p[0].t, p[1].q - p[0].q, 0.0f);
@@ -4994,7 +5459,19 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
                     range_ok(p[0].t, p[1].t, p[2].t, ty, qy, th, 1.0f))
                     batch_snap_ = true;
             }
-        }
+#if defined(__SSE2__) || defined(_M_X64)
+            if (four >= 0) {
+                static std::uint64_t draws = 0, differ = 0;
+                ++draws;
+                if (bool(four) != batch_snap_ && differ++ < 20)
+                    std::fprintf(stderr, "[ps2gpu] snap check: four at a time %d, one at a time %d (%zu triangles)\n",
+                                 four, int(batch_snap_), count / 3);
+                if ((draws & 0xFFFFF) == 0)
+                    std::fprintf(stderr, "[ps2gpu] snap check: %llu draws, %llu differ\n", (unsigned long long)draws,
+                                 (unsigned long long)differ);
+            }
+#endif
+        }();
     }
     // A sprite's S and T at its first and last pixels (the GS samples a
     // pixel at its whole coordinates: x from ceil(x0) to ceil(x1) - 1): no
@@ -5005,7 +5482,7 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
     // pixels there, half a pixel on, and meet as one: no seam either.
     // (Not kept: a range no coordinate reaches.)
     float range[4] = {-1e9f, -1e9f, 1e9f, 1e9f};
-    if (state.sprite && count >= 3) {
+    if (state.sprite && count >= 3) [&]() GS_OUT_OF_LINE {     // (out of line: DrawTriangles' frame, as the snap's)
         SpriteSpan sp{};
         sp.x0 = sp.x1 = v[0].x;
         sp.y0 = sp.y1 = v[0].y;
@@ -5061,11 +5538,11 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
             sp.vertex = first_vertex;
             sprites_.push_back(sp);
         }
-    }
+    }();
     const bool flat = scale_.Upscaled() && state.textured && !state.sprite && !state.texture_target && count == 3 &&
                       v[0].z == v[1].z && v[1].z == v[2].z && v[0].q == v[1].q && v[1].q == v[2].q;
     if (!flat) last_flat_valid_ = false;
-    if (flat) {
+    if (flat) [&]() GS_OUT_OF_LINE {    // (out of line: DrawTriangles' frame, as the snap's)
         auto same = [](const GsVertex& a, const GsVertex& b) {
             return a.x == b.x && a.y == b.y && a.s == b.s && a.t == b.t;
         };
@@ -5103,11 +5580,11 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
             last_flat_.vertex = pending_.size();
             last_flat_valid_ = true;
         }
-    }
+    }();
     // The primitive's CLUT in the ring, placed for this recording now (Flush checks the batch is recorded in it).
     std::uint32_t clut = 0;
     if (state.textured && state.palette && clut_ring_mapped_) {
-        clut = ClutRingEntry() | (state.csa & 31u) << 22 | (state.palette_eight ? 1u : 0u) << 27;
+        clut = ClutWord(ClutRingEntry(), state.csa, state.palette_eight);
         pending_clut_recording_ = g_.filling_id();
     }
     for (int i = 0; i < 2; ++i) box_[i] = std::min(box_[i], box[i]), box_[i + 2] = std::max(box_[i + 2], box[i + 2]);
@@ -5132,6 +5609,21 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
             out->fog_clut = (std::uint32_t(p.fog) & 0xFFu) | clut;     // (clut's low byte 0: PackedVertex)
             for (int n = 0; n < 4; ++n) out_range[n] = range[n];
         }
+    }
+    // The snap test of these triangles, when the batch is flushed (a run after the last of the same texture size
+    // grows it).
+    if (snap_later && !batch_snap_ && count >= 3) {
+        const std::uint32_t first = std::uint32_t(first_out), end = std::uint32_t(first_out + count / 3 * 3);
+        const float tw = float(state.tw), th = float(state.th);
+        if (!snap_runs_.empty() && snap_runs_.back().end == first && snap_runs_.back().tw == tw &&
+            snap_runs_.back().th == th)
+            snap_runs_.back().end = end;
+        else
+            snap_runs_.push_back({first, end, tw, th});
+    }
+    if (env_.count) {
+        ++g_prim_paths[feedback || shader_blend || two_pass ? 1 : state.sprite ? 2 : flat ? 3 : 4];
+        if (same) ++g_prim_paths[5];
     }
 }
 
@@ -5193,9 +5685,11 @@ void VulkanGsRenderer::FlatQuadRange(FlatQuad& q, const GsDrawState& state) {
 
 void VulkanGsRenderer::SwapBatch(OpenBatch& b) {
     std::swap(state_, b.state);
+    state_is_last_core_ = false;        // (DrawCore's known_same)
     std::swap(pending_, b.pending);
     std::swap(drawn_any_, b.drawn_any);
     std::swap(batch_snap_, b.snap);
+    std::swap(snap_runs_, b.snap_runs);
     std::swap(drawn_x0_, b.drawn_x0), std::swap(drawn_y0_, b.drawn_y0);
     std::swap(drawn_x1_, b.drawn_x1), std::swap(drawn_y1_, b.drawn_y1);
     std::swap(batch_tris_, b.tris);
@@ -5228,10 +5722,10 @@ void VulkanGsRenderer::Flush() {
 /* Where a primitive of `state` covering `box` goes (DrawTriangles, before its own checks): the newest open batch of its
    state that no batch opened after it covers, made the one being filled - or a new batch, the newest; past
    open_batches_, the oldest recorded. */
-void VulkanGsRenderer::ChooseBatch(const GsDrawState& state, const float* box, bool& same) {
+void VulkanGsRenderer::ChooseBatch(const GsDrawState& state, const float* box, bool& same, bool known_same) {
     // `same`: whether the state's bytes are those of the batch being filled when it returns - compared once, again
     // only where another batch becomes the one being filled (SwapBatch).
-    same = SameStateBytes(state, state_);
+    same = known_same || SameStateBytes(state, state_);
     auto unsafe = [&](const GsDrawState& st) { return ShaderBlend(st) || (st.textured && st.texture_target) || st.date; };
     if (unsafe(state) || (!pending_.empty() && unsafe(state_))) {
         if (!parked_.empty()) Flush();          // one batch for it, as before - the others recorded first
@@ -5291,6 +5785,7 @@ void VulkanGsRenderer::ChooseBatch(const GsDrawState& state, const float* box, b
 
 void VulkanGsRenderer::FlushOne() {
     RecordShuffle();
+    const float cover[4] = {box_[0], box_[1], box_[2], box_[3]};      // (PS2HOST_GPU_FEEDBACK_LOG)
     for (int i = 0; i < 2; ++i) box_[i] = 1e30f, box_[i + 2] = -1e30f;
     if (pending_clut_recording_ != ~0ull) {
         // The batch's CLUTs were placed in the ring part of the recording they were drawn in: recorded in another,
@@ -5303,7 +5798,14 @@ void VulkanGsRenderer::FlushOne() {
     }
     const bool drawn_any = drawn_any_;  // (SOFT DATE's copy, below)
     drawn_any_ = false;
-    const bool snap = batch_snap_;      // (the params' kSnap, below)
+    bool snap = batch_snap_;            // (the params' kSnap, below)
+#if defined(__SSE2__) || defined(_M_X64)
+    for (std::size_t i = 0; i < snap_runs_.size() && !snap; ++i) {
+        const SnapRun& r = snap_runs_[i];
+        snap = SnapAnyFour(pending_.data() + r.first, (r.end - r.first) / 3, r.tw, r.th);
+    }
+#endif
+    snap_runs_.clear();
     batch_snap_ = false;
     batch_tris_.clear();
     sprites_.clear();
@@ -5463,6 +5965,36 @@ void VulkanGsRenderer::FlushOne() {
     const bool skip_copy = copy_first && whatif_no_feedback &&
                            feedback_->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (skip_copy) copy_first = false;
+    // PS2HOST_GPU_WHATIF_FEEDBACK=1 (diagnosis only - WRONG pictures): a draw reading its own target (as its
+    // texture) without the copy but with the pass ended and one full barrier - what reading the target in place
+    // (a feedback-loop layout: one wait, no copy) would cost against the copy's two waits (God of War II's lightning).
+    static const bool whatif_one_wait = [] {
+        const char* e = std::getenv("PS2HOST_GPU_WHATIF_FEEDBACK");
+        return e && *e == '1';
+    }();
+    const bool one_wait = copy_first && whatif_one_wait && source == t && !shader_blend &&
+                          feedback_->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (one_wait) copy_first = false;
+    // PS2HOST_GPU_FEEDBACK_LOG=<file>: each batch - its target, whether it copies its target first, what it reads
+    // (GS pixels; all) and covers, and Record's count (other work between) - the first 200000; for what copies a
+    // later batch could have spared (P 2026-12-10: God of War II's lightning, ~5600 copies a picture of ~1000 image
+    // pixels each, the GPU's time halved without them).
+    static FILE* const feedback_log = [] {
+        const char* e = std::getenv("PS2HOST_GPU_FEEDBACK_LOG");
+        return e && *e ? std::fopen(e, "w") : nullptr;
+    }();
+    static int feedback_lines = 0;
+    if (feedback_log && feedback_lines < 200000) {
+        ++feedback_lines;
+        std::fprintf(feedback_log, "%llu %X/%u/%02X copy %d all %d read %d %d %d %d cover %.0f %.0f %.0f %.0f rec %llu "
+                     "tex %d target %d texfbp %X sblend %d date %d soft %u blend %u%u%u%u fix %02X sprite %d tfx %u\n",
+                     (unsigned long long)g_batches, unsigned(state_.fbp), unsigned(state_.fbw), unsigned(state_.psm),
+                     copy_first ? 1 : 0, read_all ? 1 : 0, read_x0, read_y0, read_x1, read_y1, cover[0], cover[1],
+                     cover[2], cover[3], (unsigned long long)g_.records(), state_.textured ? 1 : 0,
+                     state_.texture_target ? 1 : 0, unsigned(state_.tex_fbp), shader_blend ? 1 : 0, state_.date ? 1 : 0,
+                     unsigned(soft_date), state_.blend ? unsigned(state_.a) : 9u, unsigned(state_.b), unsigned(state_.c),
+                     unsigned(state_.d), unsigned(state_.fix), state_.sprite_prim ? 1 : 0, unsigned(state_.tfx));
+    }
     // The profile's tag (MarkDraw): the target, and its texture's kind -
     // none, a target (its FBP), memory - with the shader's own blending.
     const std::uint32_t tag = (state_.fbp & 0x1FFu) << 20 | (state_.psm & 0x3Fu) << 14 |
@@ -5720,13 +6252,17 @@ void VulkanGsRenderer::FlushOne() {
         g_.RecordInPass([&](VkCommandBuffer cmd) {
             // Barriers and copies cannot go inside a rendering pass: a batch
             // needing one, or drawing elsewhere, ends the open pass first.
-            const bool outside = state_.date || copy_first ||
+            const bool outside = state_.date || copy_first || one_wait ||
                                  (source && !(skip_copy && source == t) &&
                                   source->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             if (outside || open_target_ != t || open_depth_ != depth)
                 EndPass(cmd, state_.date ? kEndDate : copy_first ? kEndFeedback : outside ? kEndSource
                              : open_target_ != t ? kEndTarget : kEndDepth);
             if (state_.date && !soft_date && !WhatIfD32()) DateSetup(cmd, *t, *depth, state_.datm);
+            if (one_wait) {
+                ++g_feedback;
+                MemoryBarrier(cmd);
+            }
             if (copy_first) {
                 ++g_feedback;
                 Transition(cmd, *t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
@@ -5886,7 +6422,7 @@ void VulkanGsRenderer::FlushOne() {
             }
             const std::uint32_t first = std::uint32_t(vertex_offset / sizeof(PackedVertex));
             if (palette)
-                params.clut = ClutRingEntry() | (state_.csa & 31u) << 22 | (state_.palette_eight ? 1u : 0u) << 27;
+                params.clut = ClutWord(ClutRingEntry(), state_.csa, state_.palette_eight);
             // PABE splits each pass again: blended where As >= 0x80 (the shader's
             // pabe 1), not blended below (pabe 2, the pipeline without blending).
             const bool split = state_.blend && state_.pabe;
@@ -6256,6 +6792,19 @@ std::string GpuProfileReport() {
                       double(present) / 1e6, (unsigned long long)presents,
                       presents ? double(present) / 1e6 / double(presents) : 0.0, double(copy) / 1e6);
         out += text;
+        // Its steps, each a present's (g_display_post_ns).
+        static const char* const kSteps[kPostSteps] = {"aa", "bloom", "label", "scale+sharpen", "blit+overlay"};
+        std::uint64_t steps[kPostSteps], any = 0;
+        for (int i = 0; i < kPostSteps; ++i) any |= steps[i] = g_display_post_ns[i].exchange(0);
+        if (any && presents) {
+            out.pop_back();         // the ']'
+            out += "; a present's steps:";
+            for (int i = 0; i < kPostSteps; ++i) {
+                std::snprintf(text, sizeof text, " %s %.3f", kSteps[i], double(steps[i]) / 1e6 / double(presents));
+                out += text;
+            }
+            out += " ms]";
+        }
     }
     for (int i = 0; i < kProfKinds; ++i) {
         if (!ns[i]) continue;
@@ -6491,6 +7040,16 @@ std::string RendererCounters() {
     static std::uint64_t last_kept = 0;
     out += "; two-pass kept in their batch (boxes only touched): " + std::to_string(g_two_pass_kept - last_kept);
     last_kept = g_two_pass_kept;
+    {
+        static std::uint64_t last_paths[6] = {};
+        static const char* const kPathNames[6] = {"folded", "feedback/blend/two-pass", "sprite", "flat", "plain",
+                                                   "same state bytes"};
+        out += "; primitives:";
+        for (int i = 0; i < 6; ++i) {
+            out += std::string(" ") + kPathNames[i] + " " + std::to_string(g_prim_paths[i] - last_paths[i]);
+            last_paths[i] = g_prim_paths[i];
+        }
+    }
     static std::uint64_t last_target[4] = {}, last_texture[4] = {};
     std::uint64_t t[4], x[4];
     for (int i = 0; i < 4; ++i) {
@@ -6569,6 +7128,7 @@ void SetSoftDate(std::uint32_t fbp, std::uint32_t radius, std::uint32_t multiply
     g_soft_date.store(PackSoftDate(fbp, radius, multiply), std::memory_order_relaxed);
 }
 void SetAlphaTestFast(bool fast) { g_alpha_test_fast.store(fast, std::memory_order_relaxed); }
+void SetFeedbackFast(bool fast) { g_feedback_fast.store(fast, std::memory_order_relaxed); }
 bool TextureFilteringFast() { return g_texture_filtering.load(std::memory_order_relaxed) == 1; }
 bool BuildingShaders() {
     const long long at = g_building_at.load(std::memory_order_relaxed);

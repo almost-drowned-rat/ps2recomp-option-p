@@ -77,6 +77,13 @@ public:
     /* Whether any store is being watched: if not, a store to main RAM or the
        scratchpad (no register hooks there) may go straight through Translate. */
     bool watching() const { return !watched_.empty(); }
+    /* A host-side copy straight into guest memory (past Write: a disc file read, a memory card read, SPR_FROM's
+       and IPU's DMA out), `size` bytes at `address` just written by `who`: logged as --watch-write logs a store
+       when it covers a watched address, with the value now there (P1's God of War II Quit Game crash, 2026-12-09:
+       the watch saw only valid stores). Cheap when nothing is watched. */
+    void NoteBulkWrite(u32 address, u32 size, const char* who) {
+        if (!watched_.empty()) BulkWatched(address, size, who);
+    }
 
     /* The device registers the EE's thread read or wrote, by address, and how
        often (the run's report). Counted in arrays like the hooks: a map's
@@ -91,6 +98,7 @@ private:
     std::vector<u64> read_counts_, write_counts_;   /* per register word, as the hooks */
     std::vector<u32> watched_;               /* physical addresses */
     void Watched(u32 address, u64 value, u32 size);
+    void BulkWatched(u32 address, u32 size, const char* who);
 };
 
 /* The one guest address space; the generated Read/Write hooks use it.

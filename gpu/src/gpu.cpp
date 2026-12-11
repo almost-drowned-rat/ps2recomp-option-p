@@ -142,6 +142,10 @@ bool VulkanGpu::Init(std::string* error) {
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT f3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     const bool dynamic_blend = OfferDynamicBlend(gpu, &f3, &extensions);
     if (dynamic_blend) v13.pNext = &f3;
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR stats{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    const bool pipeline_stats = OfferPipelineStats(gpu, &stats, &extensions);
+    if (pipeline_stats) stats.pNext = v13.pNext, v13.pNext = &stats;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &features;
     dci.queueCreateInfoCount = 1;
@@ -150,6 +154,7 @@ bool VulkanGpu::Init(std::string* error) {
     dci.ppEnabledExtensionNames = extensions.data();
     if ((r = vkCreateDevice(gpu, &dci, nullptr, &device)) != VK_SUCCESS) return fail("vkCreateDevice", r);
     g_dynamic_blend = dynamic_blend;
+    g_pipeline_stats = pipeline_stats;
     // Device functions stay the loader's (volkLoadInstance): they dispatch by
     // handle, so the window's device and this one can live side by side. volk
     // keeps one global table; loading a device into it would point the other

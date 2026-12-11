@@ -1,0 +1,16 @@
+Keyboard & mouse prompt icons (data/prompts/kbm)
+
+Input Prompts (1.5A)
+Created/distributed by Kenney (www.kenney.nl)
+
+License: Creative Commons Zero, CC0
+http://creativecommons.org/publicdomain/zero/1.0/
+
+You can use this content for personal, educational, and commercial purposes.
+Support by crediting 'Kenney' or 'www.kenney.nl' (this is not a requirement).
+
+Used: "Keyboard & Mouse/Default", without the outline variants.
+
+mouse_side_back.png and mouse_side_forward.png: side-button variants made for
+Option P from Kenney's mouse icon (the lower or the upper side button marked);
+released under the same terms, CC0.

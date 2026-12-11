@@ -72,6 +72,12 @@ public:
     // Host gain for a core's PCM input, applied after the game's own volume.
     // A 5 ms ramp makes live menu changes click-free; capture RAM is unchanged.
     void SetInputVolume(u32 core, u32 percent);
+    /* SPEECH (God of War II's voice slider, the maintainer 2026-12-10): SPU RAM tagged as a port's speech - written
+       from the IOP memory its speech files were read into (iop_libs.cpp) - and a gain for every voice playing such
+       blocks, on top of the game's own volumes (100 the original; above it softly limited near full scale). Write
+       clears a range's tag; TagSpeech sets it after. */
+    void SetSpeechGain(u32 percent);
+    void TagSpeech(u32 address, u32 size, bool speech);
     void SetParam(u32 entry, u32 value);
     u32 GetParam(u32 entry) const;
     void SetSwitch(u32 entry, u32 value);
@@ -142,6 +148,7 @@ private:
         Level left, right;              // VOLL, VOLR as they are now
         bool playing = false;           // sounding (a stopped voice still runs on)
         u32 counter = 0;                // 4.12 fixed point: samples into the block
+        bool speech = false;            // its block is tagged speech (TagSpeech): SetSpeechGain's gain on it
         // The last block's last three samples (the Gaussian interpolation's
         // history), then the current block, decoded: one run, so the four
         // taps are read straight from it.
@@ -196,6 +203,9 @@ private:
     };
     Core cores_[2];
     std::vector<u8> ram_;
+    static constexpr u32 kSpeechShift = 6;
+    std::vector<u8> speech_tags_ = std::vector<u8>((2u << 20) >> kSpeechShift);   // a byte a 64-byte block
+    s32 speech_gain_ = 65536;           // 16.16 (SetSpeechGain)
     u64 start_us_ = 0;               // the clock's start: the first Advance past 0
     u64 clock_ = 0;                  // samples since then, played (or passed over)
     u64 logged_second_ = ~0ull;      // PS2HOST_SPU_LOG: the last second logged

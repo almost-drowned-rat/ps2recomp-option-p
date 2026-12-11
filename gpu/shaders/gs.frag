@@ -118,7 +118,8 @@ vec4 Expand(vec4 t) {
     if (p.tex_format == 5u) {                       // indices: the draw's CLUT, a 4-bit one at CSA's row
         const uint i = uint(t.a) & 255u;
         const uint at = ((draw_clut >> 27) & 1u) != 0u ? i : (((draw_clut >> 22) & 31u) * 16u + (i & 15u)) & 255u;
-        const uint c = ring[(draw_clut & 0x3FFFFFu) + at];
+        // (Its first entry: bits 8-21, and bit 22 of it in bit 28 - gs_renderer.cpp's ClutWord.)
+        const uint c = ring[(draw_clut & 0x3FFF00u) + (((draw_clut >> 28) & 1u) << 22) + at];
         return vec4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float(c >> 24));
     }
     bool black = t.r + t.g + t.b == 0.0;
@@ -314,6 +315,7 @@ vec4 ReplacedSample(vec2 r, float footprint) {
 // derivatives, in level 0's texels) is longer one way than the other is taken as that many bilinear samples
 // along the long way, evenly over it, averaged - a floor far off sharp, not a smear.
 vec2 g_major = vec2(0.0);       // the footprint's long axis (main), in level 0's texels
+float g_major_length = 0.0;     // its length
 int g_taps = 1;
 // TEXTURE FILTERING FAST (blend_ops bit 17, gs_renderer.cpp): the GPU's sampler filters - bilinear, and its own
 // anisotropic filter if the set's sampler has one - in one fetch. The pixel's footprint from main (before a
@@ -329,10 +331,14 @@ vec4 HardwareSample(vec2 uv) {
 }
 vec4 AnisoSample(vec2 uv, int n, bool linear) {
     if (!linear || g_taps <= 1) return Sample(uv, n, linear);
+    // Taps at most a texel of level n apart: past that more of them read the same texels again (the footprint
+    // 2^n times shorter in level n's texels than in level 0's).
+    const int taps = min(g_taps, max(int(ceil(g_major_length / float(1 << n))), 1));
+    if (taps <= 1) return Sample(uv, n, linear);
     vec4 sum = vec4(0.0);
-    for (int i = 0; i < g_taps; ++i)
-        sum += Sample(uv + g_major * ((float(i) + 0.5) / float(g_taps) - 0.5), n, true);
-    return floor(sum / float(g_taps) + 0.5);
+    for (int i = 0; i < taps; ++i)
+        sum += Sample(uv + g_major * ((float(i) + 0.5) / float(taps) - 0.5), n, true);
+    return floor(sum / float(taps) + 0.5);
 }
 
 // TEX1's mipmapping (GsDrawState::mip, in p.bilinear): the GS's LOD from the
@@ -439,9 +445,13 @@ void main() {
         if (Has(kLinear) && (p.bilinear >> 28) != 0u) {
             const vec2 dx = dFdx(uv), dy = dFdy(uv);
             const float lx = length(dx), ly = length(dy);
-            const float major = max(lx, ly), minor = max(min(lx, ly), 1e-6);
+            // The short way at least a texel: on a target drawn larger it is often less (a floor at 2.4x: ~0.2
+            // across, ~3 along), and major / minor then took 15 taps a fifth of a texel apart over the 3 texels
+            // 3 cover (P 2026-12-10: God of War II's ANISOTROPIC FILTER 16x, +2.2 ms a 1080 fight picture).
+            const float major = max(lx, ly), minor = max(min(lx, ly), 1.0);
             if (major > 1.0) {
                 g_major = lx >= ly ? dx : dy;
+                g_major_length = major;
                 g_taps = int(min(ceil(major / minor), float(1u << (p.bilinear >> 28))));
             }
         }

@@ -355,6 +355,27 @@ void main() {
         imageStore(target, at, unpackUnorm4x8((t & ~p.write16) | (s & p.write16)));
         return;
     }
+    // flags 2048 (PS2HOST_GPU_SHUFFLE_MOVE, P1 2026-12-11): the bridge found (ShuffleMoveOf, the address arithmetic
+    // below run once on the CPU for the shuffle's shape) that the sprites cover a whole rectangle of the target's
+    // words, the same half `du` of each, and each takes its texel from half `dv` of the source's word at the same
+    // pixel, at the same scale: the dispatch is that rectangle, and each image pixel moves its half - God of War II's
+    // comb (G into A and back, the whole picture, ~7 a frame) without the arithmetic. The same pixels as below.
+    if ((p.flags & 2048u) != 0u) {
+        const uint h = uint(p.du), sh = uint(p.dv);
+        uint value = packUnorm4x8(imageLoad(target, at));
+#ifdef DEPTH_SOURCE
+        // (A depth source: the texel's CT32-view pixel the GS pixel XOR (qx0, qy0) - the Z formats' block XOR, God of
+        // War II's Z16-over-Z24 comb shuffles, 3 of its 10 moves - read as TexelAt reads it, converted from the depth.)
+        const uvec2 pixel = ScaleBackFast(uvec2(at), sq), sub = uvec2(at) - ScaleEdge(pixel, sq);
+        const uint v16 = TexelAt(pixel ^ uvec2(uint(p.qx0), uint(p.qy0)), sh, sub, sq);
+#else
+        const uint v16 = (SourceWord(min(at, SourceSize() - 1), uvec2(0u)) >> (16u * sh)) & 0xFFFFu;
+#endif
+        const uint old16 = (value >> (16u * h)) & 0xFFFFu;
+        value = (value & ~(0xFFFFu << (16u * h))) | (Written(old16, v16) << (16u * h));
+        imageStore(target, at, unpackUnorm4x8(value));
+        return;
+    }
     const uvec2 pixel = ScaleBackFast(uvec2(at), sq), sub = uvec2(at) - ScaleEdge(pixel, sq);
     uint value = packUnorm4x8(imageLoad(target, at));
     // flags 1024 (gs_renderer.cpp's FuseShuffles): a 32-bit target whose word's half the sprites cover takes the other

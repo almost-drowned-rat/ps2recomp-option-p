@@ -699,6 +699,9 @@ private:
             } slow_op{slow_log, op, op_from};
             // (PS2HOST_GPU_RUN_STATS: a run's draw right after a draw, timed - the ones grouping would join.)
             const bool after_draw = prev_op_ == kDraw || prev_op_ == kDrawSame || prev_op_ == kDrawRun;
+            // A draw of played_ right after another (played_ changes only at kDraw): DrawTrianglesSame - the replay's
+            // and the bridge's fast path's primitives come one kDrawSame record each, not as kDrawMany.
+            const bool same_ok = after_draw || prev_op_ == kDrawMany;
             prev_op_ = op;
             if (op == kDrawRun && after_draw) {
                 const std::uint32_t n = Take<std::uint32_t>(at);
@@ -727,18 +730,28 @@ private:
                     const std::uint32_t n = Take<std::uint32_t>(at);
                     // Read where they lie in the chunk when aligned (every op's size is whole words: always) -
                     // a copy of every vertex was a tenth of this thread (ZOE's boss fight, 2026-11-22).
-                    if (reinterpret_cast<std::uintptr_t>(at) % alignof(GsVertex) == 0) {
-                        r.DrawTriangles(played_, reinterpret_cast<const GsVertex*>(at), n);
-                        break;
+                    const bool same = op != kDraw && same_ok;
+                    const GsVertex* vertices = reinterpret_cast<const GsVertex*>(at);
+                    if (reinterpret_cast<std::uintptr_t>(at) % alignof(GsVertex) != 0) {
+                        vertices_.resize(n);
+                        std::memcpy(vertices_.data(), at, n * sizeof(GsVertex));
+                        vertices = vertices_.data();
                     }
-                    vertices_.resize(n);
-                    std::memcpy(vertices_.data(), at, n * sizeof(GsVertex));
-                    r.DrawTriangles(played_, vertices_.data(), n);
+                    if (same) r.DrawTrianglesSame(played_, vertices, n);
+                    else r.DrawTriangles(played_, vertices, n);
                     break;
                 }
                 case kDrawMany: {
                     // (RunBegin's record: the primitives' number, then each one's count and vertices.)
                     const std::uint32_t n = Take<std::uint32_t>(at);
+                    // Its primitives all of played_'s state, nothing else between: after the first drawn, each as
+                    // DrawTrianglesSame (the renderer skips comparing the state - 239k of God of War II's 241k
+                    // primitives a lightning frame, P's PS2HOST_GPU_COUNT on 53a035b).
+                    bool drawn = same_ok;               // (right after another draw: its first too)
+                    const auto draw = [&](const GsVertex* vertices, std::size_t made) {
+                        if (drawn) r.DrawTrianglesSame(played_, vertices, made);
+                        else r.DrawTriangles(played_, vertices, made), drawn = true;
+                    };
                     for (std::uint32_t i = 0; i < n; ++i) {
                         const std::uint32_t count = Take<std::uint32_t>(at);
                         if (count == kRawEntry) {           // (RunAddRaw's: raw primitives, made here)
@@ -749,17 +762,17 @@ private:
                             const RawParams params = Take<RawParams>(at);
                             GsVertex v[6];
                             for (std::uint32_t k = 0; k < primitives; ++k, at += stride)
-                                if (const std::size_t made = convert(at, params, v)) r.DrawTriangles(played_, v, made);
+                                if (const std::size_t made = convert(at, params, v)) draw(v, made);
                             const std::size_t bytes = std::size_t(stride) * primitives + tail;
                             at += tail + (bytes % 4 ? 4 - bytes % 4 : 0);
                             continue;
                         }
                         if (reinterpret_cast<std::uintptr_t>(at) % alignof(GsVertex) == 0) {
-                            r.DrawTriangles(played_, reinterpret_cast<const GsVertex*>(at), count);
+                            draw(reinterpret_cast<const GsVertex*>(at), count);
                         } else {
                             vertices_.resize(count);
                             std::memcpy(vertices_.data(), at, count * sizeof(GsVertex));
-                            r.DrawTriangles(played_, vertices_.data(), count);
+                            draw(vertices_.data(), count);
                         }
                         at += count * sizeof(GsVertex);
                     }

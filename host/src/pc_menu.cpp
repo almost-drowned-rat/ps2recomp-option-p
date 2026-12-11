@@ -15,12 +15,15 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "ps2host/input_bind.h"
+#include "ps2host/prompts.h"
+#include "ps2host/recomp_options.h"
 #include "ps2host/run.h"
 #include "ps2host/settings.h"
 
@@ -187,7 +190,8 @@ const std::vector<Choice>& Choices() {
         // CORE HINTS (the maintainer 2026-12-02: a switch, off by default): the busy threads - EE, GS, VIF1's worker,
         // the renderer's - each ask for a physical core of their own (HintCore), so that two do not share one core's
         // two logical ones (God of War II at 120 Hz on 4 cores / 8 threads: 58.4 -> 62.2 pictures a second). Taken
-        // at the next start (RESTART NEEDED). Windows only (no hint elsewhere: PreferPhysicalCore).
+        // at the next start (RESTART NEEDED). Windows: a hint (ideal processor); Linux and Android: the thread held
+        // to its physical core (the maintainer 2026-12-10, for the Deck and weaker machines: PreferPhysicalCore).
         {"Core hints", {"off", "on"}, {"Off", "On"},
          [] { return OnOff(SettingOn("core_hints", false)); },
          [](const std::string& v) { SetSettingOn("core_hints", v == "on"); },
@@ -209,21 +213,33 @@ const std::vector<Choice>& Choices() {
          [] { return OnOff(SettingOn("shader_notice", true)); },
          [](const std::string& v) { SetSettingOn("shader_notice", v == "on"); },
          "SHADER NOTICE", {"ON", "OFF"}, "BUILDING SHADERS in a corner while new shaders are made.", kRender},
-        // GPU BLENDING (the maintainer 2026-12-07, report 188076: a black picture on AMD's Windows driver with
-        // dynamic blending): AUTO by the driver, FAST dynamic blending, COMPATIBLE blending in each pipeline. At the
-        // next start (the device's features are fixed when it is made: RESTART NEEDED).
-        {"GPU blending", {"auto", "fast", "compatible"}, {"Auto", "Fast", "Compatible"},
-         [] { return GpuBlendingSetting(); },
-         [](const std::string& v) { SetSetting("gpu_blending", v); },
-         "GPU BLENDING", {"AUTO", "FAST", "COMPATIBLE"},
-         "COMPATIBLE if the picture stays black or wrong, FAST the quickest, AUTO picks by driver. At the next start.",
-         kRender},
+        // GPU BLENDING is not on this page (the maintainer 2026-12-08: AUTO already picks the safe path on AMD's
+        // Windows driver, so the menu stays clean): only the "gpu_blending" key in pc_settings.ini (auto / fast /
+        // compatible), read by GpuBlendingSetting when the device is made.
         // The player's packs (a folder each in "textures" beside the game): Off or one of them, stepped through by
         // Step (the list is the folder's, read at the start).
         {"Texture pack", {"off"}, {"Off"},
          [] { return TexturePack(); },
          [](const std::string& v) { SelectTexturePack(v); },
          "TEXTURES", {"OFF"}, "A texture pack from the textures folder, or the game's own textures."},
+        // BUTTON ICONS (the maintainer 2026-12-10, for Option P and Option C: "ob stock icons, xbox, steam, oder
+        // nintendo icons gezeigt werden sollen ... im ui wechseln"): the controller's icon set in the game's
+        // prompts - AUTO the controller's own family; keyboard and mouse, pressed last, show their keys either way
+        // (prompts::Current). Shown only where the port replaces the game's symbols (prompts::IconsUsed). At once.
+        // XBOX is Xbox and Steam in one set (his 2026-12-10: "steam zu xbox umbenennen, xbox streichen"): an old
+        // "steam" in the ini reads as XBOX.
+        {"Button icons", {"auto", "playstation", "xbox", "switch2"},
+         {"Auto", "PlayStation", "Xbox", "Nintendo"},
+         [] {
+             const std::string v = Setting("prompt_icons", "auto");
+             return v == "game"       ? std::string("playstation")
+                    : v == "keyboard" ? std::string("auto")
+                    : v == "steam"    ? std::string("xbox")
+                                      : v;
+         },
+         [](const std::string& v) { SetSetting("prompt_icons", v); },
+         "BUTTON ICONS", {"AUTO", "PLAYSTATION", "XBOX", "NINTENDO"},
+         "The controller's button icons: its own (AUTO), or always one set. Keyboard and mouse show their keys."},
         // The ports' rule: a LANGUAGE line for a disc with more than one (shown only when the port says so:
         // SetLanguages); the game takes it at its next start, as the console's language.
         {"Language", {"en", "fr", "de", "it", "ja", "es"}, {"English", "French", "German", "Italian", "Japanese", "Spanish"},
@@ -262,16 +278,17 @@ std::string DefaultValue(const std::string& label) {
     if (label == "Display mode") return "windowed";
     if (label == "Aspect ratio") return "4:3";
     if (label == "Field of view") return "0";
-    if (label == "Antialiasing" || label == "Anisotropic" || label == "Bloom" || label == "V-sync" || label == "Sharpening" ||
+    if (label == "Antialiasing" || label == "Anisotropic" || label == "Bloom" || label == "Sharpening" ||
         label == "FPS" || label == "Frame time" ||
         label == "Game speed" || label == "Texture pack")
         return "off";
     if (label == "Bloom strength") return "5";
     if (label == "Upscaling") return "linear";
     if (label == "Shader compile") return "hybrid";
-    if (label == "Shader notice") return "on";
-    if (label == "Texture filtering" || label == "GPU blending") return "auto";
+    if (label == "Shader notice" || label == "V-sync") return "on";     // V-sync on by default (the maintainer 2026-12-08)
+    if (label == "Texture filtering") return "auto";
     if (label == "Language" || label == "Dub") return "en";
+    if (label == "Button icons") return "auto";
     return "";
 }
 
@@ -318,17 +335,16 @@ void Step(const Choice& c, int step) {
 bool Shown(const Choice& c) {
     const std::string label = c.label;
     if (label == "Texture pack" && TexturePacks().empty()) return false;
+    if (label == "Button icons" && !prompts::IconsUsed()) return false;
 #ifdef __ANDROID__
     // Android: always the whole screen - no window, fullscreen or borderless to choose (the maintainer 2026-11-22).
     if (label == "Display mode") return false;
-#endif
-#ifndef _WIN32
-    if (label == "Core hints") return false;        // no hint there (PreferPhysicalCore)
 #endif
     if (label == "Language" && Languages().size() < 2) return false;
     if (label == "Dub" && (Dubs().size() < 2 || !g_dubs_available || !g_dubs_available())) return false;
     if ((label == "Aspect ratio" || label == "Field of view" || label == "Stretch cutscenes") && !WidescreenSupported())
         return false;
+    if (label == "Field of view" && !FieldOfViewSupported()) return false;     // (SetFieldOfViewSupported)
     // FSR's own line only under UPSCALING FSR (the maintainer 2026-11-21).
     if (label == "FSR preset" && Setting("upscaling", "linear").rfind("fsr", 0) != 0)
         return false;
@@ -439,7 +455,7 @@ std::vector<std::pair<std::string, std::string>> g_snapshot;     // label, value
 
 bool NeedsRestart(const Choice& c) {
     const std::string label = c.label;
-    return label == "Language" || label == "Dub" || label == "Core hints" || label == "GPU blending";
+    return label == "Language" || label == "Dub" || label == "Core hints";
 }
 
 void TakeSnapshot() {
@@ -553,10 +569,34 @@ std::array<bool, kInputs> Held() {
         held[kDown] = held[kDown] || button(6);
         held[kLeft] = held[kLeft] || button(7);
         held[kRight] = held[kRight] || button(5);
-        // (BUTTON MAPPING opened from a port's own page in its game's look: the game's buttons - Circle chooses,
-        // Cross goes back - as on its pages; the panel's own the other way round.)
-        held[kAccept] = held[kAccept] || button(g_port_controls ? 13 : 14);
-        held[kBack] = held[kBack] || button(g_port_controls ? 14 : 13);
+        // (BUTTON MAPPING opened from a port's own page in its game's look: the game's buttons, as on its pages -
+        // the port's options::SetButtons, default Circle chooses / Cross back (ZOE); God of War II Cross / Triangle
+        // (P1 2026-12-09). The panel's own: Cross chooses, Circle back.)
+        if (g_port_controls) {
+            held[kAccept] = held[kAccept] || (pad.buttons & ps2host::options::ConfirmButton()) != 0;
+            held[kBack] = held[kBack] || (pad.buttons & ps2host::options::BackButton()) != 0;
+        } else {
+            held[kAccept] = held[kAccept] || button(14);
+            held[kBack] = held[kBack] || button(13);
+        }
+    }
+    if (focused) {
+        // The maintainer 2026-12-09 (God of War II): W A S D did nothing on BUTTON MAPPING, only the arrows - as
+        // SELECT's menu on 12-08 - "im toolkit vollständig fixen". Every page here (BUTTON MAPPING, the restart
+        // prompt, the panel) follows the player's bindings too: the keyboard's and every controller's bound d-pad /
+        // confirm / back (BoundButtonsNow), the left stick and its keys (StickDpadNow). The arrows, Enter, Esc and
+        // the raw pad above stay, so the default layout always gets back. (Capture reads its sources itself.)
+        const u16 bound = BoundButtonsNow();
+        const u16 stick = StickDpadNow();
+        auto on = [&](int bit) { return ((bound >> bit) & 1) != 0; };
+        held[kUp] = held[kUp] || on(4) || (stick & 0x10u);
+        held[kRight] = held[kRight] || on(5) || (stick & 0x20u);
+        held[kDown] = held[kDown] || on(6) || (stick & 0x40u);
+        held[kLeft] = held[kLeft] || on(7) || (stick & 0x80u);
+        const unsigned accept = g_port_controls ? ps2host::options::ConfirmButton() : 1u << 14;
+        const unsigned back = g_port_controls ? ps2host::options::BackButton() : 1u << 13;
+        held[kAccept] = held[kAccept] || (bound & accept) != 0;
+        held[kBack] = held[kBack] || (bound & back) != 0;
     }
     return held;
 }
@@ -590,7 +630,7 @@ int g_capture_frames = 0;
 bool g_capture_released = false;
 
 std::vector<HostDevice> ControlsDevices() {
-    std::vector<HostDevice> list = {{kKeyboardDevice, "Keyboard", ControllerFamily::kOther}};
+    std::vector<HostDevice> list = {{kKeyboardDevice, "Keyboard & mouse", ControllerFamily::kOther}};
     for (const HostDevice& d : WindowControllers()) list.push_back(d);
     return list;
 }
@@ -599,7 +639,8 @@ bind::Kind KindOf(const HostDevice& d) { return d.id == kKeyboardDevice ? bind::
 
 const char* const kInputNames[bind::kControls] = {
     "Select", "L3", "R3", "Start", "Up", "Right", "Down", "Left", "L2", "R2", "L1", "R1",
-    "Triangle", "Circle", "Cross", "Square", "Stick left", "Stick right", "Stick up", "Stick down"};
+    "Triangle", "Circle", "Cross", "Square", "Stick left", "Stick right", "Stick up", "Stick down",
+    "R-stick left", "R-stick right", "R-stick up", "R-stick down", "Dodge (hold)"};
 
 // A source as the player knows it: the key's name, the button's (the controller's own: an Xbox pad's A for the
 // place of Cross).
@@ -627,6 +668,11 @@ std::string EnglishKeyName(u16 src) {
 std::string Shown(const HostDevice& d, u16 src) {
     if (!src) return "-";
     if (KindOf(d) == bind::Kind::kKeyboard) {
+        if (bind::IsMouseSource(src)) {
+            static const char* const kMouse[bind::kMouseButtons] = {"Mouse left", "Mouse right", "Mouse middle",
+                                                                    "Mouse back", "Mouse forward"};
+            return kMouse[src - bind::kMouseSource - 1];
+        }
         if (g_port_controls) {
             const std::string english = EnglishKeyName(src);
             if (!english.empty()) return english;
@@ -637,9 +683,15 @@ std::string Shown(const HostDevice& d, u16 src) {
     }
     static const char* const xbox[bind::kPadControls] = {"Back", "LS", "RS", "Start", "D-pad up", "D-pad right",
         "D-pad down", "D-pad left", "LT", "RT", "LB", "RB", "Y", "B", "A", "X"};
+    if (bind::IsPadExtraSource(src)) {
+        static const char* const kExtras[bind::kPadExtras] = {"L4", "R4", "L5", "R5", "Quick Access", "Guide"};
+        return kExtras[src - bind::kPadControls - 1];
+    }
     const int input = src - 1;
     if (input < 0 || input >= bind::kPadControls) return "-";
-    return d.family == ControllerFamily::kXbox ? xbox[input] : kInputNames[input];
+    // (Valve's - the Steam Deck, Steam Input's pad - named as Xbox's, as before they had a family of their own.)
+    return d.family == ControllerFamily::kXbox || d.family == ControllerFamily::kSteam ? xbox[input]
+                                                                                       : kInputNames[input];
 }
 
 bind::Map CurrentMap(const HostDevice& d) {
@@ -658,6 +710,8 @@ u16 HeldSource(const HostDevice& d) {
         if (!WindowControllerPad(d.id, &pad)) return 0;
         for (int i = 0; i < bind::kPadControls; ++i)
             if (pad.buttons & (1u << i)) return bind::PadSource(i);
+        for (int e = 0; e < bind::kPadExtras; ++e)
+            if (pad.extra & (1u << e)) return bind::PadExtraSource(e);
         return 0;
     }
     if (!WindowFocused()) return 0;
@@ -669,6 +723,10 @@ u16 HeldSource(const HostDevice& d) {
     }
     for (u16 sc : kExtended)
         if (HostKeyDown(ps2platform::KeyOfScanCode(sc))) return sc;
+    // A mouse button (KEYBOARD & MOUSE, the maintainer 2026-12-08).
+    const u32 mouse = HostMouseHeld();
+    for (int n = 1; n <= bind::kMouseButtons; ++n)
+        if (mouse & bind::MouseBit(u16(bind::kMouseSource + n))) return u16(bind::kMouseSource + n);
     return 0;
 }
 
@@ -687,15 +745,32 @@ void DrawControls() {
             for (char& ch : s) ch = char(std::toupper(static_cast<unsigned char>(ch)));
             return s;
         };
-        rows.push_back({"DEVICE", upper(d.name), false, false});
+        // DEVICE: KEYBOARD + MOUSE or CONTROLLER (the maintainer 2026-12-09) - numbered with more than one.
+        const bool keyboard = KindOf(d) == bind::Kind::kKeyboard;
+        std::string device = keyboard ? "KEYBOARD + MOUSE" : "CONTROLLER";
+        if (!keyboard && devices.size() > 2) device += " " + std::to_string(g_device);
+        rows.push_back({"DEVICE", device, false, false});
         rows.push_back({"RESET TO DEFAULT", "", false, false});
         for (int c = 0; c < bind::Controls(KindOf(d)); ++c) {
             std::string src = Shown(d, m.src[c][0]);
             if (m.src[c][1]) src += " / " + Shown(d, m.src[c][1]);
             const bool capture = g_capture == c;
-            rows.push_back({upper(kInputNames[c]),
-                            capture ? (KindOf(d) == bind::Kind::kKeyboard ? "PRESS A KEY" : "PRESS A BUTTON") : upper(src),
-                            capture, (dup & (1u << c)) != 0});
+            ControlsLine line{upper(kInputNames[c]),
+                              capture ? (keyboard ? "PRESS A KEY OR CLICK" : "PRESS A BUTTON") : upper(src), capture,
+                              (dup & (1u << c)) != 0};
+            // Each source's icon: a key's / mouse button's, a controller button's in its family's set - or, for the
+            // game's own symbols (a PlayStation controller), the input the port draws.
+            for (int i = 0; i < bind::kSources && !capture; ++i) {
+                const u16 s = m.src[c][i];
+                if (!s) continue;
+                if (keyboard) {
+                    line.icons[i] = prompts::IconOfSource(s);
+                } else {
+                    line.icons[i] = prompts::IconOfPadSource(d.family, s);
+                    if (!line.icons[i] && s <= bind::kPadControls) line.pad_inputs[i] = int(s) - 1;
+                }
+            }
+            rows.push_back(line);
         }
         g_controls_look(true, rows, g_controls_row);
         return;
@@ -715,7 +790,7 @@ void DrawControls() {
             std::string label = kInputNames[c];
             label += std::string(16 - std::min<std::size_t>(15, label.size()), ' ');
             if (g_capture == c) {
-                text = label + (KindOf(d) == bind::Kind::kKeyboard ? "PRESS A KEY" : "PRESS A BUTTON");
+                text = label + (KindOf(d) == bind::Kind::kKeyboard ? "PRESS A KEY OR CLICK" : "PRESS A BUTTON");
             } else {
                 std::string src = Shown(d, m.src[c][0]);
                 if (m.src[c][1]) src += " / " + Shown(d, m.src[c][1]);
@@ -919,8 +994,11 @@ void UpdateSelectMenu() {
     const u16 stick = StickDpadNow();
     const bool select = button(0), up = button(4) || (stick & 0x10u), down = button(6) || (stick & 0x40u),
                left = button(7) || (stick & 0x80u), right = button(5) || (stick & 0x20u),
-               accept = button(13), back = button(14) || (WindowFocused() && HostKeyDown(key::kEscape)),
-               deflt = button(12);
+               // (confirm / back / default: the port's options::SetButtons - ZOE's Circle / Cross / Triangle by
+               // default; God of War II Cross / Triangle / Square, as its own menus. P 2026-12-09.)
+               accept = (bound & ps2host::options::ConfirmButton()) != 0,
+               back = (bound & ps2host::options::BackButton()) != 0 || (WindowFocused() && HostKeyDown(key::kEscape)),
+               deflt = (bound & ps2host::options::ResetButton()) != 0;
     static bool before[7] = {};
     const bool now[7] = {select, up, down, accept, back, left, right};
     // PS2HOST_SELECT_MENU_TEST=<pump>[,<row>[,open]] (a scripted run's look at it): opened at that window pump on
@@ -1101,6 +1179,11 @@ void UpdatePcMenu() {
 
 void OpenPcMenuControls() {
     g_port_controls = g_controls_look != nullptr;      // (before the page is first drawn)
+    // The ports' rule (the maintainer 2026-11-21, again 12-09): BUTTON MAPPING in the game's look, always. God of
+    // War II shipped without its SetControlsLook and nothing said so - now every run says it, loudly.
+    if (!g_port_controls)
+        std::fprintf(stderr, "[menu] RULE BROKEN: BUTTON MAPPING opened without the port's look "
+                             "(SetControlsLook missing) - the plain panel page is shown to the player\n");
     OpenPcMenu();
     if (g_port_controls) SetWindowOverlay({});         // (the panel's main page OpenPcMenu drew: not shown here)
     OpenControls();

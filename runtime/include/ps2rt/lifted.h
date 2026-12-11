@@ -315,9 +315,10 @@ PS2RT_VU_INLINE void MacroFlags(Context& c, const u32 values[4], u32 dest) {
 
 #if PS2RT_VU_SSE
 /* An FMAC as Cop2Slow runs it (RunFmac's Lanes: LanesSse<Op>, every lane
-   read before any is written; dest's lanes stored), in the same rounding. */
-template <int Op>
-inline __m128i MacroLanes(__m128i a, __m128i b, __m128i acc) { return LanesSse<Op, 0, false, true>(a, b, acc); }
+   read before any is written; dest's lanes stored), in the same rounding. `Known`: LanesSse's - operands the
+   caller knows clean (a chain's, chain::KnownAt). */
+template <int Op, int Known = 0>
+inline __m128i MacroLanes(__m128i a, __m128i b, __m128i acc) { return LanesSse<Op, Known, false, true>(a, b, acc); }
 
 /* Left to the compiler to place (P, 2026-12-02): always inlined, God of War II's ~8 M a second took ~7 % less time
    (26 against 28 ns, PS2RT_MACRO_STATS) for 6.3 MB more executable - not worth it. */
@@ -461,7 +462,34 @@ template <u64 Mask, std::size_t... I>
 PS2RT_VU_INLINE void Store(Context& c, const __m128i* vf, std::index_sequence<I...>) {
     ((((Mask >> I) & 1) ? (void)_mm_storeu_si128(reinterpret_cast<__m128i*>(c.vf[I]), vf[I]) : (void)0), ...);
 }
-template <u64 Op>
+/* Which of op K's operands are clean already in the lanes it keeps (LanesSse's Known: bit 0 fs, 1 ft, 2 ACC): those
+   an op of the chain before it wrote. An FMAC's result is clean (LanesSse cleans it), so cleaning it again where the
+   next one reads it changes nothing; registers loaded at the chain's start may hold anything. MAX and MINI pass an
+   operand's lanes on as they are: what they write is not known clean. Per register (32: ACC) its clean lanes, in
+   dest's bits (8 x .. 1 w). */
+template <std::size_t K, u64... Ops>
+constexpr int KnownAt() {
+    constexpr u64 ops[] = {Ops...};
+    u32 clean[33] = {};
+    for (std::size_t i = 0; i < K; ++i) {
+        const u32 w = u32(ops[i]);
+        const FmacForm f = FmacFormOf(w);
+        if (!f.to_acc && Fd(w) == 0) continue;              // (VF0 never written)
+        u32& lanes = clean[f.to_acc ? 32 : Fd(w)];
+        if (f.op == kMax_ || f.op == kMini) lanes &= ~Dest(w);
+        else lanes |= Dest(w);
+    }
+    const u32 w = u32(ops[K]);
+    const FmacForm f = FmacFormOf(w);
+    const u32 dest = Dest(w);
+    int known = 0;
+    if ((clean[Fs(w)] & dest) == dest) known |= 1;
+    if (f.operand == 6 ? (clean[Ft(w)] & dest) == dest : f.operand < 4 && (clean[Ft(w)] & (8u >> f.operand)) != 0)
+        known |= 2;
+    if ((clean[32] & dest) == dest) known |= 4;
+    return known;
+}
+template <u64 Op, int Known = 0>
 PS2RT_VU_INLINE void Step(Context& c, __m128i* vf, __m128i& acc) {
     constexpr u32 w = u32(Op);
     constexpr FmacForm f = FmacFormOf(w);
@@ -472,7 +500,7 @@ PS2RT_VU_INLINE void Step(Context& c, __m128i* vf, __m128i& acc) {
     if constexpr (f.operand == 6) b = vf[ft];
     else if constexpr (f.operand < 4) b = _mm_shuffle_epi32(vf[ft], f.operand * 0x55);
     else b = _mm_set1_epi32(int(f.operand == 4 ? c.vc[kRegQ] : c.vc[kRegI]));
-    const __m128i r = MacroLanes<f.op>(a, b, acc);
+    const __m128i r = MacroLanes<f.op, Known>(a, b, acc);
     constexpr bool all = dest == 15;
     const __m128i keep = _mm_setr_epi32((dest & 8) ? 0 : -1, (dest & 4) ? 0 : -1, (dest & 2) ? 0 : -1, (dest & 1) ? 0 : -1);
     if constexpr (f.to_acc) acc = all ? r : _mm_or_si128(_mm_and_si128(keep, acc), _mm_andnot_si128(keep, r));
@@ -493,6 +521,13 @@ PS2RT_VU_INLINE void Step(Context& c, __m128i* vf, __m128i& acc) {
         }
     }
 }
+template <u64... Ops>
+struct Steps {
+    template <std::size_t... K>
+    static PS2RT_VU_INLINE void Run(Context& c, __m128i* vf, __m128i& acc, std::index_sequence<K...>) {
+        (Step<Ops, KnownAt<K, Ops...>()>(c, vf, acc), ...);
+    }
+};
 }  // namespace chain
 
 template <u64... Ops>
@@ -503,7 +538,7 @@ PS2RT_VU_INLINE void MacroChain(Context& c) {
     __m128i vf[32];
     __m128i acc = (reads & chain::kAcc) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.vacc)) : _mm_setzero_si128();
     chain::Load<reads & 0xFFFFFFFFu>(c, vf, std::make_index_sequence<32>());
-    (chain::Step<Ops>(c, vf, acc), ...);
+    chain::Steps<Ops...>::Run(c, vf, acc, std::make_index_sequence<sizeof...(Ops)>());
     chain::Store<writes & 0xFFFFFFFEu>(c, vf, std::make_index_sequence<32>());     // (VF0 never written)
     if constexpr ((writes & chain::kAcc) != 0) _mm_storeu_si128(reinterpret_cast<__m128i*>(c.vacc), acc);
     if (!kMacroNearest) ps2rt::SetFpMode(modes.own);

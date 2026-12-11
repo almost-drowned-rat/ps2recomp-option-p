@@ -207,9 +207,17 @@ void Spu2::Decode(Voice& v) {
     // decoder's history cleared, its block decoded again). Most of the 48
     // voices are silent most of the time.
     if (v.phase == Phase::Off) return;
+    v.speech = speech_tags_[(block & kRamMask) >> kSpeechShift] != 0;
     u8 bytes[kBlockBytes];
     for (u32 i = 0; i < kBlockBytes; ++i) bytes[i] = ram_[(block + i) & kRamMask];
     DecodeBlock(bytes, v.window + 3, &v.older, &v.old);
+}
+
+void Spu2::SetSpeechGain(u32 percent) { speech_gain_ = s32(std::min<u32>(percent, 400) * 65536 / 100); }
+
+void Spu2::TagSpeech(u32 address, u32 size, bool speech) {
+    for (u32 at = address & ~((1u << kSpeechShift) - 1); at < address + size; at += 1u << kSpeechShift)
+        speech_tags_[(at & kRamMask) >> kSpeechShift] = speech ? 1 : 0;
 }
 
 void Spu2::SetSwitch(u32 entry, u32 value) {
@@ -482,6 +490,7 @@ void Spu2::CheckIrq(u32 core_hint, u32 from, u32 to, const std::function<void(u3
 
 void Spu2::Write(u32 address, const u8* data, u32 size) {
     for (u32 i = 0; i < size; ++i) ram_[(address + i) & kRamMask] = data[i];
+    TagSpeech(address, size, false);                // (speech only where the caller tags it after)
     pending_irqs_.push_back(address & kRamMask);
     pending_irqs_.push_back((address + size) & kRamMask);
 }
@@ -760,6 +769,17 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
                         const s32 sample = ((kGauss[0x0FF - f] * s[0]) >> 15) + ((kGauss[0x1FF - f] * s[1]) >> 15) +
                                            ((kGauss[0x100 + f] * s[2]) >> 15) + ((kGauss[f] * s[3]) >> 15);
                         shaped = (sample * v.level) >> 15;
+                        // SPEECH (SetSpeechGain): its gain; above the original, past 0x6000 a soft knee - twice
+                        // full scale comes out at ~0x7AA0, never clipped hard.
+                        if (v.speech && speech_gain_ != 65536) {
+                            shaped = s32((std::int64_t(shaped) * speech_gain_) >> 16);
+                            const s32 mag = std::abs(shaped);
+                            if (mag > 0x6000) {
+                                const s32 over = mag - 0x6000;
+                                const s32 soft = 0x6000 + s32(std::int64_t(0x1FFF) * over / (over + 0x1FFF));
+                                shaped = shaped < 0 ? -soft : soft;
+                            }
+                        }
                     }
                     const s32 sent_left = (shaped * v.left.now) >> 15, sent_right = (shaped * v.right.now) >> 15;
                     if (log) c.voice_peak[i] = std::max(c.voice_peak[i], std::max(std::abs(sent_left), std::abs(sent_right)));

@@ -134,10 +134,12 @@ public:
     virtual void SetBloom(int strength) { (void)strength; }
     /* A label blended into the picture (a port's line in the game's own menu): `rgba` 0xAARRGGBB pixels (straight
        alpha, rows top down), shown in the rectangle x0, y0 - x1, y1 of the picture (fractions 0..1) before it is
-       scaled to the window. Empty pixels: none. */
+       scaled to the window. Empty pixels: none. `layer_w` x `layer_h`: a layer over the whole picture (the game's
+       texts and prompts) sent as the part of it that holds something - the whole layer's size, for the picture's
+       size the label is blended at (0: not such a layer). */
     virtual void SetPictureLabel(std::vector<std::uint32_t> rgba, std::uint32_t width, std::uint32_t height, float x0,
-                                 float y0, float x1, float y1) {
-        (void)rgba; (void)width; (void)height; (void)x0; (void)y0; (void)x1; (void)y1;
+                                 float y0, float x1, float y1, std::uint32_t layer_w = 0, std::uint32_t layer_h = 0) {
+        (void)rgba; (void)width; (void)height; (void)x0; (void)y0; (void)x1; (void)y1; (void)layer_w; (void)layer_h;
     }
     /* The window's shape in the screen's pixels, width over height (0 when
        not known). */
@@ -170,8 +172,11 @@ public:
         std::uint8_t sticks[4] = {0x80, 0x80, 0x80, 0x80};   // right X, Y, left X, Y; 0x80 centred
         std::uint8_t l2 = 0, r2 = 0;    // the triggers' travel, 0-255
         std::uint8_t family = 0;        // whose it is (its buttons' names): ControllerFamily
+        std::uint8_t extra = 0;         // beyond a DualShock: bit 0 L4, 1 R4, 2 L5, 3 R5 (the back grips / paddles),
+                                        // 4 Quick Access (misc 1), 5 guide (the Steam button)
     };
-    enum ControllerFamily : std::uint8_t { kOtherController, kPlayStationController, kXboxController };
+    enum ControllerFamily : std::uint8_t { kOtherController, kPlayStationController, kXboxController,
+                                           kSteamController, kNintendoController };
     virtual bool Pad(PadState* state) const { (void)state; return false; }
     /* Every controller plugged in, in the order they were (SDL's id, the
        name it gives, its family) - and one's own state by its id: false when
@@ -213,7 +218,7 @@ public:
     /* The mouse over the window, in the picture's terms: x and y from 0 to 1
        across the game's picture as it is shown (inside its letterbox; outside
        it they go past 0 or 1). `held` the buttons down (bit 0 left, 1 middle,
-       2 right), `pressed` those that went down since the last call, `wheel`
+       2 right, 3 back, 4 forward), `pressed` those that went down since the last call, `wheel`
        the notches turned since (up positive), `moved` whether it moved. */
     struct MouseState {
         bool over = false;              // the pointer is in the window
@@ -223,6 +228,9 @@ public:
         bool moved = false;
     };
     virtual bool TakeMouse(MouseState* state) { (void)state; return false; }
+    /* The buttons down now (MouseState's `held` bits), taking nothing: for mouse buttons bound to the game's
+       inputs (KEYBOARD & MOUSE, the maintainer 2026-12-08, God of War II #2). */
+    virtual std::uint32_t MouseHeld() { return 0; }
     /* The game's own mouse pointer: RGBA pixels (rows top-down), the point
        that clicks at (hot_x, hot_y); scaled with the window. Shown while
        ShowGameCursor(true) - otherwise the system's (hidden in fullscreen). */

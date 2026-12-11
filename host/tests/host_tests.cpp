@@ -31,6 +31,7 @@
 #include "iop_vm_internal.h"
 #include "spu2.h"
 #include "ps2host/mc2.h"
+#include "ps2host/prompts.h"
 #include "ps2host/memory.h"
 #include "ps2host/vif.h"
 #include "ps2host/path3.h"
@@ -327,6 +328,43 @@ void GameTextsDrawWhereAsked() {
     Check(ps2host::DrawGameTexts({m}, w, h, &px), "a mask drawn");
     Check(box(205, 155, 275, 175, 0x0000FFu) > 1000 && box(0, 0, 190, 140, 0x0000FFu) == 0,
           "the mask in its rectangle, in its colour");
+    // A port's picture (a keyboard & mouse prompt's icon): its own colours (RGBA as a PNG's: R the low byte).
+    ps2host::GameText icon;
+    icon.image = std::vector<std::uint32_t>(4 * 4, 0xFF0000FFu);      // opaque red
+    icon.image_w = 4;
+    icon.image_h = 4;
+    icon.x = 0.5f;
+    icon.y = 0.5f;
+    icon.width = 0.2f;
+    icon.height = 0.1f;
+    Check(ps2host::DrawGameTexts({icon}, w, h, &px), "a picture drawn");
+    Check(box(205, 155, 275, 175, 0xFF0000u) > 1000 && box(0, 0, 190, 140, 0xFF0000u) == 0,
+          "the picture in its rectangle, in its colours");
+    // Drawn again over the last drawing, cleared only within its box (a pulsing icon, ShowGameTexts): the same
+    // picture as drawn fresh - each step, texts and a picture moving and growing.
+    std::vector<std::uint32_t> kept;
+    int kept_box[4] = {0, 0, 0, 0};
+    bool same = true;
+    for (int step = 0; step < 6; ++step) {
+        ps2host::GameText pulse = icon;
+        pulse.width = 0.1f + 0.03f * step;
+        pulse.height = 0.05f + 0.02f * step;
+        pulse.x = 0.6f - 0.05f * step;
+        std::vector<ps2host::GameText> list = step % 3 == 2 ? std::vector<ps2host::GameText>{pulse}
+                                                            : std::vector<ps2host::GameText>{texts[step % 2], pulse};
+        if (step == 4) list = {texts[0]};
+        std::vector<std::uint32_t> fresh;
+        same = same && ps2host::DrawGameTexts(list, w, h, &fresh) &&
+               ps2host::DrawGameTexts(list, w, h, &kept, kept_box) && kept == fresh;
+        int outside = 0;        // nothing drawn outside the box it gave
+        for (std::uint32_t y = 0; y < h; ++y)
+            for (std::uint32_t x = 0; x < w; ++x)
+                if (fresh[std::size_t(y) * w + x] && (int(x) < kept_box[0] || int(x) >= kept_box[2] ||
+                                                      int(y) < kept_box[1] || int(y) >= kept_box[3]))
+                    ++outside;
+        same = same && outside == 0;
+    }
+    Check(same, "drawn again cleared only within the last box: the same as drawn fresh");
 }
 
 void BiosIsReadOnly() {
@@ -904,6 +942,30 @@ void RecompOptionsPagesNavigate() {
     Check(left, "SetTopLines(false, false): no LANGUAGE, no BUTTON MAPPING on the top page");
     options::SetTopLines(true, true);
     Check(options::Lines(options::kTop).back().kind == options::Kind::kButtonMapping, "SetTopLines(true, true): as before");
+    // OPTION-P (the maintainer 2026-12-10): BUTTON ICONS on its page, the group on the top page - only
+    // where the port replaces the game's symbols.
+    auto has_group = [](int page) {
+        for (const auto& l : options::Lines(options::kTop))
+            if (l.kind == options::Kind::kGroup && l.arg == page) return true;
+        return false;
+    };
+    auto on_page = [](int page, const std::string& label) {
+        for (const auto& l : options::Lines(page))
+            if (l.label == label) return true;
+        return false;
+    };
+    Check(has_group(options::kOptionP) && !has_group(options::kRender), "OPTION-P on the top page, RENDERING gone");
+    Check(on_page(options::kOptionP, "SHADER COMPILE") && on_page(options::kOptionP, "TEXTURE FILTERING") &&
+              !on_page(options::kRate, "CORE HINTS"),
+          "OPTION-P: RENDERING's lines; CORE HINTS off PERFORMANCE");
+    Check(!on_page(options::kOptionP, "BUTTON ICONS"), "no symbols replaced: no BUTTON ICONS");
+    ps2host::prompts::SetSymbolColours({{0x9999FFu, 14}});
+    const auto own = options::Lines(options::kOptionP);
+    const bool icons = !own.empty() && own[0].label == "BUTTON ICONS" && own[0].value == "AUTO";
+    Check(icons &&
+              std::string(options::PageName(options::kOptionP)) == "OPTION-P",
+          "symbols replaced: OPTION-P with BUTTON ICONS (AUTO)");
+    ps2host::prompts::SetSymbolColours({});
 }
 
 // The guest's blank rate (GuestHz): NTSC's virtual-clock grid exactly by default and for 59.94, a port's 120 Hz
@@ -1608,6 +1670,58 @@ void VuLanesAreTheModel() {
     Check(wrong == 0, what);
 }
 
+#if PS2RT_VU_SSE
+// A chain of macro FMACs (MacroChain: an operand an op before it wrote taken as clean, chain::KnownAt) gives what
+// the same ops one at a time (Cop2) give - registers, ACC, MAC and STATUS - on operands rich in denormals,
+// infinities and NaNs: God of War II's chains, ACC through MULA / MADDA, MAX's result (not known clean), a field
+// written alone then read whole and as a broadcast.
+template <u64... Ops>
+u32 ChainDiffers(u32& seed) {
+    auto context = std::make_unique<lifted::Context>(), single = std::make_unique<lifted::Context>();
+    auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    auto value = [&]() -> u32 {
+        const u32 r = next(), sign = r & 0x80000000u;
+        switch ((r >> 8) % 6) {
+            case 0: return sign | (r & 0x007FFFFFu);                        // denormal
+            case 1: return sign | 0x7F800000u | ((r >> 4) & 1);             // infinity, NaN
+            case 2: return sign | 0x7F000000u | (next() & 0x007FFFFFu);     // near the top
+            case 3: return sign | 0x3F800000u | (next() & 0x007FFFFFu);     // about one
+            default: return next();
+        }
+    };
+    u32 wrong = 0;
+    for (int i = 0; i < 20000; ++i) {
+        for (auto& v : context->vf) for (u32& lane : v) lane = value();
+        for (u32 lane = 0; lane < 4; ++lane) context->vf[0][lane] = lane == 3 ? 0x3F800000u : 0;
+        for (u32& lane : context->vacc) lane = value();
+        context->vc[16] = next() & 0xFFFu;
+        context->vc[17] = next() & 0xFFu;
+        *single = *context;
+        lifted::MacroChain<Ops...>(*context);
+        for (u64 op : {Ops...}) (op >> 32) & 1 ? lifted::Cop2NoFlags(*single, u32(op)) : lifted::Cop2(*single, u32(op));
+        if (std::memcmp(context->vf, single->vf, sizeof context->vf) != 0 ||
+            std::memcmp(context->vacc, single->vacc, sizeof context->vacc) != 0 ||
+            context->vc[16] != single->vc[16] || context->vc[17] != single->vc[17])
+            ++wrong;
+    }
+    return wrong;
+}
+
+void MacroChainIsItsOpsOneAtATime() {
+    u32 seed = 1210, wrong = 0;
+    wrong += ChainDiffers<0x14BE11058ull, 0x4BE308A8ull>(seed);    // vmulx.xyzw; vadd.xyzw
+    wrong += ChainDiffers<0x14A21086Cull, 0x14BE1106Cull, 0x14BE108EAull, 0x14B031881ull, 0x14B031082ull>(seed);
+    wrong += ChainDiffers<0x14BE129BCull, 0x14BE120BDull, 0x14BE118BEull, 0x4BE1104Bull>(seed);    // MULA, MADDA ...
+    wrong += ChainDiffers<0x14BE20858ull, 0x14BE1212Cull, 0x14BEA2128ull, 0x14BE9286Cull, 0x14BE918ACull,
+                          0x4BE921ACull>(seed);
+    wrong += ChainDiffers<0x4BE208EBull, 0x4BE31928ull>(seed);      // vmax.xyzw vf3, vf1, vf2; vadd.xyzw vf4, vf3, vf3
+    wrong += ChainDiffers<0x4B012968ull, 0x4BE529AAull, 0x4A8531C0ull>(seed);   // vadd.x vf5; vmul vf6, vf5, vf5; vaddx.y
+    char what[96];
+    std::snprintf(what, sizeof what, "a macro FMAC chain is its ops one at a time (%u of 120000 differ)", wrong);
+    Check(wrong == 0, what);
+}
+#endif
+
 // The VU adder drops an operand 25 or more exponents below the other (ps2autotests vu/games/triace: ADDi of
 // 0xB3E2A618 and 53.1 is 53.1, 0x42546666 - round toward zero of the exact sum gave 0x42546665), the scalar model
 // and the lanes alike, in a VU run's rounding; an operand 24 exponents below still counts.
@@ -1637,6 +1751,240 @@ void VuAdderDropsAFarSmallerOperand() {
 
 // libmc2's handlers over a directory (mc2.h): a save made and read back, the
 // listing the game's "open" reads sizes from, the answers it maps to errors.
+// Keyboard & mouse prompts (prompts.h): the built-in icons decode, keys and mouse buttons have theirs - or,
+// while no icon set is chosen, none at all and nothing fails.
+void PromptIcons() {
+    namespace prompts = ps2host::prompts;
+    {
+        // A texture's cells painted over (texture_pack::SetCells: God of War II's symbols in its shell atlas).
+        namespace pack = ps2host::texture_pack;
+        pack::Name name;
+        name.texture = 0x1234ABCDull;
+        name.bits = 0x2A0;
+        pack::Cell cell;
+        cell.x = 1, cell.y = 1, cell.w = 2, cell.h = 1;
+        cell.rgba = {0x80FF0000u, 0x8000FF00u};
+        std::vector<pack::Cell> got;
+        Check(pack::SetCells(name.Text(), {cell}) && pack::CellsFor(name, &got) && got.size() == 1,
+              "texture pack: cells kept by name");
+        std::vector<u32> texels(4 * 2, 0x80FFFFFFu);
+        pack::PaintCells(got, &texels, 4, 2);
+        Check(texels[5] == 0x80FF0000u && texels[6] == 0x8000FF00u && texels[4] == 0x80FFFFFFu &&
+                  texels[1] == 0x80FFFFFFu,
+              "texture pack: cells painted into their rectangle alone");
+        Check(pack::SetCells(name.Text(), {}) && !pack::CellsFor(name, &got), "texture pack: cells cleared");
+        // Read back (P1 2026-12-11): an override's whole class, unless pinned to its TBPs.
+        pack::Name mapped;
+        mapped.texture = 0x5678ull;
+        mapped.bits = 0x1994;                                   // T4 (0x14), 64x64
+        Check(pack::SetOverride(mapped.Text(), pack::MakeImage({0xFFFFFFFFu}, 1, 1)) && pack::ReadBack(0x1994, 0x100) &&
+                  !pack::ReadBack(0x1993, 0x3D0),
+              "texture pack: an override's class read back anywhere");
+        Check(pack::ReadBackOnlyAt(mapped.Text(), {0x3D0}) && pack::ReadBack(0x1994, 0x3D0) &&
+                  !pack::ReadBack(0x1994, 0x100) && !pack::ReadBack(0x1994, 0x3E0),
+              "texture pack: a pinned override read back only at its TBP");
+        pack::ReadBackOnlyAt(mapped.Text(), {});
+        pack::ClearOverrides();
+        Check(!pack::ReadBack(0x1994, 0x3D0), "texture pack: no override, no read-back");
+        // A tint (P1 2026-12-11: God of War II's Circle ring): kept by name, its class wanted, pinned as an override.
+        pack::Name ring;
+        ring.texture = 0x17988ull;
+        ring.bits = 0x1993;                                     // T8 (0x13), 64x64
+        u32 reference = 0;
+        Check(pack::SetTint(ring.Text(), 0x808080, 0xED) && pack::TintFor(ring, &reference) == 0x808080 &&
+                  reference == 0xED && pack::Wanted(0x1993) && pack::ReadBack(0x1993, 0x3A40),
+              "texture pack: a tint kept by name, its class wanted");
+        Check(pack::ReadBackOnlyAt(ring.Text(), {0x3A40}) && pack::ReadBack(0x1993, 0x3A40) &&
+                  !pack::ReadBack(0x1993, 0x100),
+              "texture pack: a pinned tint read back only at its TBP");
+        pack::ReadBackOnlyAt(ring.Text(), {});
+        Check(pack::SetTint(ring.Text(), -1) && pack::TintFor(ring, &reference) == -1 && !pack::Wanted(0x1993),
+              "texture pack: a tint cleared");
+    }
+    const prompts::Icon* k = prompts::IconOfSource(0x25);              // K
+    if (!k) {
+        Check(!prompts::IconOfSource(ps2host::bind::kMouseSource + 1) && !prompts::IconFor(13),
+              "prompts: no icon set, no icons");
+        return;
+    }
+    Check(k->name == "keyboard_k" && k->width && k->height && k->rgba.size() == std::size_t(k->width) * k->height,
+          "prompts: K's icon");
+    const prompts::Icon* up = prompts::IconOfSource(0xE048);
+    Check(up && up->name == "keyboard_arrow_up", "prompts: an extended key's icon");
+    const prompts::Icon* left = prompts::IconOfSource(ps2host::bind::kMouseSource + 1);
+    Check(left && left->name == "mouse_left", "prompts: the left mouse button's icon");
+    // The side buttons: Option P's own two (mouse4 back: the lower marked, mouse5 forward: the upper).
+    const prompts::Icon* back = prompts::IconOfSource(ps2host::bind::kMouseSource + 4);
+    const prompts::Icon* forward = prompts::IconOfSource(ps2host::bind::kMouseSource + 5);
+    Check(back && back->name == "mouse_side_back" && forward && forward->name == "mouse_side_forward" &&
+              back->rgba != forward->rgba,
+          "prompts: the side buttons' own icons");
+    bool all = true;
+    for (u16 code = 0x01; code <= 0x58; ++code)
+        if (const prompts::Icon* icon = prompts::IconOfSource(code)) all = all && !icon->rgba.empty();
+    Check(all && !prompts::IconOfSource(0x7F), "prompts: every mapped key decodes, an unknown one has none");
+    // A template forced (PS2HOST_PROMPT_ICONS, "auf ansage"): each controller family's icon for Cross (14).
+    auto forced = [](const char* value) {
+#ifdef _WIN32
+        _putenv_s("PS2HOST_PROMPT_ICONS", value);
+#else
+        setenv("PS2HOST_PROMPT_ICONS", value, 1);
+#endif
+        prompts::Update();
+        return prompts::IconFor(14);
+    };
+    const prompts::Icon *xbox = forced("xbox"), *steam = forced("steam"), *nintendo = forced("switch2");
+    const prompts::Icon* game = forced("playstation");
+    Check(xbox && steam && nintendo && xbox->name == "cross" && xbox->rgba != nintendo->rgba && !game &&
+              prompts::CurrentTemplate() == prompts::Template::kGame,
+          "prompts: the forced templates' icons, the PlayStation's the game's own");
+    // TintTexture's colour: the icon's own (not its dark fill), none in the game's template.
+    {
+        const std::int32_t in_game = prompts::TintOf(13);
+        forced("switch2");
+        const std::int32_t in_switch = prompts::TintOf(13);
+        const std::int32_t behind = prompts::TintOf(13, prompts::TintSource::kBackground);
+        Check(behind >= 0 && std::max({behind >> 16 & 0xFF, behind >> 8 & 0xFF, behind & 0xFF}) < 0x60,
+              "prompts: a tint from the icon's background is its dark fill");
+        std::printf("  (background tint for Circle: switch2 %06X)\n", unsigned(behind));
+        // TintColour: an untextured colour takes the tint while the template has the icon, none in the game's.
+        prompts::TintColour(0xC9530B, 13, prompts::TintSource::kBackground);
+        prompts::Update();
+        Check(prompts::ColourTintOf(0xC9, 0x53, 0x0B) == behind && prompts::ColourTintOf(0xC9, 0x53, 0x0C) == -1 &&
+                  prompts::SymbolsWanted(),
+              "prompts: a tinted colour in a controller's template");
+        forced("playstation");
+        Check(prompts::ColourTintOf(0xC9, 0x53, 0x0B) == -1, "prompts: no tinted colour in the game's template");
+        prompts::TintColour(0xC9530B, -1);
+        forced("switch2");
+        Check(prompts::ColourTintOf(0xC9, 0x53, 0x0B) == -1, "prompts: a tinted colour cleared");
+        forced("xbox");
+        const std::int32_t in_xbox = prompts::TintOf(13);
+        forced("playstation");
+        const auto bright = [](std::int32_t c) {
+            return std::max({c >> 16 & 0xFF, c >> 8 & 0xFF, c & 0xFF}) >= 0x60;
+        };
+        std::printf("  (tint for Circle: switch2 %06X, xbox %06X)\n", unsigned(in_switch), unsigned(in_xbox));
+        Check(in_game == -1 && in_switch >= 0 && in_xbox >= 0 && bright(in_switch) && bright(in_xbox),
+              "prompts: a tint's colour from the template's icon, none in the game's");
+    }
+    // A Steam grip bound (bind::PadExtraSource): it presses its input, it reads back from its text, and the Steam
+    // template has its icon (the Xbox one none).
+    {
+        namespace bind = ps2host::bind;
+        bind::Map grip;
+        bind::Parse(bind::Kind::kPad, "cross: l4", bind::Map{}, &grip);
+        u16 held = 0;
+        u8 pressure[16] = {};
+        bind::ApplyPad(grip, &held, pressure, u8(1u << bind::kExtraL4));
+        Check(grip.src[14][0] == bind::PadExtraSource(bind::kExtraL4) && held == (1u << 14) && pressure[14] == 0xFF &&
+                  bind::SourceName(bind::Kind::kPad, grip.src[14][0]) == "l4",
+              "binding: a back grip presses Cross, named l4");
+        // Dark (the maintainer 2026-12-09): most of an icon's shape near-black, its letter white; an Xbox face's
+        // ring coloured (A green). PS2HOST_TEST_PROMPT_PREVIEW=<file.ppm>: a strip of them on grey, to look at.
+        auto counts = [](const prompts::Icon* icon, int* dark, int* white, int* green) {
+            *dark = *white = *green = 0;
+            for (u32 c : icon->rgba) {
+                if ((c >> 24) < 200) continue;
+                const u32 r = c & 0xFF, g = c >> 8 & 0xFF, b = c >> 16 & 0xFF;
+                *dark += r < 40 && g < 40 && b < 40, *white += r > 220 && g > 220 && b > 220;
+                *green += g > 120 && r < 120 && b < 120;
+            }
+        };
+        int kd = 0, kw = 0, kg = 0, ad = 0, aw = 0, ag = 0;
+        const prompts::Icon* key_k = prompts::IconOfSource(0x25);
+        counts(key_k, &kd, &kw, &kg);
+        counts(prompts::IconOfInput(prompts::Template::kXbox, 14), &ad, &aw, &ag);
+        Check(kd > kw && kw > 50 && ad > 50 && ag > 50, "prompts: dark icons, white letters, Xbox A's ring green");
+        if (const char* preview = std::getenv("PS2HOST_TEST_PROMPT_PREVIEW")) {
+            std::vector<const prompts::Icon*> row = {key_k, prompts::IconOfSource(0x39),
+                                                     prompts::IconOfSource(bind::kMouseSource + 1),
+                                                     prompts::IconOfSource(bind::kMouseSource + 4)};
+            for (int i : {14, 13, 15, 12, 10, 8, 0, 1, 4}) row.push_back(prompts::IconOfInput(prompts::Template::kXbox, i));
+            for (int i : {16, 20, 21}) row.push_back(prompts::IconOfInput(prompts::Template::kSteam, i));
+            for (int i : {14, 13, 10, 1}) row.push_back(prompts::IconOfInput(prompts::Template::kSwitch2, i));
+            const u32 cell = 64, width = cell * u32(row.size());
+            std::FILE* f = std::fopen(preview, "wb");
+            if (f) {
+                std::fprintf(f, "P6 %u %u 255\n", unsigned(width), unsigned(cell));
+                for (u32 y = 0; y < cell; ++y)
+                    for (u32 x = 0; x < width; ++x) {
+                        const prompts::Icon* icon = row[x / cell];
+                        u32 c = 0;
+                        if (icon) {
+                            const u32 ix = (x % cell) * icon->width / cell, iy = y * icon->height / cell;
+                            c = icon->rgba[std::size_t(iy) * icon->width + ix];
+                        }
+                        const float a = float(c >> 24) / 255.0f;
+                        const unsigned char px[3] = {u8(0x48 * (1 - a) + float(c & 0xFF) * a),
+                                                     u8(0x5A * (1 - a) + float(c >> 8 & 0xFF) * a),
+                                                     u8(0x44 * (1 - a) + float(c >> 16 & 0xFF) * a)};
+                        std::fwrite(px, 1, 3, f);
+                    }
+                std::fclose(f);
+            }
+        }
+        // Untextured symbols by colour (SetSymbolColours): X's blue and a darker tint of it (a fade) are Cross, the
+        // black edge -2, another colour none; nothing while the template is the game's own.
+        prompts::SetSymbolColours({{0x9999FF, 14}, {0xCC4B00, 13}});
+        forced("xbox");
+        const bool wanted = prompts::SymbolsWanted();
+        const int blue = prompts::SymbolInputOf(0x99, 0x99, 0xFF), faded = prompts::SymbolInputOf(0x89, 0x89, 0xE5);
+        const int orange = prompts::SymbolInputOf(0xCC, 0x4B, 0x00), edge = prompts::SymbolInputOf(0, 0, 0);
+        const int other = prompts::SymbolInputOf(0x20, 0xC0, 0x20);
+        forced("playstation");
+        Check(wanted && blue == 14 && faded == 14 && orange == 13 && edge == -2 && other == -1 &&
+                  !prompts::SymbolsWanted() && prompts::SymbolInputOf(0x99, 0x99, 0xFF) == -1,
+              "prompts: untextured symbols by colour, their fades and edges; none for the game's own");
+        prompts::SetSymbolColours({});
+        // Lettered plates (SetPlateRules): the plate's colour, its rim's texture, a letter by its cell; the label.
+        {
+            prompts::PlateRule rule;
+            rule.plate_rgb = 0x161616;
+            rule.rims = {{0x1502, 0x13, 64, 8}};
+            rule.letters = {{{0x3800, 0x14, 256, 256}, 0, 0, 10, 10, 'L'}, {{0x3800, 0x14, 256, 256}, 10, 0, 10, 10, '1'}};
+            rule.labels = {{"L1", 10}};
+            rule.shadow_rgb = 0x080808;
+            prompts::SetPlateRules({rule});
+            forced("xbox");
+            int which = -1;
+            char letter = 0;
+            const int plate = prompts::PlateKindOf(false, 0, 0, 0, 0, 0x16, 0x16, 0x16, 0, 0, 0, 0, &which, &letter);
+            const int rim = prompts::PlateKindOf(true, 0x1502, 0x13, 64, 8, 0x53, 0x53, 0x53, 0, 0, 64, 8, &which, &letter);
+            const int l = prompts::PlateKindOf(true, 0x3800, 0x14, 256, 256, 0x80, 0x80, 0x80, 2, 1, 8, 9, &which, &letter);
+            const char got = letter;
+            const int brown = prompts::PlateKindOf(true, 0x3800, 0x14, 256, 256, 0x32, 0x26, 0x14, 2, 1, 8, 9, &which, &letter);
+            const int shade = prompts::PlateKindOf(true, 0x3800, 0x14, 256, 256, 8, 8, 8, 12, 1, 18, 9, &which, &letter);
+            // An atlas known by its texels' hash: any TBP, the hash asked.
+            {
+                prompts::PlateRule hashed = rule;
+                for (prompts::PlateLetter& x : hashed.letters) x.atlas.hash = 0x57CC7D522625B4AAull;
+                prompts::SetPlateRules({hashed});
+                std::uint64_t (*same)(void*) = [](void*) -> std::uint64_t { return 0x57CC7D522625B4AAull; };
+                std::uint64_t (*other)(void*) = [](void*) -> std::uint64_t { return 1; };
+                const int moved = prompts::PlateKindOf(true, 0x3580, 0x14, 256, 256, 0x80, 0x80, 0x80, 2, 1, 8, 9, &which,
+                                                       &letter, same, nullptr);
+                const int stranger = prompts::PlateKindOf(true, 0x3580, 0x14, 256, 256, 0x80, 0x80, 0x80, 2, 1, 8, 9,
+                                                          &which, &letter, other, nullptr);
+                Check(moved == 3 && stranger == 0, "prompts: a plate atlas by its texels' hash, wherever it lies");
+                prompts::SetPlateRules({rule});
+            }
+            Check(plate == 1 && rim == 2 && l == 3 && got == 'L' && brown == 0 && shade == 4 && prompts::PlateInputOf(0, "L1") == 10 &&
+                      prompts::PlateInputOf(0, "R1") == -1,
+                  "prompts: a lettered plate's piece, rim and letter; its label's input; the game's other text not");
+            prompts::SetPlateRules({});
+        }
+        forced("steam");
+        // Xbox and Steam one set (the maintainer 2026-12-10): the grips in both, the same faces.
+        Check(prompts::IconOfInput(prompts::Template::kSteam, 16) &&
+                  prompts::IconOfInput(prompts::Template::kXbox, 16) == prompts::IconOfInput(prompts::Template::kSteam, 16) &&
+                  prompts::IconOfInput(prompts::Template::kSteam, 14)->rgba == xbox->rgba,
+              "prompts: XBOX = the Steam set - grips, its faces the Xbox Series'");
+    }
+    forced("");
+    prompts::Update();
+}
+
 void MemoryCardKeepsSaves() {
     namespace mc2 = ps2host::mc2;
     namespace fs = std::filesystem;
@@ -1661,6 +2009,62 @@ void MemoryCardKeepsSaves() {
     generated::Write32(kBuffer, 7);
     Check(call(mc2::GetInfo) == 0x81010013 && ps2host::GuestMemory().Read(kBuffer, 4) == 0,
           "memory card: none in slot 2");
+    c.r[4] = 1;
+    name("SLOT2");
+    c.r[6] = 0x8427;
+    Check(call(mc2::Create) == 0x81010013, "memory card: nothing made in an empty slot 2");
+    {
+        // A card in slot 2 (God of War II's full card moved there, 12-09): its own directory, slot 1's apart.
+        const fs::path card2 = fs::temp_directory_path() / "ps2host_tests_memcard2";
+        fs::remove_all(card2, error);
+        mc2::SetCardDirectory(card2.u8string(), 1);
+        c.r[4] = 1;
+        c.r[5] = kBuffer;
+        Check(call(mc2::GetInfo) == 0x81010013, "memory card: slot 2's place named, no card there yet");
+        fs::create_directories(card2, error);                 // a card moved in
+        c.r[4] = 1;
+        c.r[5] = kBuffer;
+        Check(call(mc2::GetInfo) == 0 && ps2host::GuestMemory().Read(kBuffer, 4) == 2, "memory card: one in slot 2");
+        name("SLOT2");
+        c.r[6] = 0x8427;
+        Check(call(mc2::Create) == 0 && fs::is_directory(card2 / "SLOT2", error) &&
+                  !fs::exists(card / "SLOT2", error),
+              "memory card: slot 2 writes its own directory");
+        c.r[4] = 0;
+        name("SLOT2");
+        c.r[6] = 0;
+        Check(call(mc2::Lookup) == 0x81010002, "memory card: slot 1 does not see slot 2's");
+        mc2::SetCardDirectory("", 1);
+        fs::remove_all(card2, error);
+    }
+    {
+        // The rotation (Option P, 12-09): a full card 1 to slot 2, slot 2's to the archive, card 1 new and empty.
+        const fs::path root = fs::temp_directory_path() / "ps2host_tests_rotate";
+        fs::remove_all(root, error);
+        const fs::path one = root / "memcard", two = root / "memcard2", archive = root / "memcard_archive";
+        fs::create_directories(one / "A", error);
+        mc2::SetCardDirectory(one.u8string());
+        mc2::SetCardDirectory("", 1);
+        mc2::CardLimits limits;
+        limits.saves = 2;
+        Check(!mc2::RotateIfFull(limits) && fs::is_directory(one / "A", error), "memory card: 1 of 2 saves stays");
+        fs::create_directories(one / "B", error);
+        Check(mc2::RotateIfFull(limits) && fs::is_directory(two / "B", error) && fs::is_directory(one, error) &&
+                  fs::is_empty(one, error),
+              "memory card: full card 1 moves to slot 2, a new one in slot 1");
+        fs::create_directories(one / "C", error);
+        fs::create_directories(one / "D", error);
+        std::size_t archived = 0;
+        const bool moved = mc2::RotateIfFull(limits);
+        for (auto it = fs::directory_iterator(archive, error); !error && it != fs::directory_iterator();
+             it.increment(error))
+            archived += fs::is_directory(it->path() / "B", error) ? 1 : 0;
+        Check(moved && archived == 1 && fs::is_directory(two / "D", error) && !fs::exists(two / "B", error),
+              "memory card: slot 2's card kept in the archive, card 1 in slot 2");
+        mc2::SetCardDirectory("", 1);
+        mc2::SetCardDirectory(card.u8string());
+        fs::remove_all(root, error);
+    }
     c.r[4] = 0;
     name("SAVE");
     c.r[6] = 0x8427;
@@ -1867,6 +2271,22 @@ void McservKeepsSaves() {
               ps2host::GuestMemory().Read(kInfo + 0x90, 4) == 1,
           "mcserv: a new formatted PS2 card the first time");
     Check(result(0x01, info) == 0, "mcserv: the same card after that");
+    {
+        // Port 2 with a card (Option P's rotation moved one there, 12-09): its own directory, port 1's apart.
+        const fs::path card2 = fs::temp_directory_path() / "ps2host_tests_mcserv2";
+        fs::remove_all(card2, error);
+        fs::create_directories(card2, error);
+        mc2::SetCardDirectory(card2.u8string(), 1);
+        Check(result(0x01, slot2) == -1 && ps2host::GuestMemory().Read(kInfo, 4) == 2, "mcserv: a card in port 2");
+        std::vector<u8> mkdir2 = request(0x414);
+        put(mkdir2, 0, 1);
+        put(mkdir2, 8, 0x40);
+        path(mkdir2, "/PORT2");
+        Check(result(0x02, mkdir2) == 0 && fs::is_directory(card2 / "PORT2", error) && !fs::exists(card / "PORT2", error),
+              "mcserv: port 2 writes its own card");
+        mc2::SetCardDirectory("", 1);
+        fs::remove_all(card2, error);
+    }
 
     Check(open("/BESLES-50111ZOE", 0x40) == 0 && fs::is_directory(card / "BESLES-50111ZOE"),
           "mcserv: the save directory made");
@@ -2320,6 +2740,14 @@ void BindingsReadWriteAndMove() {
     Map again;
     ok = ok && Parse(Kind::kKeyboard, Format(Kind::kKeyboard, m, kd), kd, &again) && std::memcmp(&again, &m, sizeof m) == 0;
     ok = ok && !Parse(Kind::kKeyboard, "cross:south", kd, &m) && !Parse(Kind::kPad, "lleft:cross", pd, &m);
+    // KEYBOARD & MOUSE (2026-12-08): mouse buttons as keyboard sources, the right stick and DODGE (Left Shift).
+    ok = ok && kd.src[kDodge][0] == 0x2A && kd.src[kRStickLeft][0] == 0;
+    ok = ok && Parse(Kind::kKeyboard, "square:mouse1,triangle:mouse2,r1:mouse4+sc18,rleft:sc24", kd, &m) &&
+         m.src[15][0] == kMouseSource + 1 && m.src[12][0] == kMouseSource + 2 && m.src[11][0] == kMouseSource + 4 &&
+         m.src[11][1] == 0x18 && m.src[kRStickLeft][0] == 0x24;
+    ok = ok && Format(Kind::kKeyboard, m, kd) == "r1:mouse4+sc18,triangle:mouse2,square:mouse1,rleft:sc24";
+    ok = ok && !Parse(Kind::kKeyboard, "square:mouse6", kd, &m) && !Parse(Kind::kPad, "square:mouse1", pd, &m);
+    ok = ok && MouseBit(kMouseSource + 1) == 1u && MouseBit(kMouseSource + 2) == 4u && MouseBit(kMouseSource + 3) == 2u;
     // A controller: Cross from the Square button's place, Square from nothing; L2 from R1's place.
     ok = ok && Parse(Kind::kPad, "cross:square,square:none,l2:r1", pd, &m);
     u16 buttons = u16((1u << 15) | (1u << 11));                     // Square and R1 held
@@ -2568,6 +2996,43 @@ void SpuRoutesCore0ThroughCore1() {
     spu.Advance(1000, [](Spu2::u32) {});
     spu.Advance(2000, [](Spu2::u32) {});
     Check(!heard.empty() && heard.back() == 0, "SPU2: the external bits keep the sound-data input out");
+}
+
+// SPEECH (God of War II's voice slider, 2026-12-10): a voice playing SPU RAM tagged speech is scaled by
+// SetSpeechGain, an untagged one not; 100 % is the original exactly, and a Write clears the tag.
+void SpuScalesSpeechVoices() {
+    using ps2host::iop::Spu2;
+    auto play = [](bool tag, Spu2::u32 percent, bool rewrite) {
+        Spu2 spu;
+        Spu2::u8 loop[16] = {0x00, 0x07};
+        for (int i = 2; i < 16; ++i) loop[i] = 0x11;
+        spu.Write(0x5000, loop, 16);
+        if (tag) spu.TagSpeech(0x5000, 16, true);
+        if (rewrite) spu.Write(0x5000, loop, 16);
+        spu.SetSpeechGain(percent);
+        std::vector<Spu2::s16> heard;
+        spu.SetOutput([&](const Spu2::s16* frames, Spu2::u32 count) { heard.assign(frames, frames + 2 * count); });
+        spu.SetAddr(0x2000, 0x5000);
+        spu.SetParam(0x0000, 0x3FFF);
+        spu.SetParam(0x0100, 0x3FFF);
+        spu.SetParam(0x0200, 0x1000);
+        spu.SetParam(0x0300, 0x000F);
+        spu.SetParam(0x0400, 0x1FC0);
+        spu.SetParam(0x0D01, 0x7FFF);
+        spu.SetParam(0x0E01, 0x7FFF);
+        spu.SetSwitch(0x1800, 1);
+        spu.SetSwitch(0x1A00, 1);
+        spu.SetSwitch(0x1500, 1);
+        spu.Advance(1000, [](Spu2::u32) {});
+        spu.Advance(2000, [](Spu2::u32) {});
+        return heard.size() == 96 ? int(heard[90]) : -1;
+    };
+    const int plain = play(false, 100, false), plain_200 = play(false, 200, false);
+    const int speech_100 = play(true, 100, false), speech_200 = play(true, 200, false), speech_50 = play(true, 50, false);
+    Check(plain > 1000 && plain_200 == plain && speech_100 == plain, "SPU2 speech: untagged voices and 100 % as before");
+    Check(speech_200 > plain * 19 / 10 && speech_50 > plain * 4 / 10 && speech_50 < plain * 6 / 10,
+          "SPU2 speech: a tagged voice at 200 % and 50 %");
+    Check(play(true, 200, true) == plain, "SPU2 speech: a Write over it clears the tag");
 }
 
 // A voice's samples go through the hardware's Gaussian interpolation, whose
@@ -3132,6 +3597,7 @@ int main() {
 #endif
     VifRunsMicroprogramsOnAVu();
     MemoryCardKeepsSaves();
+    PromptIcons();
     McservKeepsSaves();
     CdReadsDvdDualInfo();
     DiscFindsLayer1Files();
@@ -3140,6 +3606,11 @@ int main() {
     VuLanesAreTheModel();
     VuAdderDropsAFarSmallerOperand();
     VuCompiledIsTheInterpreter();
+#if PS2RT_VU_SSE
+    // On a thread of its own, as the EE's: the macro ops restore the mode their thread had at its first one
+    // (ps2rt::OwnFpModes), and this thread's tests change it in between.
+    std::thread(MacroChainIsItsOpsOneAtATime).join();
+#endif
     VuFastIsTheExactButFlags();
     VuTimingIsVisible();
     VuFlagsOfAResultIntoVf0();
@@ -3158,6 +3629,7 @@ int main() {
     SpuReverbHasNoImage();
     SpuInterpolatesAsTheHardware();
     SpuRoutesCore0ThroughCore1();
+    SpuScalesSpeechVoices();
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -69,7 +69,9 @@
 
 #include "ps2host/gs.h"
 #include "ps2host/gs_aa1.h"
+#include "game_text.h"
 #include "ps2host/profile.h"
+#include "ps2host/prompts.h"
 #include "ps2host/run.h"
 #include "ps2host/timeline.h"
 #include "ps2host/settings.h"
@@ -198,7 +200,9 @@ struct Cached {
     // the pack's generation (Tab turns it on and off).
     bool replaced = false, pack_pending = false;
     texture_pack::Name pack_name;
-    u64 replacement = 0;            // the renderer's image for it (texture_pack::Image::id)
+    std::int32_t tint = -1;         // texture_pack::TintFor's, as named (-1 none): its draws' vertex colour
+    u32 tint_reference = 0x80;
+    u64 replacement = 0;           // the renderer's image for it (texture_pack::Image::id)
     u64 pack_generation = 0;
     u32 begin = 0, end = 0;
     // Blocks [0, wrap_end) it reads past the end of local memory, where the GS's
@@ -222,6 +226,16 @@ struct Cached {
     u64 decoded_serial = 0;         // Bridge::serial when decoded
     u64 content = 0;                // a hash of its blocks when decoded
     bool decoded = false;
+    // Other contents decoded under this key (CachedTexture, PS2HOST_GPU_TEXTURE_KEEP=0 off): a game that sends
+    // several textures through the same memory in a picture had each decoded again at every turn - God of War II's
+    // fight, 97 % of its decodes texels decoded before under the same key, a render pass broken by each (P 12-10).
+    // Their images kept (kKept at most, the oldest let go), taken back when the memory holds that content again.
+    struct Kept {
+        u64 content = 0, renderer_key = 0;
+        u32 dec_w = 0, dec_h = 0, dec_wrap_end = 0, wrap_end = 0;
+    };
+    static constexpr std::size_t kKept = 4;
+    std::vector<Kept> kept;
     // The images whose blocks it can share (all they could ever cover), as of
     // `owned_seen` images: images are only ever added, and live as long as
     // the bridge.
@@ -342,6 +356,8 @@ struct Bridge {
     // GPU decodes (tier N's partial ones among them): count, texels decoded, texels a whole decode would take.
     u64 partial_texels[3] = {};
     u64 unchanged = 0;              // textures invalidated whose texels proved the same
+    u64 taken_back = 0;             // of those, other texels than its image's, an image kept under its key (Cached::kept)
+    u64 kept_let_go = 0;            // kept images let go at Cached::kKept
     u64 gpu_decodes = 0;            // textures decoded on the GPU from its copy of local memory
     u64 replacements = 0;           // a texture pack's in their place (texture_pack.h)
     // The CLUT, in rows of 16 entries (bit r for row r): which the GS model
@@ -1883,9 +1899,597 @@ bool DecodeExtent(const gs::Context& c, u32 tw, u32 th, u32 levels, const ps2gpu
 
 std::atomic<bool> g_palette_baked_default{false};   // SetPaletteBakedDefault (a port's): CachedTexture's `baked`
 
+/* PS2HOST_GS_DRAW_PROBE=x0,y0,x1,y1[@first[-last]]: every draw overlapping that rectangle of the picture (GS pixels,
+   after XYOFFSET) in those frames, one line each per frame and texture: where it drew, TEX0 (TBP TBW PSM TW TH CBP
+   CPSM CSA), the texels it read and the texture's pack name - and that texture, decoded WHOLE, once to
+   <PS2HOST_GS_DRAW_PROBE_DIR, else PS2HOST_TEXTURE_DUMP, else .>/<name>_full.bmp. To find which texture and cell a
+   symbol on screen is (God of War II's QTE buttons, P1 2026-12-09: the dump's first decode of their atlas was a
+   part, and the name then never dumped again). The lean paths are off while it is on (every draw seen).
+   PS2HOST_GS_DRAW_PROBE_MAX: lines at most (2000). */
+struct DrawProbe {
+    bool on = false;
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    u64 first = 0, last = ~0ull;
+    long max = 2000, lines = 0;
+    std::string dir = ".";
+    std::set<u64> want;                     // textures (TEX0 without TCC, TFX, CLD) to dump whole
+    std::set<std::string> dumped;
+    std::set<u64> forced;                   // textures decoded again once, when first probed
+    u64 seen_frame = ~0ull;
+    std::set<std::tuple<u64, int, int, int, int>> seen;     // this frame's lines: texture, texel rectangle
+};
+DrawProbe& TheDrawProbe() {
+    static DrawProbe p = [] {
+        DrawProbe d;
+        const char* e = std::getenv("PS2HOST_GS_DRAW_PROBE");
+        if (!e) return d;
+        unsigned long long a = 0, z = ~0ull;
+        const int got = std::sscanf(e, "%f,%f,%f,%f@%llu-%llu", &d.x0, &d.y0, &d.x1, &d.y1, &a, &z);
+        if (got < 4) {
+            std::fprintf(stderr, "[probe] PS2HOST_GS_DRAW_PROBE=%s: x0,y0,x1,y1[@first[-last]] wanted\n", e);
+            return d;
+        }
+        d.on = true;
+        if (got >= 5) d.first = a, d.last = got >= 6 ? u64(z) : u64(a);
+        if (const char* m = std::getenv("PS2HOST_GS_DRAW_PROBE_MAX")) d.max = std::atol(m);
+        if (const char* o = std::getenv("PS2HOST_GS_DRAW_PROBE_DIR")) d.dir = o;
+        else if (const char* t = std::getenv("PS2HOST_TEXTURE_DUMP")) d.dir = t;
+        std::fprintf(stderr, "[probe] draws over %.0f,%.0f-%.0f,%.0f, frames %llu-%llu, textures whole to %s\n", d.x0,
+                     d.y0, d.x1, d.y1, (unsigned long long)d.first, (unsigned long long)d.last, d.dir.c_str());
+        return d;
+    }();
+    return p;
+}
+const bool g_draw_probe = TheDrawProbe().on;
+
+/* A game's untextured button symbols (prompts::SetSymbolColours): a 2D draw of a symbol's colour (no texture, no depth
+   test) dropped and its place kept - the frame's places to prompts at its end, which draws the template's icon
+   there; a near-black one inside where a symbol was the frame before (its edge) dropped too. True: dropped. */
+/* And lettered plates (prompts::SetPlateRules): a frame's plate pieces, rims and letters kept; at its end each plate
+   (its pieces touching) spelled by the letters on it, left to right; a plate that spelled a label with an icon is a
+   place - and the next frame drops what touches it (plate, rim, letters), its icon drawn there. */
+struct PlatePiece {
+    int kind, rule;                         // 1 plate, 2 rim, 3 letter, 4 a letter's shadow (dropped, not read)
+    char letter;
+    float x0, y0, x1, y1;
+    u8 alpha;
+};
+struct PlateBox {
+    int rule;
+    float x0, y0, x1, y1;
+    bool letters_only = false;              // a label run's: only the letters (and shadows) on it dropped
+};
+struct SymbolFrame {
+    u64 frame = ~0ull;
+    std::vector<prompts::SymbolPlace> now, before;
+    std::vector<std::array<float, 4>> bases;        // the frame's base pieces dropped (SetSymbolColours' base_rgb)
+    std::vector<PlatePiece> pieces;                 // the frame's plate pieces, rims, letters
+    std::vector<PlateBox> plates_before;            // the frame before's plates that spelled a label (dropped now)
+    bool ended = false;                             // GpuSymbolsFrameEnd ended this frame already
+    bool wanted = false;                            // prompts::SymbolsWanted at the frame's first draw
+    /* Whether the frame drew anything but big textured copies. God of War II's Colossus grab ("L1 + R1", his
+       session 2026-12-10) and its tutorial scrolls show a frame again by copying it from its buffer (16 strips of
+       TBP 2100, nothing else): such a frame ended as one without symbols - the icons gone, the plates spelled
+       before forgotten, so the next drawn frame kept them (the game's plate and our icon taking turns, his "die
+       alten texturen flickern gleichzeitig mit den neuen"). Not drawn: the frame before's symbols and plates
+       stay as they were. */
+    bool drew = false;
+    int dropped[8] = {}, kept[8] = {};              // the frame's plate pieces by kind (PS2HOST_SYMBOL_LOG=frames)
+};
+SymbolFrame g_symbols;
+// A texture known by its texels (PlateTexture::hash): the pack name's texture hash of a draw's, worked out once a
+// frame for each place and shape (its blocks read back first where the GPU has the newest, as the probe does) -
+// asked only where a hashed texture of this PSM and size could be it.
+struct TexelsAsk {
+    const gs::Context* c;
+    u64 texa;
+    u32 tw, th;
+};
+std::uint64_t TexelsHash(void* context) {
+    const TexelsAsk& a = *static_cast<const TexelsAsk*>(context);
+    static std::unordered_map<u64, std::pair<u64, u64>> seen;    // TEX0's place and shape -> (frame, hash)
+    if (!g_bridge) return 0;
+    Bridge& b = *g_bridge;
+    if (seen.size() > 256) seen.clear();
+    const u64 key = a.c->tex0 & 0x3FFFFFFFFull;
+    auto found = seen.find(key);
+    if (found != seen.end() && found->second.first == b.frame) return found->second.second;
+    u32 end = 0, wrap_end = 0;
+    const u32 tbp = Bits(a.c->tex0, 0, 14);
+    TextureBlocks(tbp, Bits(a.c->tex0, 14, 6), Bits(a.c->tex0, 20, 6), a.tw, a.th, &end, &wrap_end);
+    Sync(b, tbp, end, false);
+    if (wrap_end) Sync(b, 0, wrap_end, false);
+    const u64 value =
+        texture_pack::NameOf(gs::TheGs().memory, a.c->tex0, a.c->clamp, a.texa, gs::TheGs().Clut().data()).texture;
+    seen[key] = {b.frame, value};
+    return value;
+}
+// What a plate rule makes of `call` (its kind, 0 none); its rectangle and letter.
+int PlateOf(const gs::Gs::DrawCall& call, bool textured, PlatePiece* out) {
+    const gs::Context& c = *call.context;
+    const u32 tw = 1u << std::min<u32>(Bits(c.tex0, 26, 4), 10), th = 1u << std::min<u32>(Bits(c.tex0, 30, 4), 10);
+    const bool fst = Bits(call.prim, 8, 1) != 0;
+    float lu = 1e9f, lv = 1e9f, hu = -1e9f, hv = -1e9f;
+    for (u32 i = 0; textured && i < call.count; ++i) {
+        const gs::Vertex& v = call.vertices[i];
+        const float q = v.q != 0 ? v.q : 1.0f;
+        const float u = fst ? v.u / 16.0f : v.s / q * tw, t = fst ? v.v / 16.0f : v.t / q * th;
+        lu = std::min(lu, u), lv = std::min(lv, t), hu = std::max(hu, u), hv = std::max(hv, t);
+    }
+    const gs::Vertex& v0 = call.vertices[0];
+    out->letter = 0;
+    TexelsAsk ask{&c, call.texa, tw, th};
+    out->kind = prompts::PlateKindOf(textured, Bits(c.tex0, 0, 14), Bits(c.tex0, 20, 6), tw, th, v0.r, v0.g, v0.b, lu,
+                                     lv, hu, hv, &out->rule, &out->letter, textured ? &TexelsHash : nullptr, &ask);
+    out->alpha = v0.a;
+    return out->kind;
+}
+// Whether `call` is a symbol's (its input, -2 a black edge, -3 a base, -4 a plate's piece, rim or letter, -5 a base
+// known by its texture - dropped, not taken in; its
+// rectangle) - no state changed.
+int SymbolOf(const gs::Gs::DrawCall& call, float* lx, float* ly, float* hx, float* hy, PlatePiece* plate = nullptr) {
+    if (!call.count) return -1;
+    const gs::Context& c = *call.context;
+    const bool textured = Bits(call.prim, 4, 1) != 0;
+    const gs::Vertex& v0 = call.vertices[0];
+    // A colour a port tints (prompts::TintColour - God of War II's 3D Circle sign ring, small flat triangles drawn
+    // in the world, depth tested): -6, recoloured by SymbolDrawSlow and drawn on. Small only (the ring's ~9 px).
+    // (Any vertex of that colour: a flat triangle's colour is its LAST vertex's - in a strip the first is often the
+    // triangle before's, P1 2026-12-11: every other ring segment left orange.)
+    bool tint_colour = false;
+    for (u32 i = 0; !textured && !tint_colour && i < call.count; ++i) {
+        const gs::Vertex& v = call.vertices[i];
+        tint_colour = prompts::ColourTintOf(v.r, v.g, v.b) >= 0;
+    }
+    if (tint_colour) {
+        float x0 = v0.x, y0 = v0.y, x1 = v0.x, y1 = v0.y;
+        for (u32 i = 1; i < call.count; ++i) {
+            const gs::Vertex& v = call.vertices[i];
+            x0 = std::min(x0, v.x), y0 = std::min(y0, v.y), x1 = std::max(x1, v.x), y1 = std::max(y1, v.y);
+        }
+        if (x1 - x0 <= 64 && y1 - y0 <= 64) {
+            *lx = x0, *ly = y0, *hx = x1, *hy = y1;
+            return -6;
+        }
+    }
+    if (Bits(c.test, 16, 1) && Bits(c.test, 17, 2) != 1) return -1;        // a depth test: the world's, not a symbol
+    // (A symbol is never textured; a base may be - SetSymbolBases' textured ones, by their vertex colour.)
+    int input = textured ? (prompts::SymbolBaseOf(true, v0.r, v0.g, v0.b) ? -3 : -1)
+                         : prompts::SymbolInputOf(v0.r, v0.g, v0.b);
+    // A base known by its texture (SetSymbolBaseTextures): -5, dropped where it touches a symbol, never taken in.
+    if (textured && input == -1) {
+        const u32 tw = 1u << std::min<u32>(Bits(c.tex0, 26, 4), 10), th = 1u << std::min<u32>(Bits(c.tex0, 30, 4), 10);
+        TexelsAsk ask{&c, call.texa, tw, th};
+        if (prompts::SymbolBaseTextureOf(Bits(c.tex0, 0, 14), Bits(c.tex0, 20, 6), tw, th, &TexelsHash, &ask)) input = -5;
+    }
+    *lx = 1e9f, *ly = 1e9f, *hx = -1e9f, *hy = -1e9f;
+    for (u32 i = 0; i < call.count; ++i) {
+        const gs::Vertex& v = call.vertices[i];
+        *lx = std::min(*lx, v.x), *ly = std::min(*ly, v.y), *hx = std::max(*hx, v.x), *hy = std::max(*hy, v.y);
+    }
+    // (Both only round a colour symbol's place, never a lettered plate's - scale set: a plate of a base's colour,
+    // God of War II's 161616 next to base 141414, was taken as base round its own place the frame after it
+    // spelled, so not spelled again: plate and icon took turns each frame - his tutorial, 2026-12-09.)
+    // A size gate (his session 2026-12-09, God of War II underwater: a screen-wide bluish quad in X's colour was
+    // taken as a symbol - the water effect gone, a huge icon over the picture): a symbol, its base or edge is a
+    // small thing (8-15 GS pixels, discs up to ~45); a draw larger than 40 either way is the game's picture.
+    if (input != -1 && (*hx - *lx > 40 || *hy - *ly > 40)) input = -1;
+    if (input == -2) {                      // black: only inside (a little around) a symbol of the frame before -
+        // its box within 8 of the place, or over it with its centre within 6 (God of War II's POWER-UP INFO: the
+        // symbol's shadow, 0C0C0C, reaches 6 lines below it - P1's replay of his capture, 2026-12-09). Dropped
+        // only, never taken into the place (the icon stays on the coloured symbol).
+        bool inside = false;
+        const float cx = (*lx + *hx) / 2, cy = (*ly + *hy) / 2;
+        for (const prompts::SymbolPlace& p : g_symbols.before) {
+            if (p.scale != 0) continue;
+            const bool within = *lx >= p.x0 - 8 && *hx <= p.x1 + 8 && *ly >= p.y0 - 8 && *hy <= p.y1 + 8;
+            const bool over = *lx <= p.x1 && *hx >= p.x0 && *ly <= p.y1 && *hy >= p.y0 && cx >= p.x0 - 6 &&
+                              cx <= p.x1 + 6 && cy >= p.y0 - 6 && cy <= p.y1 + 6;
+            inside = inside || within || over;
+        }
+        if (inside) return -2;
+        input = -1;
+    }
+    if (input == -3 || input == -5) {       // the base: where it touches a symbol (its place the frame before - the
+                                            // base itself taken in since, so it grows over it in a few frames)
+        bool touches = false;
+        for (const prompts::SymbolPlace& p : g_symbols.before)
+            touches = touches || (p.scale == 0 && *lx <= p.x1 + 2 && *hx >= p.x0 - 2 && *ly <= p.y1 + 2 &&
+                                  *hy >= p.y0 - 2);
+        if (touches) return input;
+        input = -1;
+    }
+    if (input == -1) {                      // not a symbol's: a lettered plate's?
+        // (A plate's piece: small too - a fade's quad is not. Asked first: PlateOf's texel bounds and texture hash
+        // spared for the world's big draws - P1's spell sample 2026-12-11, SymbolOf 7 % of the GS thread.)
+        if (*hx - *lx > 64 || *hy - *ly > 64) return -1;
+        PlatePiece piece{};
+        if (!PlateOf(call, textured, &piece)) return -1;
+        piece.x0 = *lx, piece.y0 = *ly, piece.x1 = *hx, piece.y1 = *hy;
+        if (plate) *plate = piece;
+        return -4;
+    }
+    return input;
+}
+// The frame's base pieces into the places they touch (again while one grows: a disc of points, piece by piece).
+void MergeBases(std::vector<prompts::SymbolPlace>* places, const std::vector<std::array<float, 4>>& bases) {
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (prompts::SymbolPlace& p : *places)
+            for (const auto& r : bases)
+                if (p.scale == 0)           // (a colour symbol's place only: a plate's is its own box)
+                if (r[0] <= p.x1 + 3 && r[2] >= p.x0 - 3 && r[1] <= p.y1 + 3 && r[3] >= p.y0 - 3 &&
+                    (r[0] < p.x0 || r[1] < p.y0 || r[2] > p.x1 || r[3] > p.y1)) {
+                    p.x0 = std::min(p.x0, r[0]), p.y0 = std::min(p.y0, r[1]);
+                    p.x1 = std::max(p.x1, r[2]), p.y1 = std::max(p.y1, r[3]);
+                    grew = true;
+                }
+    }
+}
+// The first of calls [from, count) that is a symbol's (count: none) - where a batch's fast runs must stop.
+std::size_t NextSymbol(const gs::Gs::DrawCall* calls, std::size_t from, std::size_t count) {
+    float lx, ly, hx, hy;
+    for (std::size_t i = from; i < count; ++i)
+        if (SymbolOf(calls[i], &lx, &ly, &hx, &hy) != -1) return i;
+    return count;
+}
+// The frame's plates: its plate pieces grouped (touching), rims taken into those they touch, the letters on each
+// (their centre inside) read left to right - a plate that spells a label with an icon a place (and dropped next frame).
+void SpellPlates(SymbolFrame* f) {
+    std::vector<PlateBox> boxes;
+    std::vector<u8> alphas;
+    for (const PlatePiece& p : f->pieces) {
+        if (p.kind != 1) continue;
+        bool joined = false;
+        for (std::size_t i = 0; i < boxes.size() && !joined; ++i) {
+            PlateBox& b = boxes[i];
+            if (b.rule == p.rule && p.x0 <= b.x1 + 1 && p.x1 >= b.x0 - 1 && p.y0 <= b.y1 + 1 && p.y1 >= b.y0 - 1) {
+                b.x0 = std::min(b.x0, p.x0), b.y0 = std::min(b.y0, p.y0);
+                b.x1 = std::max(b.x1, p.x1), b.y1 = std::max(b.y1, p.y1);
+                alphas[i] = std::max(alphas[i], p.alpha);
+                joined = true;
+            }
+        }
+        if (!joined && boxes.size() < 64) boxes.push_back({p.rule, p.x0, p.y0, p.x1, p.y1}), alphas.push_back(p.alpha);
+    }
+    // (Pieces in no order: boxes that came to touch joined.)
+    for (bool joined = true; joined;) {
+        joined = false;
+        for (std::size_t i = 0; i < boxes.size() && !joined; ++i)
+            for (std::size_t j = i + 1; j < boxes.size() && !joined; ++j) {
+                PlateBox &a = boxes[i], &b = boxes[j];
+                if (a.rule == b.rule && b.x0 <= a.x1 + 1 && b.x1 >= a.x0 - 1 && b.y0 <= a.y1 + 1 && b.y1 >= a.y0 - 1) {
+                    a.x0 = std::min(a.x0, b.x0), a.y0 = std::min(a.y0, b.y0);
+                    a.x1 = std::max(a.x1, b.x1), a.y1 = std::max(a.y1, b.y1);
+                    alphas[i] = std::max(alphas[i], alphas[j]);
+                    boxes.erase(boxes.begin() + std::ptrdiff_t(j)), alphas.erase(alphas.begin() + std::ptrdiff_t(j));
+                    joined = true;
+                }
+            }
+    }
+    f->plates_before.clear();
+    for (std::size_t i = 0; i < boxes.size(); ++i) {
+        PlateBox b = boxes[i];
+        const PlateBox strip = b;           // (the plate without its rim: the icon's box - his decision below)
+        // With its rim first (P1 2026-12-09, his colossus: the untextured part a 10-line strip, the rim over the
+        // plate's face, the letters on the rim - not "on" the strip): the letters read, the icon fitted, the pieces
+        // dropped within plate and rim together.
+        for (const PlatePiece& p : f->pieces)
+            if (p.kind == 2 && p.x0 <= b.x1 + 1 && p.x1 >= b.x0 - 1 && p.y0 <= b.y1 + 1 && p.y1 >= b.y0 - 1)
+                b.x0 = std::min(b.x0, p.x0), b.y0 = std::min(b.y0, p.y0), b.x1 = std::max(b.x1, p.x1),
+                b.y1 = std::max(b.y1, p.y1);
+        // Its letters, left to right - one each where the game draws a letter more than once (its passes).
+        std::vector<const PlatePiece*> letters;
+        for (const PlatePiece& p : f->pieces) {
+            const float cx = (p.x0 + p.x1) / 2, cy = (p.y0 + p.y1) / 2;
+            if (p.kind == 3 && p.rule == b.rule && cx >= b.x0 && cx <= b.x1 && cy >= b.y0 && cy <= b.y1) {
+                bool again = false;
+                // (The same letter with its centre within half a letter of another: one letter drawn twice - his
+                // colossus draws each glyph again, a little scaled: "LL11", P1's replay 2026-12-09. Two side by
+                // side, "11", are a whole letter apart.)
+                for (const PlatePiece* l : letters)
+                    again = again || (l->letter == p.letter &&
+                                      std::abs((l->x0 + l->x1) / 2 - cx) < std::max(2.0f, (l->x1 - l->x0) / 2) &&
+                                      std::abs((l->y0 + l->y1) / 2 - cy) < std::max(2.0f, (l->y1 - l->y0) / 2));
+                if (!again) letters.push_back(&p);
+            }
+        }
+        std::sort(letters.begin(), letters.end(), [](const PlatePiece* a, const PlatePiece* b) { return a->x0 < b->x0; });
+        std::string text;
+        for (const PlatePiece* l : letters) text += l->letter;
+        const int input = prompts::PlateInputOf(b.rule, text);
+        // PS2HOST_SYMBOL_LOG=1: each plate as read (rule, box, its pieces, the letters spelled, the input or why
+        // none) - 300 lines, only when one changes (P1 2026-12-09: his HUD "R1 HALTEN" not replaced).
+        static const bool log = std::getenv("PS2HOST_SYMBOL_LOG") != nullptr;
+        if (log) {
+            static int lines = 0;
+            static std::string last;
+            int plate_n = 0, rim_n = 0, letter_n = 0, shadow_n = 0;
+            for (const PlatePiece& p : f->pieces) {
+                const bool on = p.x0 <= b.x1 + 1 && p.x1 >= b.x0 - 1 && p.y0 <= b.y1 + 1 && p.y1 >= b.y0 - 1;
+                if (!on) continue;
+                plate_n += p.kind == 1, rim_n += p.kind == 2, letter_n += p.kind == 3, shadow_n += p.kind == 4;
+            }
+            char line[320];
+            std::snprintf(line, sizeof line,
+                          "[plate] rule %d box %.0f,%.0f-%.0f,%.0f pieces %d rims %d letters %d shadows %d spelled \"%s\" "
+                          "-> %s",
+                          b.rule, b.x0, b.y0, b.x1, b.y1, plate_n, rim_n, letter_n, shadow_n, text.c_str(),
+                          input >= 0 ? ("input " + std::to_string(input)).c_str()
+                          : text.empty()                    ? "none: no letters on it"
+                                                            : "none: no label (or no icon for it now)");
+            // (Plates with no letters not logged: a 2-piece speck of the plate's colour filled the 300 lines, P1.)
+            // (Each distinct line once - plates alternating each frame used up the lines before the colossus,
+            // P1 2026-12-09 - up to 2000.)
+            static std::set<std::string> logged;
+            if (letter_n + shadow_n > 0 && line != last && lines < 2000 && logged.insert(line).second) {
+                ++lines;
+                last = line;
+                std::fprintf(stderr, "%s (frame %llu)\n", line, (unsigned long long)f->frame);
+            }
+        }
+        if (input < 0) {
+            // Label runs (P1 2026-12-09, his colossus "L1 + R1": one long plate, its '+' a letter no label has): the
+            // letters cut where a gap between two is over half a letter's height (an unknown letter's place); each
+            // run spelling a label an icon of its own on that run's letters - only they and their shadows dropped,
+            // the plate and what else is on it kept. Sized from the run's height (PlateScale x 1.3).
+            std::size_t from = 0;
+            for (std::size_t n = 1; n <= letters.size(); ++n) {
+                const bool cut = n == letters.size() ||
+                                 letters[n]->x0 - letters[n - 1]->x1 >
+                                     0.5f * std::max(letters[n]->y1 - letters[n]->y0,
+                                                     letters[n - 1]->y1 - letters[n - 1]->y0);
+                if (!cut) continue;
+                std::string run;
+                PlateBox r{b.rule, 1e9f, 1e9f, -1e9f, -1e9f, true};
+                for (std::size_t m = from; m < n; ++m) {
+                    run += letters[m]->letter;
+                    r.x0 = std::min(r.x0, letters[m]->x0), r.y0 = std::min(r.y0, letters[m]->y0);
+                    r.x1 = std::max(r.x1, letters[m]->x1), r.y1 = std::max(r.y1, letters[m]->y1);
+                }
+                from = n;
+                const int run_input = prompts::PlateInputOf(b.rule, run);
+                if (log) {
+                    static std::set<std::string> runs_seen;     // (each distinct run once, up to 2000)
+                    char text[200];
+                    std::snprintf(text, sizeof text, "[plate]   run \"%s\" box %.0f,%.0f-%.0f,%.0f -> input %d",
+                                  run.c_str(), r.x0, r.y0, r.x1, r.y1, run_input);
+                    if (runs_seen.size() < 2000 && runs_seen.insert(text).second)
+                        std::fprintf(stderr, "%s (frame %llu)\n", text, (unsigned long long)f->frame);
+                }
+                if (run_input < 0) continue;
+                f->plates_before.push_back(r);
+                // (A box with no width: its height alone sizes the icon, whatever the picture's pixel shape.)
+                const float cx = (r.x0 + r.x1) / 2;
+                prompts::SymbolPlace place{run_input, cx, r.y0, cx, r.y1, alphas[i]};
+                place.scale = std::max(prompts::PlateScale(b.rule) * 1.3f, 0.01f);
+                if (f->now.size() < 96) f->now.push_back(place);
+            }
+            continue;
+        }
+        // The icon's box: the plate WITHOUT its rim - his decision 2026-12-09 ("we keep what we have now": the
+        // sizes of 019b7f0, HUD and scrolls) - unless the plate is a strip lower than its letters (the colossus':
+        // its face the rim), then plate and rim.
+        float letters_h = 0;
+        for (const PlatePiece* l : letters) letters_h = std::max(letters_h, l->y1 - l->y0);
+        const PlateBox plate = strip.y1 - strip.y0 < letters_h ? b : strip;
+        f->plates_before.push_back(b);
+        // Centred on the plate, sized as the runs are - from its letters' height (x 1.3 x PlateScale), not the
+        // plate's (his HUD "R1 HALTEN", 2026-12-09: the 44 x 34 plate's icon "much bigger" than the game's R1 letters
+        // and the static RB icon beside it). A box with no width: its height alone sizes it.
+        // (Then from the plate's SMALLER side x 0.95 - the letters' height gave the tutorial scroll's 20 x 16 plate
+        // a "tiny" icon, P1's capture 2026-12-09; HUD 33 -> ~31, scroll 16 -> ~15, both as he liked them.)
+        // (Then its drawn part fitted into the plate - prompts' SymbolPlace::fit.)
+        prompts::SymbolPlace place{input, plate.x0, plate.y0, plate.x1, plate.y1, alphas[i]};
+        place.fit = true;
+        place.scale = std::max(prompts::PlateScale(b.rule) * 0.95f, 0.01f);  // (set: a plate's place, not a symbol's)
+        if (f->now.size() < 96) f->now.push_back(place);
+    }
+    f->pieces.clear();
+}
+// The frame's symbols and plates read and published (at the next frame's first draw - or GpuSymbolsFrameEnd).
+void EndSymbolFrame(SymbolFrame& f) {
+    f.ended = true;
+    // PS2HOST_SYMBOL_LOG=frames: a line a frame (P1 2026-12-10, his Colossus "L1 + R1": old and new swapping fast -
+    // "es ist das schnelle flickern"): drawn or shown again, its plate pieces dropped / kept by kind (1 plate,
+    // 2 rim, 3 letter, 4 shadow), the plates it spelled (input @ x) and the places published. 20000 lines.
+    static const bool frames_log = [] {
+        const char* v = std::getenv("PS2HOST_SYMBOL_LOG");
+        return v && std::strcmp(v, "frames") == 0;
+    }();
+    static int frame_lines = 0;
+    const bool say = frames_log && frame_lines < 20000 && (f.drew || !f.pieces.empty() || !f.now.empty());
+    char head[200] = "";
+    if (say)
+        std::snprintf(head, sizeof head, "[symframe] %llu %s dropped %d/%d/%d/%d kept %d/%d/%d/%d before %zu",
+                      (unsigned long long)f.frame, f.drew ? "drawn" : "again", f.dropped[1], f.dropped[2],
+                      f.dropped[3], f.dropped[4], f.kept[1], f.kept[2], f.kept[3], f.kept[4], f.plates_before.size());
+    for (int k = 0; k < 8; ++k) f.dropped[k] = f.kept[k] = 0;
+    if (!f.drew && f.now.empty() && f.pieces.empty()) {         // a frame shown again: everything as it was
+        f.bases.clear();
+        return;
+    }
+    MergeBases(&f.now, f.bases);
+    f.bases.clear();
+    // (A colour symbol's place grown past 48 GS pixels is not a symbol's: no icon for it.)
+    f.now.erase(std::remove_if(f.now.begin(), f.now.end(),
+                               [](const prompts::SymbolPlace& p) { return p.x1 - p.x0 > 48 || p.y1 - p.y0 > 48; }),
+                f.now.end());
+    SpellPlates(&f);
+    if (say) {
+        ++frame_lines;
+        std::string places;
+        for (const prompts::SymbolPlace& p : f.now) places += " " + std::to_string(p.input) + "@" + std::to_string(int(p.x0));
+        std::fprintf(stderr, "%s -> spelled %zu, places%s\n", head, f.plates_before.size(),
+                     places.empty() ? " none" : places.c_str());
+    }
+    f.before = f.now;
+    prompts::PublishSymbols(std::move(f.now));
+    f.now.clear();
+}
+// PS2HOST_SYMBOL_LOG=1: a letter kept while plates spelled the frame before (P1 2026-12-09: the game's "R1"
+// flickering in while he held R1) - each letter and rounded box once, 1000 lines. (Out of SymbolDraw: cold.)
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void LogKept(const SymbolFrame& f, const PlatePiece& piece, float lx, float ly, float hx, float hy) {
+    static int kept_lines = 0;
+    static std::set<std::string> kept_seen;
+    char kept_key[64];
+    std::snprintf(kept_key, sizeof kept_key, "%d%c%.0f,%.0f", piece.kind, piece.letter, lx, ly);
+    if (kept_lines >= 1000 || !kept_seen.insert(kept_key).second) return;
+    ++kept_lines;
+    std::fprintf(stderr, "[plate] kept %s '%c' %.0f,%.0f-%.0f,%.0f (frame %llu; %zu plates before, first "
+                 "%.0f,%.0f-%.0f,%.0f)\n", piece.kind == 3 ? "letter" : "shadow", piece.letter, lx, ly, hx, hy,
+                 (unsigned long long)f.frame, f.plates_before.size(), f.plates_before[0].x0, f.plates_before[0].y0,
+                 f.plates_before[0].x1, f.plates_before[0].y1);
+}
+bool SymbolDrawSlow(Bridge& b, const gs::Gs::DrawCall& call);
+// Every draw asks: within a frame without symbols wanted, the one compare here (the GS thread's profile on his souls
+// capture, 2026-12-09: SymbolDraw 6 % of it with no icons wanted, its frame's bookkeeping and the call each draw).
+inline bool SymbolDraw(Bridge& b, const gs::Gs::DrawCall& call) {
+    if (b.frame == g_symbols.frame && !g_symbols.wanted) return false;
+    return SymbolDrawSlow(b, call);
+}
+// SymbolDraw for a call a batch's look-ahead (NextSymbol) found no symbol's already: only the frame's bookkeeping
+// (SymbolFrame::drew), not SymbolOf a second time - each call of a batch was asked twice (P1's spell sample
+// 2026-12-11). A new frame's first call goes the whole way (the frame before ended first).
+inline bool SymbolDrawKnownNone(Bridge& b, const gs::Gs::DrawCall& call) {
+    SymbolFrame& f = g_symbols;
+    if (b.frame != f.frame) return SymbolDrawSlow(b, call);
+    if (!f.wanted || f.drew) return false;
+    // (As SymbolOf leaves its rectangle: none - so "drew" - for no vertices or a depth-tested draw.)
+    const gs::Context& c = *call.context;
+    if (!call.count || !Bits(call.prim, 4, 1) || (Bits(c.test, 16, 1) && Bits(c.test, 17, 2) != 1)) {
+        f.drew = true;
+        return false;
+    }
+    float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f;
+    for (u32 i = 0; i < call.count; ++i) {
+        const gs::Vertex& v = call.vertices[i];
+        lx = std::min(lx, v.x), ly = std::min(ly, v.y), hx = std::max(hx, v.x), hy = std::max(hy, v.y);
+    }
+    if (!(hx - lx >= 256 || hy - ly >= 256)) f.drew = true;
+    return false;
+}
+bool SymbolDrawSlow(Bridge& b, const gs::Gs::DrawCall& call) {
+    SymbolFrame& f = g_symbols;
+    if (b.frame != f.frame) {
+        if (f.frame != ~0ull && !f.ended) EndSymbolFrame(f);
+        f.frame = b.frame;
+        f.ended = false;
+        f.drew = false;
+        f.wanted = prompts::SymbolsWanted();
+    }
+    if (!f.wanted) return false;
+    float lx = 0, ly = 0, hx = 0, hy = 0;
+    PlatePiece piece{};
+    const int input = SymbolOf(call, &lx, &ly, &hx, &hy, &piece);
+    // (Anything but a big textured copy - a frame drawn, not one shown again: see SymbolFrame::drew.)
+    if (!f.drew && !(Bits(call.prim, 4, 1) && (hx - lx >= 256 || hy - ly >= 256))) f.drew = true;
+    if (input == -1) return false;
+    if (input == -6) {                      // a tinted colour (TintColour): its vertices recoloured, then drawn as ever
+        // Each vertex of a tinted colour (the GS batch's own copy of the draw's vertices: nothing else reads them
+        // after this draw).
+        gs::Vertex* v = const_cast<gs::Vertex*>(call.vertices);
+        for (u32 i = 0; i < call.count; ++i)
+            if (const std::int32_t to = prompts::ColourTintOf(v[i].r, v[i].g, v[i].b); to >= 0)
+                v[i].r = u8(to >> 16), v[i].g = u8(to >> 8), v[i].b = u8(to);
+        return false;
+    }
+    if (input == -4) {                      // a plate's: kept for the frame's spelling; dropped where one spelled before
+        if (f.pieces.size() < 8192) f.pieces.push_back(piece);
+        const float cx = (lx + hx) / 2, cy = (ly + hy) / 2;
+        for (const PlateBox& p : f.plates_before) {
+            if (p.letters_only) {           // a label run's: its letters and their shadows (1-2 px off) only
+                if ((piece.kind == 3 || piece.kind == 4) && cx >= p.x0 - 3 && cx <= p.x1 + 3 && cy >= p.y0 - 3 &&
+                    cy <= p.y1 + 3)
+                    return true;
+                continue;
+            }
+            if (lx <= p.x1 + 1 && hx >= p.x0 - 1 && ly <= p.y1 + 1 && hy >= p.y0 - 1 &&
+                (piece.kind != 1 || piece.rule == p.rule)) {
+                ++f.dropped[piece.kind & 7];
+                return true;
+            }
+        }
+        ++f.kept[piece.kind & 7];
+        static const bool log = std::getenv("PS2HOST_SYMBOL_LOG") != nullptr;
+        if (log && piece.kind >= 3 && !f.plates_before.empty()) LogKept(f, piece, lx, ly, hx, hy);
+        return false;
+    }
+    if (input == -2 || input == -5) return true;
+    if (input == -3) {
+        if (f.bases.size() < 8192) f.bases.push_back({lx, ly, hx, hy});
+        return true;
+    }
+    const gs::Vertex& v0 = call.vertices[0];
+    // Into the frame's place of that input it touches (a symbol is many triangles and points), else a new one.
+    for (prompts::SymbolPlace& p : f.now)
+        if (p.input == input && lx <= p.x1 + 3 && hx >= p.x0 - 3 && ly <= p.y1 + 3 && hy >= p.y0 - 3) {
+            p.x0 = std::min(p.x0, lx), p.y0 = std::min(p.y0, ly), p.x1 = std::max(p.x1, hx), p.y1 = std::max(p.y1, hy);
+            p.alpha = std::max(p.alpha, v0.a);
+            return true;
+        }
+    if (f.now.size() < 64) f.now.push_back({input, lx, ly, hx, hy, v0.a});
+    return true;
+}
+inline u64 ProbeKey(u64 tex0) { return tex0 & ~((u64(7) << 34) | (u64(7) << 61)); }
+
+void ProbeDraw(Bridge& b, const gs::Gs::DrawCall& call) {
+    DrawProbe& p = TheDrawProbe();
+    const u64 frame = b.frame;
+    if (frame < p.first || frame > p.last || !call.count || p.lines >= p.max) return;
+    float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f;
+    for (u32 i = 0; i < call.count; ++i) {
+        const gs::Vertex& v = call.vertices[i];
+        lx = std::min(lx, v.x), ly = std::min(ly, v.y), hx = std::max(hx, v.x), hy = std::max(hy, v.y);
+    }
+    if (hx < p.x0 || lx > p.x1 || hy < p.y0 || ly > p.y1) return;
+    const gs::Context& c = *call.context;
+    const bool tme = Bits(call.prim, 4, 1) != 0, fst = Bits(call.prim, 8, 1) != 0;
+    const u32 tw = 1u << std::min<u32>(Bits(c.tex0, 26, 4), 10), th = 1u << std::min<u32>(Bits(c.tex0, 30, 4), 10);
+    float lu = 1e9f, lv = 1e9f, hu = -1e9f, hv = -1e9f;
+    for (u32 i = 0; tme && i < call.count; ++i) {
+        const gs::Vertex& v = call.vertices[i];
+        const float q = v.q != 0 ? v.q : 1.0f;
+        const float u = fst ? v.u / 16.0f : v.s / q * tw, t = fst ? v.v / 16.0f : v.t / q * th;
+        lu = std::min(lu, u), lv = std::min(lv, t), hu = std::max(hu, u), hv = std::max(hv, t);
+    }
+    if (frame != p.seen_frame) p.seen.clear(), p.seen_frame = frame;
+    // (An untextured draw - a symbol made of triangles - by where it drew and its colour: each its own line.)
+    const gs::Vertex& v0 = call.vertices[0];
+    const u64 key = tme ? ProbeKey(c.tex0)
+                        : 1ull << 63 | u64(v0.r) << 24 | u64(v0.g) << 16 | u64(v0.b) << 8 | v0.a;
+    if (!p.seen.emplace(key, int(tme ? lu : lx), int(tme ? lv : ly), int(tme ? hu : hx), int(tme ? hv : hy)).second)
+        return;
+    ++p.lines;
+    std::string name = "-";
+    if (tme) {
+        // (Its blocks read back first where the GPU has the newest: the name of what is drawn, not a stale copy.)
+        u32 end = 0, wrap_end = 0;
+        const u32 tbp = Bits(c.tex0, 0, 14);
+        TextureBlocks(tbp, Bits(c.tex0, 14, 6), Bits(c.tex0, 20, 6), tw, th, &end, &wrap_end);
+        Sync(b, tbp, end, false);
+        if (wrap_end) Sync(b, 0, wrap_end, false);
+        name = texture_pack::NameOf(gs::TheGs().memory, c.tex0, c.clamp, call.texa, gs::TheGs().Clut().data()).Text();
+        p.want.insert(key);
+    }
+    std::fprintf(stderr,
+                 "[probe] frame %llu prim %llu type %u: xy %.1f,%.1f-%.1f,%.1f (%u verts) %s tbp %X tbw %u psm %02X "
+                 "%ux%u cbp %X cpsm %02X csa %u tfx %u uv %.1f,%.1f-%.1f,%.1f rgba %02X%02X%02X%02X name %s\n",
+                 (unsigned long long)frame, (unsigned long long)gs::TheGs().primitives(), unsigned(Bits(call.prim, 0, 3)),
+                 lx, ly, hx, hy, unsigned(call.count), tme ? "TEX" : "flat", unsigned(Bits(c.tex0, 0, 14)),
+                 unsigned(Bits(c.tex0, 14, 6)), unsigned(Bits(c.tex0, 20, 6)), unsigned(tw), unsigned(th),
+                 unsigned(Bits(c.tex0, 37, 14)), unsigned(Bits(c.tex0, 51, 4)), unsigned(Bits(c.tex0, 56, 5)),
+                 unsigned(Bits(c.tex0, 35, 2)), tme ? lu : 0.f, tme ? lv : 0.f, tme ? hu : 0.f, tme ? hv : 0.f,
+                 unsigned(v0.r), unsigned(v0.g), unsigned(v0.b), unsigned(v0.a), name.c_str());
+}
+
 u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
                   const ps2gpu::GsVertex* vertices = nullptr, std::size_t vertex_count = 0,
-                  const Cached** partial = nullptr, bool* palette_out = nullptr, u32* wrap_end_out = nullptr) {
+                  const Cached** partial = nullptr, bool* palette_out = nullptr, u32* wrap_end_out = nullptr,
+                  const Cached** tinted_out = nullptr) {
     const u32 tbp = Bits(c.tex0, 0, 14), tbw = Bits(c.tex0, 14, 6), psm = Bits(c.tex0, 20, 6);
     // What decides the decoded texels: where and how it is stored (TBP0, TBW,
     // PSM, TW, TH), how a region mode wraps it (CLAMP), TEXA, the CLUT's
@@ -2129,7 +2733,8 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
     const bool pack = texture_pack::Active() && texture_pack::Wanted(Bits(c.tex0, 20, 14));
     if (t.pack_generation != texture_pack::Generation()) {
         t.pack_generation = texture_pack::Generation();
-        if (pack || t.replaced) t.valid = t.decoded = false;
+        if (pack || t.replaced || t.tint >= 0) t.valid = t.decoded = false;
+        if (!pack) t.tint = -1;         // (a tint gone: its class no longer wanted)
     }
     // A partial re-decode: of the part decoded before, the texels in the wrapped pages drawn since; and the
     // part this primitive samples past it (memory there as it is now, the rest unchanged since the decode).
@@ -2290,9 +2895,17 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
         t.decoded_serial = b.serial;
         ++b.gpu_decodes;
     };
+    // A texture a port maps its own icon onto (texture_pack::OverrideWanted: prompts' MapCell / MapTexture), or one
+    // a probed draw read (PS2HOST_GS_DRAW_PROBE): named from its real texels even where the GPU has the newest -
+    // read back (the CPU path's Sync) instead of decoded there unseen. God of War II's QTE buttons (P1 2026-12-09):
+    // each symbol sent into the same blocks the GPU way, the CPU's stale copy named all four alike. Rare (a HUD's
+    // few textures of a mapped size), so the read-back's wait is too.
+    const bool probe_wanted = g_draw_probe && mips.count == 1 && TheDrawProbe().want.count(ProbeKey(c.tex0));
+    if (probe_wanted && TheDrawProbe().forced.insert(ProbeKey(c.tex0)).second) t.valid = false;
+    const bool read_back = probe_wanted || (pack && texture_pack::ReadBack(Bits(c.tex0, 20, 14), Bits(c.tex0, 0, 14)));
     // The GPU has newer blocks, or the CLUT rows it reads are only there:
     // decoded there without a look at the CPU's copy.
-    if (!t.valid && (GpuHolds(b, t.begin, t.end) || (t.wrap_end && GpuHolds(b, 0, t.wrap_end)) ||
+    if (!t.valid && !(read_back && !(!palette && (clut_rows & ~b.clut_cpu))) && (GpuHolds(b, t.begin, t.end) || (t.wrap_end && GpuHolds(b, 0, t.wrap_end)) ||
                      (!palette && (clut_rows & ~b.clut_cpu)))) {
         Timed timed(Section::GpuSync);
         const TimelineStep step("sync: a texture decoded on the GPU");
@@ -2326,6 +2939,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
         }
         gpu_decode();
         t.replaced = t.pack_pending = false;
+        t.tint = -1;                    // (not named)
         b.Validated(&t);
         t.decoded = false;              // the CPU's copy was not read: no hash to compare
     }
@@ -2350,27 +2964,111 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
         // Something else: decoded on the GPU all the same (texel by texel on
         // the CPU, the race's streamed textures were a twelfth of the GS
         // thread), the hash kept to compare the next time.
-        if (!t.decoded || content != t.content || want_w > t.dec_w || want_h > t.dec_h) {
+        // (PS2HOST_GS_DRAW_PROBE: a texture a probed draw read, decoded whole once and dumped below.)
+        const bool probe_whole = g_draw_probe && mips.count == 1 && TheDrawProbe().want.count(ProbeKey(c.tex0)) &&
+                                 (want_w < tw || want_h < th || t.dec_w < tw || t.dec_h < th || !t.decoded ||
+                                  !TheDrawProbe().dumped.count(std::to_string(ProbeKey(c.tex0)) + "/" +
+                                                               std::to_string(content)));
+        if (probe_whole) want_w = tw, want_h = th;
+        // Other texels than its image holds, decoded under this key before (Cached::kept): that image taken back,
+        // with the part it holds - no decode. Not with a texture pack (its replacements by name) or a probe.
+        static const bool keep_off = [] {
+            const char* e = std::getenv("PS2HOST_GPU_TEXTURE_KEEP");
+            return e && *e == '0';
+        }();
+        const bool keeping = !keep_off && !pack && !t.replaced && !probe_whole && !redecode_part;
+        bool taken_back = false;
+        if (keeping && (!t.decoded || content != t.content)) {
+            for (std::size_t i = 0; i < t.kept.size(); ++i) {
+                Cached::Kept& k = t.kept[i];
+                if (k.content != content || k.wrap_end != t.wrap_end || k.dec_w < want_w || k.dec_h < want_h) continue;
+                const Cached::Kept now{t.content, t.renderer_key, t.dec_w, t.dec_h, t.dec_wrap_end, t.wrap_end};
+                t.renderer_key = k.renderer_key;
+                t.dec_w = k.dec_w;
+                t.dec_h = k.dec_h;
+                t.dec_wrap_end = k.dec_wrap_end;
+                t.content = content;
+                if (t.decoded) {
+                    k = now;                            // the image it had, kept in its place
+                } else {
+                    b.renderer->ReleaseTexture(now.renderer_key);   // decoded from the GPU's memory: no hash to keep
+                    t.kept.erase(t.kept.begin() + std::ptrdiff_t(i));
+                }
+                Mutate(kMutNewTexture);
+                ++b.taken_back;
+                taken_back = true;
+                break;
+            }
+        }
+        if (!taken_back &&
+            (probe_whole || !t.decoded || content != t.content || want_w > t.dec_w || want_h > t.dec_h)) {
             if (t.decoded && content == t.content) {    // the same texels: the image's part kept, grown
                 want_w = std::max(want_w, t.dec_w);
                 want_h = std::max(want_h, t.dec_h);
+            } else if (keeping && t.decoded) {
+                // Other texels: the image it has kept, these into a new one.
+                if (t.kept.size() == Cached::kKept) {
+                    b.renderer->ReleaseTexture(t.kept.front().renderer_key);
+                    t.kept.erase(t.kept.begin());
+                    ++b.kept_let_go;
+                }
+                t.kept.push_back(Cached::Kept{t.content, t.renderer_key, t.dec_w, t.dec_h, t.dec_wrap_end, t.wrap_end});
+                t.renderer_key = b.next_texture++;
+                Mutate(kMutNewTexture);
             }
             t.replaced = t.pack_pending = false;
             // PS2HOST_TEXTURE_DUMP=<folder>: each texture the first time it
             // is decoded, named as a pack's replacement for it would be
             // (<name>.bmp; a pack wants it as .png or .dds) - to make one.
             static const char* dump_dir = std::getenv("PS2HOST_TEXTURE_DUMP");
-            if (pack || dump_dir)
+            if (pack || dump_dir || probe_whole)
                 t.pack_name = texture_pack::NameOf(gs::TheGs().memory, c.tex0, c.clamp, texa,
                                                    gs::TheGs().Clut().data());
-            if (!pack || !Replace(b, t)) gpu_decode();
-            else t.dec_w = tw, t.dec_h = th;        // a replacement stands for all of it
+            t.tint = pack ? texture_pack::TintFor(t.pack_name, &t.tint_reference) : -1;
+            // PS2HOST_TINT_LOG=1: each texture named for a port's overrides, with its tint (200 lines).
+            static const bool tint_log = std::getenv("PS2HOST_TINT_LOG") != nullptr;
+            static int tint_lines = 0;
+            if (tint_log && pack && tint_lines < 200) {
+                ++tint_lines;
+                std::fprintf(stderr, "[tint] frame %llu: named %s at tbp %X: tint %d\n", (unsigned long long)b.frame,
+                             t.pack_name.Text().c_str(), unsigned(tbp), int(t.tint));
+            }
+            if (!pack || !Replace(b, t)) {
+                // Cells painted over (texture_pack::SetCells - keyboard & mouse prompts, the maintainer 2026-12-09):
+                // decoded whole, read back, the cells painted, sent again. Only such a texture (a menu's atlas,
+                // decoded when its memory changes), so the read-back's wait is rare.
+                std::vector<texture_pack::Cell> cells;
+                const bool painted = pack && mips.count == 1 && texture_pack::CellsFor(t.pack_name, &cells);
+                if (painted) want_w = tw, want_h = th;
+                gpu_decode();
+                std::vector<u32> texels;
+                u32 cw = 0, ch = 0;
+                if (painted && b.renderer->ReadTexture(t.renderer_key, &texels, &cw, &ch)) {
+                    texture_pack::PaintCells(cells, &texels, cw, ch);
+                    b.renderer->UploadTexture(t.renderer_key, texels.data(), cw, ch);
+                }
+            } else {
+                t.dec_w = tw, t.dec_h = th;         // a replacement stands for all of it
+            }
             static std::set<std::string> dumped;
             std::vector<u32> pixels;
             u32 w = 0, h = 0;
             if (dump_dir && !t.replaced && dumped.insert(t.pack_name.Text()).second &&
                 b.renderer->ReadTexture(t.renderer_key, &pixels, &w, &h))
                 WriteBmp(std::string(dump_dir) + "/" + t.pack_name.Text() + ".bmp", pixels, w, w, h, true);
+            if (probe_whole) {
+                DrawProbe& p = TheDrawProbe();
+                std::vector<u32> whole;
+                u32 ww = 0, wh = 0;
+                p.dumped.insert(std::to_string(ProbeKey(c.tex0)) + "/" + std::to_string(content));
+                if (b.renderer->ReadTexture(t.renderer_key, &whole, &ww, &wh)) {
+                    const std::string file = p.dir + "/" + t.pack_name.Text() + "_full.bmp";
+                    WriteBmp(file, whole, ww, ww, wh, true);
+                    std::fprintf(stderr, "[probe] frame %llu: tbp %X %ux%u%s whole -> %s\n",
+                                 (unsigned long long)b.frame, unsigned(tbp), unsigned(ww), unsigned(wh),
+                                 t.replaced ? " (a pack's replacement)" : "", file.c_str());
+                }
+            }
             t.content = content;
             ++b.decodes;
         } else {
@@ -2418,15 +3116,24 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
     // Decoded in part: OnDraw's fast path checks each primitive against what the image holds.
     if (partial) *partial = !t.replaced && (t.dec_w < tw || t.dec_h < th) ? &t : nullptr;
     if (wrap_end_out) *wrap_end_out = t.wrap_end;
+    if (tinted_out) *tinted_out = t.tint >= 0 ? &t : nullptr;
     // Keep the cache bounded: the least recently used go (4,096: a race keeps
     // over 2,048 about, and each one evicted came back decoded again).
-    while (b.textures.size() > 4096) {
+    // Diagnostic: PS2HOST_GPU_TEXTURE_CAP=<n> a smaller cap, evictions in a short run (report 191982: glitches
+    // only after hours, when the 4,096 are reached - P1, 2026-12-09).
+    static const std::size_t cap = [] {
+        const char* e = std::getenv("PS2HOST_GPU_TEXTURE_CAP");
+        const long long n = e ? std::atoll(e) : 0;
+        return n > 0 ? std::size_t(n) : std::size_t(4096);
+    }();
+    while (b.textures.size() > cap) {
         const u64 old = b.texture_lru.back();
         b.texture_lru.pop_back();
         auto found = b.textures.find(old);
         if (found != b.textures.end()) {
             Mutate(kMutEvict);
             b.renderer->ReleaseTexture(found->second.renderer_key);
+            for (const Cached::Kept& k : found->second.kept) b.renderer->ReleaseTexture(k.renderer_key);
             b.IndexTexture(&found->second, false);
             b.textures.erase(found);
         }
@@ -3333,6 +4040,9 @@ u64 g_lean_off_by[10] = {};     // [0]'s draws by g_lean_off_cause
 /* A GS batch's draw that LeanDraw (or RawLean) just declined: OnDrawOne does not try the lean way again for it (the
    same Triangles and checks twice - P1's counts on d440b4a, God of War II: each "more rows" counted twice). */
 bool g_lean_tried = false;
+// OnDrawBatch asked SymbolDraw about the draw it hands OnDraw (before 2026-12-09 only where it had tried the lean
+// path - the others asked twice, a plate's pieces kept twice).
+bool g_symbol_asked = false;
 /* The fast state's rows, or more of them in the same rows of pages of the target and the depth buffer (OnDrawOne's
    same_pages: every check by rows goes through Blocks, so it decides the same) - then those rows become the fast
    state's, so that the lean ways take the next such primitive too (P1, d440b4a at 1080p: ~3,500 of God of War II's
@@ -3623,15 +4333,29 @@ void OnDrawBatch(const gs::Gs::DrawCall* calls, std::size_t count) {
         ~Clear() { g_batch_next = nullptr, g_batch_left = 0, g_batch_skip = 0; }
     } clear;
     g_batch_skip = 0;
+    // (Untextured button symbols replaced - prompts::SetSymbolColours: each its own, so no fast run or look-ahead
+    // reaches past the next one; found once forward, O(count) a batch.)
+    const bool symbols = prompts::SymbolsWanted();
+    // (Calls [scanned, next_symbol) the look-ahead found no symbol's: SymbolDrawKnownNone for them.)
+    const bool frame_known = g_symbols.frame == s.frame;     // (the look-ahead asked with this frame's state)
+    std::size_t scanned = 0;
+    std::size_t next_symbol = symbols ? NextSymbol(calls, 0, count) : count;
     for (std::size_t i = 0; i < count; ++i) {
         if (g_batch_skip) {
             --g_batch_skip;
             continue;
         }
-        g_batch_next = calls + i + 1;
-        g_batch_left = count - i - 1;
         const gs::Gs::DrawCall& call = calls[i];
-        if (g_lean.on && g_run.active && call.generation && call.generation == g_lean.generation &&
+        if (g_draw_probe) ProbeDraw(s, call);
+        if (symbols && next_symbol < i) scanned = i, next_symbol = NextSymbol(calls, i, count);
+        if (symbols && frame_known && i >= scanned && i < next_symbol ? SymbolDrawKnownNone(s, call)
+                                                                      : SymbolDraw(s, call))
+            continue;
+        if (symbols && next_symbol <= i) scanned = i + 1, next_symbol = NextSymbol(calls, i + 1, count);
+        const std::size_t end = next_symbol;        // (count without symbols)
+        g_batch_next = calls + i + 1;
+        g_batch_left = end - i - 1;
+        if (!g_draw_probe && g_lean.on && g_run.active && call.generation && call.generation == g_lean.generation &&
             call.context == g_lean.context && call.prim == g_lean.prim && !g_present_waits && !s.Dumping()) {
             // (The rest of the batch shares this one's generation, PRIM and context: up to 64 of it at once - a chunk
             // that fails costs no more than its own (the whole rest each time was quadratic: 14c19ad at 1080p, 3-5
@@ -3639,14 +4363,14 @@ void OnDrawBatch(const gs::Gs::DrawCall* calls, std::size_t count) {
             // (LeanBatch: off - P1's A/B on cee0fe9, 1080p in the fight: the unions were often not quiet, every
             // failed chunk made its triangles twice, RUNS=1 -18 %. One by one, as on fa2fa08.)
             static const bool lean_batch = std::getenv("PS2HOST_GPU_LEAN_BATCH") != nullptr;
-            const std::size_t chunk = std::min<std::size_t>(64, count - i);
+            const std::size_t chunk = std::min<std::size_t>(64, end - i);
             if (lean_batch && LeanBatch(s, calls + i, chunk)) {
                 i += chunk - 1;
                 continue;
             }
             // (PS2HOST_GPU_RAW: the rest without vertex work here, as far as it goes - RawLean.)
             if (RawOn()) {
-                const std::size_t took = RawLean(s, calls + i, count - i);
+                const std::size_t took = RawLean(s, calls + i, end - i);
                 if (took) {
                     i += took - 1;
                     continue;
@@ -3660,8 +4384,10 @@ void OnDrawBatch(const gs::Gs::DrawCall* calls, std::size_t count) {
             ++g_batch_slow[!g_lean.on ? 0 : !g_run.active ? 1 : !call.generation || call.generation != g_lean.generation ? 2
                            : call.context != g_lean.context || call.prim != g_lean.prim ? 3 : 4];
         }
+        g_symbol_asked = true;                      // (asked above: OnDrawOne need not ask again)
         OnDraw(call);
         g_lean_tried = false;
+        g_symbol_asked = false;
     }
 }
 
@@ -3671,8 +4397,10 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
     std::optional<Timed> timed;
     StatsStep(-1);                                  // (PS2HOST_GS_STATS=2)
     Bridge& s = *g_bridge;
+    if (g_draw_probe && !g_lean_tried) ProbeDraw(s, call);     // (a batch's: seen in OnDrawBatch)
+    if (!g_symbol_asked && SymbolDraw(s, call)) return;         // (a batch's: asked in OnDrawBatch)
     // The lean fast path: one more of the run kept back's own (Lean) - not again for a batch's draw it just declined.
-    if (!g_lean_tried && g_lean.on && g_run.active && call.generation && call.generation == g_lean.generation &&
+    if (!g_draw_probe && !g_lean_tried && g_lean.on && g_run.active && call.generation && call.generation == g_lean.generation &&
         call.context == g_lean.context && call.prim == g_lean.prim && !g_present_waits && !s.Dumping()) {
         // (PS2HOST_GS_STATS=3: LeanDraw's own time, against OnDraw's - where a lean primitive's ~80 ns go.)
         std::optional<TicksInto> lean_timed;
@@ -3847,8 +4575,14 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
         // draws in two passes (its two_pass: AFAIL FB_ONLY/ZB_ONLY with depth written, or RGB_ONLY), no DATE, no
         // blend the renderer does in the shader (ShaderBlend's cases, near enough for a count). `run` tells the
         // renderer (DrawTrianglesAgain; PS2HOST_GPU_RUN_STATS times those draws on its thread).
+        // (Counted only with PS2HOST_GS_STATS or PS2HOST_GPU_RUN_STATS: the renderer's two virtual calls and the
+        // tests a primitive were 2 % of the GS thread - his souls capture at 1080p, 2026-12-10 - for statistics.)
+        static const bool count_runs = kGsStats || [] {
+            const char* e = std::getenv("PS2HOST_GPU_RUN_STATS");
+            return e && *e && *e != '0';
+        }();
         bool run = false;
-        if (fast.last_draw == g_draws) {
+        if (count_runs && fast.last_draw == g_draws) {
             const bool two_pass = s.renderer->DrawsInTwoPasses(st);     // (the renderer's own rule: RgbOnlyOnePass)
             // (ShaderBlend's rule but its soft DATE: 16-bit target; A != B with C = Ad on a tiny target or a sprite, or
             // C = FIX over 0x80.)
@@ -4010,6 +4744,7 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
     Owned* tex_source = nullptr;
     const Cached* tex_partial = nullptr;    // the texture, decoded in part (CachedTexture)
     u32 tex_wrap_end = 0;                   // ...its part past the end of memory, from block 0 (CachedTexture)
+    bool tex_tinted = false;                // ...a port's tint on its vertices (no fast path then)
     u32 y_offset = 0, t_offset = 0, x_offset = 0;
     u32 draw_rows = rows;
     u32 z_shift = 0;                    // the depth buffer's pages, moved with the target
@@ -4337,7 +5072,30 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
         if (!state.texture_target) {
             if (s.primary) {
                 bool palette = false;
-                state.texture = CachedTexture(s, c, call.texa, tw, th, v, n, &tex_partial, &palette, &tex_wrap_end);
+                const Cached* tinted = nullptr;
+                state.texture = CachedTexture(s, c, call.texa, tw, th, v, n, &tex_partial, &palette, &tex_wrap_end,
+                                              &tinted);
+                // A port's tint (texture_pack::SetTint): the vertices' RGB the tint's, their brightness kept. Never
+                // the fast ways (they take the next primitives' vertices as they come).
+                if (tinted) {
+                    tex_tinted = true;
+                    static const bool tint_log = std::getenv("PS2HOST_TINT_LOG") != nullptr;
+                    static int tint_draws = 0;
+                    if (tint_log && tint_draws < 20) {
+                        ++tint_draws;
+                        std::fprintf(stderr, "[tint] frame %llu: a draw tinted %06X, first vertex %02X%02X%02X\n",
+                                     (unsigned long long)s.frame, unsigned(tinted->tint), unsigned(v[0].r),
+                                     unsigned(v[0].g), unsigned(v[0].b));
+                    }
+                    const u32 rgb = u32(tinted->tint), ref = tinted->tint_reference;
+                    const u32 tr = rgb >> 16 & 0xFF, tg = rgb >> 8 & 0xFF, tb = rgb & 0xFF;
+                    for (std::size_t i = 0; i < n; ++i) {
+                        const u32 m = std::max({u32(v[i].r), u32(v[i].g), u32(v[i].b)});
+                        v[i].r = u8(std::min(255u, tr * m / ref));
+                        v[i].g = u8(std::min(255u, tg * m / ref));
+                        v[i].b = u8(std::min(255u, tb * m / ref));
+                    }
+                }
                 if (palette) {
                     // The CLUT as the GS model holds it, named by its entries' hash, to the renderer when it
                     // changed (a CLUT load bumps g_mutations: no fast primitive skips this). A load that left the
@@ -4529,9 +5287,16 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
         // makes it stale), or its Z goes in as colour.
         bool may = !z_as_colour && !x_offset && !s.Dumping();
         int no_cache = z_as_colour ? 0 : x_offset ? 1 : !may ? 2 : -1;
-        // A target that samples itself (feedback) sees each primitive's
-        // drawing in the next: those go the whole way.
-        if (may && state.texture_target && tex_source == target) may = false, no_cache = 3;
+        // A target that samples itself (feedback) sees each primitive's drawing in the next: the renderer's own
+        // rule, per primitive whichever way it came (its batch ends or FEEDBACK FAST), the image the same - the
+        // fast state kept (memory written in between ends it: g_mutations; a stale source is checked). God of War
+        // II's lightning haze: ~2.5 k such draws a frame the whole way, ~0.5 us each (P1's GS stats, 2026-12-10).
+        // PS2HOST_GPU_FAST_FEEDBACK=0: the whole way, as before.
+        static const bool fast_feedback = [] {
+            const char* e = std::getenv("PS2HOST_GPU_FAST_FEEDBACK");
+            return !(e && e[0] == '0');
+        }();
+        if (may && state.texture_target && tex_source == target && !fast_feedback) may = false, no_cache = 3;
         if (may && state.textured && !state.texture_target) {
             const u32 tbp = Bits(c.tex0, 0, 14), tbw = Bits(c.tex0, 14, 6), tpsm = Bits(c.tex0, 20, 6);
             const u32 tend = std::min(16384u, tbp + std::max(1u, tbw * 64 * th * PixelBits(tpsm) / 8 / 256 + 32));
@@ -4562,6 +5327,7 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
             if (may && tex_wrap_end && (target->begin < tex_wrap_end || (depth && depth->begin < tex_wrap_end)))
                 may = false, no_cache = 6;
         }
+        if (may && tex_tinted) may = false, no_cache = 2;
         ++g_slow_cache[may ? 7 : no_cache];
         if (may) {
             fast.valid = true;
@@ -5245,6 +6011,7 @@ void GpuSetScale(double factor) {
 
 void GpuSetSoftDate(u32 fbp, u32 radius, u32 multiply) { ps2gpu::SetSoftDate(fbp, radius, multiply); }
 void GpuSetAlphaTestFast(bool fast) { ps2gpu::SetAlphaTestFast(fast); }
+void GpuSetFeedbackFast(bool fast) { ps2gpu::SetFeedbackFast(fast); }
 
 void ApplyShaderCompileSetting() {
     const std::string v = Setting("shader_compile", "hybrid");
@@ -5326,9 +6093,42 @@ std::string GpuCaptureScreen(const std::string& dir) {
                 std::memcpy(&doubled[(std::size_t(y) * 2 + r) * cw], &pixels[std::size_t(y) * w], std::size_t(cw) * 4);
         WriteBmp(path, doubled, cw, cw, ch * 2);
     };
-    if (s.renderer->ReadTargetFull(fbp, fbw, psm, &pixels, &w, &h))
-        write(dir + "/screen.bmp", std::min(w, ps2gpu::ScaleSize(640u, k.x)),
-              std::min(h, ps2gpu::ScaleSize(frame, k.y)));
+    if (s.renderer->ReadTargetFull(fbp, fbw, psm, &pixels, &w, &h)) {
+        const u32 cw = std::min(w, ps2gpu::ScaleSize(640u, k.x)), ch = std::min(h, ps2gpu::ScaleSize(frame, k.y));
+        write(dir + "/screen.bmp", cw, ch);
+        // screen_shown.bmp: with the GameText layers over it as the window shows them - a port's menus, subtitles,
+        // the prompts' icons (P1 2026-12-09: his "symbols looked wrong" had to be seen as he saw them). Drawn at the
+        // capture's own size (its pixels not square: letters a little wider or narrower than in the window).
+        // Over the picture as shown (gs ShownSize: 512 of the 640 columns in God of War II's menu, P1's capture
+        // 2026-12-09 - drawn over all 640 its icon landed right of its symbol), as the window lays them.
+        const std::vector<GameText> texts = ShownGameTexts();
+        std::vector<u32> layer;
+        u32 shown_w = 0, shown_h = 0;
+        gs::TheGs().ShownSize(&shown_w, &shown_h);
+        const u32 lw = shown_w ? std::min(cw, ps2gpu::ScaleSize(shown_w, k.x)) : cw;
+        // shown_texts.txt: what was composited - each entry's kind and rectangle (P1 2026-12-09: a plate's icon in
+        // the window but not in screen_shown.bmp - what the capture saw, not a guess).
+        if (std::FILE* list = std::fopen((dir + "/shown_texts.txt").c_str(), "w")) {
+            std::fprintf(list, "shown %ux%u gs, layer %ux%u of %ux%u captured; %zu entries\n", unsigned(shown_w),
+                         unsigned(shown_h), unsigned(lw), unsigned(ch), unsigned(cw), unsigned(ch), texts.size());
+            for (const GameText& t : texts)
+                std::fprintf(list, "%s x %.4f y %.4f w %.4f h %.4f%s%s\n", !t.image.empty() ? "image" : t.mask.empty() ? "text" : "mask",
+                             t.x, t.y, t.width, t.height, t.text.empty() ? "" : " text ", t.text.c_str());
+            std::fclose(list);
+        }
+        if (!texts.empty() && DrawGameTexts(texts, lw, ch, &layer)) {
+            for (u32 y = 0; y < ch; ++y)
+                for (u32 x = 0; x < lw; ++x) {
+                    const u32 t = layer[std::size_t(y) * lw + x], a = t >> 24;
+                    if (!a) continue;
+                    u32& p = pixels[std::size_t(y) * w + x];
+                    auto mix = [&](u32 top, u32 below) { return (top * a + below * (255 - a) + 127) / 255; };
+                    p = mix(t >> 16 & 0xFF, p & 0xFF) | mix(t >> 8 & 0xFF, p >> 8 & 0xFF) << 8 |
+                        mix(t & 0xFF, p >> 16 & 0xFF) << 16 | (p & 0xFF000000u);
+                }
+        }
+        write(dir + "/screen_shown.bmp", cw, ch);
+    }
     if (s.renderer->ReadTarget(fbp, fbw, psm, &pixels, &w, &h))
         write(dir + "/screen_1x.bmp", std::min(w, 640u), std::min(h, frame));
     std::snprintf(text, sizeof text, "shown: FBP %X FBW %u PSM %02X; internal resolution %.3fx %.3fx", unsigned(fbp),
@@ -5393,6 +6193,10 @@ bool GpuWriteFrame(const std::string& path) {
     // (Alpha kept, as local memory's dump has it: the regression CRCs take the whole pixel.)
     WriteBmp(path, pixels, w, width, std::min(h, std::max(PresentedLines(), 448u)), true);
     return true;
+}
+
+void GpuSymbolsFrameEnd() {
+    if (g_symbols.frame != ~0ull && !g_symbols.ended) EndSymbolFrame(g_symbols);
 }
 
 void GpuShadowFrame(u64 frame, const std::string& dump_dir) {
@@ -5667,13 +6471,20 @@ void GpuShadowFrame(u64 frame, const std::string& dump_dir) {
     s.depth_seeded.clear();
 }
 
+void GpuDecodeCounts(u64 counts[4]) {
+    counts[0] = g_bridge ? g_bridge->decodes : 0;
+    counts[1] = g_bridge ? g_bridge->taken_back : 0;
+    counts[2] = g_bridge ? g_bridge->gpu_decodes : 0;
+    counts[3] = g_bridge ? g_bridge->kept_let_go : 0;
+}
+
 std::string GpuShadowSummary() {
     if (!g_bridge) return "";
     char text[512];
     if (g_bridge->primary) {
         std::snprintf(text, sizeof text,
                       "gpu: %llu images into GPU local memory, %llu out of it; %llu KB to the CPU, %llu KB"
-                      " from it; %llu textures decoded (%llu more found unchanged), %llu on the GPU;"
+                      " from it; %llu textures decoded (%llu more found unchanged, %llu taken back), %llu on the GPU;"
                       " %llu CLUTs loaded on the GPU",
                       static_cast<unsigned long long>(g_bridge->write_backs),
                       static_cast<unsigned long long>(g_bridge->reloads),
@@ -5681,11 +6492,13 @@ std::string GpuShadowSummary() {
                       static_cast<unsigned long long>(g_bridge->uploads / 4),
                       static_cast<unsigned long long>(g_bridge->decodes),
                       static_cast<unsigned long long>(g_bridge->unchanged),
+                      static_cast<unsigned long long>(g_bridge->taken_back),
                       static_cast<unsigned long long>(g_bridge->gpu_decodes),
                       static_cast<unsigned long long>(g_bridge->gpu_clut_loads));
         std::string summary = std::string(text) + "\ngpu: " + ps2gpu::SubmitStats();
         std::snprintf(text, sizeof text,
-                      "\ngpu: fast path %llu primitives (%llu of them a run could take); missed: %llu none to repeat,"
+                      "\ngpu: fast path %llu primitives (%llu of them a run could take - counted with PS2HOST_GS_STATS"
+                      " or PS2HOST_GPU_RUN_STATS); missed: %llu none to repeat,"
                       " %llu CLUT loads only, %llu CLUT loads + TEX0's CLUT fields, %llu other changes, %llu other"
                       " registers, %llu the rest",
                       static_cast<unsigned long long>(g_fast_hits), static_cast<unsigned long long>(g_run_able),
@@ -5781,12 +6594,15 @@ bool StartGpuRenderer(std::string* error, GpuMode, bool) {
 void GpuSetScale(double) {}
 void GpuSetSoftDate(u32, u32, u32) {}
 void GpuSetAlphaTestFast(bool) {}
+void GpuSetFeedbackFast(bool) {}
 std::string RenderResolutionText() { return "640X448"; }
 bool StepRenderScale(int) { return false; }
 void GpuShadowFrame(gs::u64, const std::string&) {}
+void GpuSymbolsFrameEnd() {}
 bool GpuWriteFrame(const std::string&) { return false; }
 bool GpuDumpTarget(const std::string&, u32, u32, u32) { return false; }
 std::string GpuShadowSummary() { return ""; }
+void GpuDecodeCounts(u64 counts[4]) { counts[0] = counts[1] = counts[2] = counts[3] = 0; }
 u64 GpuBusyMicroseconds() { return 0; }
 std::string GpuProfileText() { return ""; }
 

@@ -96,6 +96,7 @@ s32 Read(const std::vector<u8>& data) {
     const u32 skip = f.position - first * kSectorSize;
     if (u8* out = m.Translate(buffer, size); out && size) {
         std::memcpy(out, sectors.data() + skip, size);
+        m.NoteBulkWrite(buffer, size, "fileio read");
     } else {
         for (u32 i = 0; i < size; ++i) m.Write(buffer + i, sectors[skip + i], 1);
     }

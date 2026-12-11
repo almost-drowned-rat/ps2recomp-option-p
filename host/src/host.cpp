@@ -24,6 +24,7 @@
 #include "ps2host/vif.h"
 #include "ps2host/vu.h"
 #include "ps2host/mc2.h"
+#include "ps2host/prompts.h"
 #include "ps2host/memory.h"
 #include "ps2host/profile.h"
 #include "ps2host/run.h"
@@ -175,6 +176,11 @@ int GsReplay(const std::string& file, const std::string& out) {
     gs::Gs& g = gs::TheGs();
     std::memcpy(g.memory.data(), data.data() + 5, kMemory);
     const bool gpu = std::getenv("PS2HOST_REPLAY_GPU") != nullptr;
+    // PS2HOST_REPLAY_SAMPLE=render: the renderer's thread sampled (from its start - the first pass's too) instead of
+    // this one - its per-primitive work on a capture, as --sample-render's in play.
+    const bool sample_render = std::getenv("PS2HOST_REPLAY_SAMPLE") &&
+                               std::string(std::getenv("PS2HOST_REPLAY_SAMPLE")) == "render";
+    if (sample_render) SetSampleRenderThread(true);
     if (gpu) {
         std::string error;
         if (!StartGpuRenderer(&error, GpuMode::Primary, false)) {
@@ -185,6 +191,13 @@ int GsReplay(const std::string& file, const std::string& out) {
         if (scale) GpuSetScale(std::max(1.0, std::atof(scale)));     // a factor on the lines: 1, 1.75, 2 ...
         else if (std::getenv("PS2HOST_REPLAY_SCALE_XY")) GpuSetScale(1.0);    // (WantedScale reads the two factors)
         if (g.on_memory) g.on_memory(0, 16384, true);       // local memory as the dump has it, on the GPU too
+        // The port's prompt rules (prompts::RegisterRules), and the inputs wanted (a forced template there: no pad -
+        // PS2HOST_PROMPT_ICONS), so a capture's symbols and plates are read as in play ([symbol] / [plate] lines).
+        const bool rules = prompts::InstallRegisteredRules();
+        if (rules) prompts::Update();
+        std::fprintf(stderr, "gs-replay: prompt rules %s, symbols %s (PS2HOST_PROMPT_ICONS: %s)\n",
+                     rules ? "installed" : "not registered", prompts::SymbolsWanted() ? "wanted" : "not wanted",
+                     std::getenv("PS2HOST_PROMPT_ICONS") ? std::getenv("PS2HOST_PROMPT_ICONS") : "unset");
     }
     // Draws handed to the GPU bridge in batches, as in play (Gs::batch_draws: the GS thread sets it, and the replay
     // runs the GS on this thread - every replay number before this was one draw at a time, P1 12-04). The trace (the
@@ -202,6 +215,7 @@ int GsReplay(const std::string& file, const std::string& out) {
     auto u32_at = [&](std::size_t o) { u32 v; std::memcpy(&v, data.data() + o, 4); return v; };
     auto u64_at = [&](std::size_t o) { u64 v; std::memcpy(&v, data.data() + o, 8); return v; };
     int pictures = 0;
+    u64 frames = 0;                     // the bridge's frames ('F' and 'V'; GpuShadowFrame's number)
     std::vector<u32> words;
     const std::size_t stream = at;
     bool timing = false;                // PS2HOST_REPLAY_REPEAT's passes: nothing written
@@ -209,6 +223,8 @@ int GsReplay(const std::string& file, const std::string& out) {
     int pass = 0;
     std::chrono::steady_clock::time_point started;
     u64 gpu_started = 0;
+    u64 renderer_started = 0;           // the renderer thread's busy ns at the timed passes' start
+    u64 decodes_started[4] = {};        // GpuDecodeCounts at the timed passes' start
     for (;;) {
     while (at < data.size()) {
         const char kind = char(data[at++]);
@@ -253,16 +269,30 @@ int GsReplay(const std::string& file, const std::string& out) {
                     break;
                 }
             }
+        } else if (kind == 'F') {
+            // The game's frame ended here (Gs::RecordFrameEnd): the bridge's frame too, no picture - a capture's
+            // frames one by one, their symbols and plates read as in play (PS2HOST_SYMBOL_LOG=frames).
+            if (replay_batch) g.FlushDraws();
+            if (trace && !timing) std::fprintf(trace, "[gs] ---- frame end %llu\n", (unsigned long long)frames);
+            if (gpu) {
+                GpuShadowFrame(frames++, std::string());
+                prompts::Update();
+            }
         } else if (kind == 'V') {
             if (replay_batch) g.FlushDraws();      // (a picture's draws kept back: done before it is shown)
             g.Finish();
+            if (gpu) {
+                GpuSymbolsFrameEnd();              // (the picture's symbols and plates read now: no next frame may come)
+                prompts::Update();                 // (their places shown: [symbol] lines, as in play)
+            }
             if (timing) {
                 if (gpu) GpuShadowFrame(u64(pictures), std::string());
                 continue;
             }
             if (trace) std::fprintf(trace, "[gs] ---- vertical blank %d\n", pictures);
             if (gpu) {
-                GpuShadowFrame(u64(pictures), std::string());
+                frames = std::max(frames, u64(pictures));          // (after any 'F': the frames go on)
+                GpuShadowFrame(frames++, std::string());
                 const std::string dir = out + "/gpu_" + std::to_string(pictures++);
                 std::filesystem::create_directories(dir);
                 GpuCaptureScreen(dir);
@@ -283,12 +313,16 @@ int GsReplay(const std::string& file, const std::string& out) {
     }
     if (pass == 0) {
         if (repeat > 0 && std::getenv("PS2HOST_REPLAY_SAMPLE")) {
-            StartSampler();
+            if (!sample_render) StartSampler();     // (the renderer's: started with its thread, sampling from here)
             SetSampleFrom(0);
             SampleFrame(0);
         }
         started = std::chrono::steady_clock::now();
         gpu_started = GpuBusyMicroseconds();
+#if PS2HOST_VULKAN
+        renderer_started = ps2gpu::RendererBusyNanoseconds();
+#endif
+        GpuDecodeCounts(decodes_started);
     }
     if (pass++ >= repeat) break;
     timing = true;
@@ -304,9 +338,24 @@ int GsReplay(const std::string& file, const std::string& out) {
         std::fprintf(stderr, "gs-replay: %d passes, %.2f ms a pass (%d pictures each)\n", repeat, ms / repeat, pictures);
         // The GPU's own time (its command buffers' timestamps, as --frame-log's gpu_busy_us): a picture's GPU
         // time, apart from the GS thread's.
-        if (gpu)
+        if (gpu) {
             std::fprintf(stderr, "gs-replay: GPU %.2f ms a pass\ngs-replay: %s\n",
                          double(GpuBusyMicroseconds() - gpu_started) / 1000.0 / repeat, GpuProfileText().c_str());
+#if PS2HOST_VULKAN
+            // The renderer thread's own work (its busy time: recording, not waiting) - what its per-primitive
+            // work costs, apart from the GPU's and the GS thread's.
+            if (const u64 busy = ps2gpu::RendererBusyNanoseconds())
+                std::fprintf(stderr, "gs-replay: renderer thread %.2f ms busy a pass\n",
+                             double(busy - renderer_started) / 1e6 / repeat);
+#endif
+            // The texture decodes of the timed passes (the first pass's are each texture's first).
+            u64 now[4] = {};
+            GpuDecodeCounts(now);
+            std::fprintf(stderr, "gs-replay: textures a pass: %.1f decoded, %.1f taken back (no decode), %.1f decoded "
+                         "from the GPU's memory; %.1f kept images let go\n", double(now[0] - decodes_started[0]) / repeat,
+                         double(now[1] - decodes_started[1]) / repeat, double(now[2] - decodes_started[2]) / repeat,
+                         double(now[3] - decodes_started[3]) / repeat);
+        }
         if (std::getenv("PS2HOST_REPLAY_SAMPLE"))
             std::printf("%s", SampleReport(std::getenv("PS2HOST_SAMPLE_TOP") ? std::atoi(std::getenv("PS2HOST_SAMPLE_TOP")) : 30).c_str());
     }
@@ -959,6 +1008,13 @@ int Run(const Options& options) {
     }
     if (!options.vu_record.empty()) Vu::RecordPrograms(options.vu_record);
     if (!options.memcard.empty()) mc2::SetCardDirectory(options.memcard);
+    if (!options.memcard2.empty()) mc2::SetCardDirectory(options.memcard2, 1);
+    // A full card moves on (the port's mc2::SetCardLimits) - at a player's start only: not in a virtual-time run
+    // (a gate's state stays fixed), nor where a script says PS2HOST_CARD_ROTATION=0 (a measurement's card copy).
+    {
+        const char* rotation = std::getenv("PS2HOST_CARD_ROTATION");
+        if (!options.virtual_time && !(rotation && std::string(rotation) == "0")) mc2::RotateAtStart();
+    }
 #if PS2HOST_NO_TIER_E
     // A build without tier E (PS2HOST_TIER_E=OFF): no VU interpreter, no software GS - the GPU draws.
     if (options.vu_interpret) std::fprintf(stderr, "--vu-interpret: this build has no interpreter (PS2HOST_TIER_E=OFF)\n");
@@ -1148,6 +1204,7 @@ int Main(int argc, char** argv) {
         else if (arg == "--vu-fast") options.vu_fast = true;
         else if (arg == "--vu-exact") options.vu_exact = true;
         else if (arg == "--memcard" && i + 1 < argc) options.memcard = argv[++i];
+        else if (arg == "--memcard2" && i + 1 < argc) options.memcard2 = argv[++i];
         else if (arg == "--setting" && i + 1 < argc) options.settings.push_back(argv[++i]);
         else if (arg == "--audio") options.audio = true;
         else if (arg == "--audio-wav" && i + 1 < argc) options.audio_wav = argv[++i];
@@ -1240,6 +1297,12 @@ int Main(int argc, char** argv) {
         // With --vu-record, the programs the snapshot's runs start or go into (an image from the game's files
         // among them), appended to that manifest - seconds, against a game run's tens of minutes.
         if (!options.vu_record.empty()) Vu::RecordPrograms(options.vu_record);
+        // PS2HOST_VU_BENCH_RELAXED=1: the relaxed programs (VU FLOAT fast, the game's default where the port
+        // carries them) - the bench timed the exact ones only, which a game at vu_float=fast never runs.
+        if (std::getenv("PS2HOST_VU_BENCH_RELAXED") && VuRelaxedProgramsLinked()) {
+            UseRelaxedVuPrograms();
+            std::fprintf(stderr, "vu-bench: relaxed VU1 programs (VU FLOAT fast)\n");
+        }
         const int status = Vu::Bench(options.vu_bench, options.sample ? 100 : 5, options.vu_fast);
         if (options.sample) std::printf("%s", SampleReport().c_str());
         return status;

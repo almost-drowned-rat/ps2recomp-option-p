@@ -90,14 +90,18 @@ struct Stage2 {
     static inline const u64 kRingMask = kRing - 1;
     static constexpr u32 kDirectRun = 1u << 16;         // DIRECT's words a record at most
     std::vector<u32> ring = std::vector<u32>(kRing);
-    std::atomic<u64> head{0};                           // written up to, by stage 1
-    std::atomic<u64> tail{0};                           // run up to, by stage 2
-    std::atomic<bool> sleeping{false}, stop{false};
+    // Each on a cache line of its own (P 2026-12-09): head (stage 1 stores it every publish) and tail (stage 2 every
+    // record) shared one with the flags stage 2 reads every record (has_failed, producer_waiting) and stage 1 every
+    // publish (sleeping) - the line went between the two cores twice a record (an atomic<bool> load 1.9 % of stage 2,
+    // P1's sample on 601a20c). Only where they lie changes.
+    alignas(64) std::atomic<u64> head{0};               // written up to, by stage 1
+    alignas(64) std::atomic<u64> tail{0};               // run up to, by stage 2
+    alignas(64) std::atomic<bool> sleeping{false}, stop{false};
     std::mutex mutex;
     std::condition_variable wake;
     std::thread thread;
     std::exception_ptr failed;
-    std::atomic<bool> has_failed{false};
+    alignas(64) std::atomic<bool> has_failed{false};    // (with busy_us / busy_ns: stage 2's own)
     std::atomic<u64> busy_us{0};
     // The same in nanoseconds, summed so (busy_us its thousandth): a JOINED run's many short sections each lost
     // their part of a microsecond - the fixed-work gate's number (P/P1 2026-12-06, the exit line below).
@@ -125,7 +129,7 @@ struct Stage2 {
     // Stage 1 waiting for room: a few spins, then asleep until stage 2 has run a record (its tail store, then
     // producer_waiting: both seq_cst, as head and sleeping) - it spun and yielded before, a core busy-waiting where
     // the lead is short (AHEAD_KB 256: stage 1 94 % busy, P1 2026-12-05).
-    std::atomic<bool> producer_waiting{false};
+    alignas(64) std::atomic<bool> producer_waiting{false};
     std::mutex producer_mutex;
     std::condition_variable producer_wake;
     void WaitFor(u64 at, u64 words) {

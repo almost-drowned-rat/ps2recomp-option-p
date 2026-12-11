@@ -72,9 +72,9 @@ struct Open {
 };
 
 struct Card {
-    std::map<s32, Open> files;
-    std::string current = "/";
-    bool seen = false;                      // a getinfo has reported the card once
+    std::map<s32, Open> files;              // (an open file keeps its host path: its port no longer matters)
+    std::string current[2] = {"/", "/"};    // each port's card's current directory
+    bool seen[2] = {};                      // a getinfo has reported port N's card once
     bool empty_seen[2] = {};                // a getinfo has reported port N's slot empty once
     std::vector<fs::path> listing;          // getdir's matches, for "go on"
     std::size_t listed = 0;
@@ -103,12 +103,24 @@ std::string PathAt(const std::vector<u8>& data, std::size_t offset) {
     return path;
 }
 
-bool Present(u32 port, u32 slot) { return !mc2::CardDirectory().empty() && port == 0 && slot == 0; }
+// The port the request in hand is for (Present takes it; the server answers one request at a time).
+int g_port = 0;
+
+// Port 0's card is --memcard's directory (made when first used); port 1's the one mc2 has for slot 2 (--memcard2,
+// or beside port 0's after the Option P rotation, mc2::RotateAtStart) - there only while that directory exists.
+bool Present(u32 port, u32 slot) {
+    g_port = port & 1;
+    if (slot != 0 || port > 1) return false;
+    const std::string& directory = mc2::CardDirectory(g_port);
+    if (directory.empty()) return false;
+    std::error_code error;
+    return g_port == 0 || fs::is_directory(fs::u8path(directory), error);
+}
 
 // A card path (absolute, or from the current directory) as a host path under
 // the card's directory; false for one that would leave it.
 bool HostPath(const std::string& card_path, fs::path* out) {
-    std::string full = !card_path.empty() && card_path[0] == '/' ? card_path : C().current + "/" + card_path;
+    std::string full = !card_path.empty() && card_path[0] == '/' ? card_path : C().current[g_port] + "/" + card_path;
     std::vector<std::string> parts;
     std::size_t at = 0;
     while (at <= full.size()) {
@@ -124,7 +136,7 @@ bool HostPath(const std::string& card_path, fs::path* out) {
         }
         parts.push_back(part);
     }
-    fs::path path = fs::u8path(mc2::CardDirectory());
+    fs::path path = fs::u8path(mc2::CardDirectory(g_port));
     for (const std::string& p : parts) path /= fs::u8path(p);
     *out = path;
     return true;
@@ -176,7 +188,7 @@ void PutEntry(u32 address, const fs::path& path, const std::string& name) {
 u32 UsedKb() {
     std::error_code error;
     u64 bytes = 0;
-    for (const auto& e : fs::recursive_directory_iterator(fs::u8path(mc2::CardDirectory()), error))
+    for (const auto& e : fs::recursive_directory_iterator(fs::u8path(mc2::CardDirectory(g_port)), error))
         if (e.is_regular_file(error)) bytes += (e.file_size(error) + 1023) / 1024 * 1024;
     return u32(bytes / 1024);
 }
@@ -196,7 +208,7 @@ std::vector<u8> Server(u32 procedure, const std::vector<u8>& data) {
         case 0x01: {
             const u32 port = At(data, 4), slot = At(data, 8), info = At(data, 0x1C);
             const bool present = Present(port, slot);
-            if (present) fs::create_directories(fs::u8path(mc2::CardDirectory()), error);
+            if (present) fs::create_directories(fs::u8path(mc2::CardDirectory(g_port)), error);
             if (info) {
                 m.Write(info + 0, present ? 2 : 0, 4);                     // a PS2 card
                 m.Write(info + 4, present ? kCardKb - std::min(kCardKb, UsedKb()) : 0, 4);
@@ -213,8 +225,8 @@ std::vector<u8> Server(u32 procedure, const std::vector<u8>& data) {
                 return Result(result);
             }
             card.empty_seen[port & 1] = false;
-            const s32 result = card.seen ? 0 : kNewFormatted;
-            card.seen = true;
+            const s32 result = card.seen[g_port] ? 0 : kNewFormatted;
+            card.seen[g_port] = true;
             return Result(result);
         }
         case 0x02: {
@@ -294,13 +306,13 @@ std::vector<u8> Server(u32 procedure, const std::vector<u8>& data) {
             if (!Present(At(data, 0), At(data, 4))) return Result(kNoCard);
             const u32 left = At(data, 0x10);
             if (left)
-                for (u32 i = 0; i <= card.current.size(); ++i)
-                    m.Write(left + i, i < card.current.size() ? u8(card.current[i]) : 0, 1);
+                for (u32 i = 0; i <= card.current[g_port].size(); ++i)
+                    m.Write(left + i, i < card.current[g_port].size() ? u8(card.current[g_port][i]) : 0, 1);
             const std::string name = PathAt(data, 0x14);
             fs::path path;
             if (!HostPath(name, &path) || !fs::is_directory(path, error)) return Result(kNoEntry);
-            std::string next = !name.empty() && name[0] == '/' ? name : card.current + "/" + name;
-            card.current = next.empty() ? "/" : next;
+            std::string next = !name.empty() && name[0] == '/' ? name : card.current[g_port] + "/" + name;
+            card.current[g_port] = next.empty() ? "/" : next;
             return Result(0);
         }
         case 0x0D: {

@@ -168,15 +168,18 @@ public:
     }
     void SetBloom(int strength) override { bloom_.store(std::clamp(strength, 0, 10)); }
     void SetPictureLabel(std::vector<std::uint32_t> rgba, std::uint32_t width, std::uint32_t height, float x0,
-                         float y0, float x1, float y1) override {
+                         float y0, float x1, float y1, std::uint32_t layer_w, std::uint32_t layer_h) override {
         std::lock_guard<std::mutex> hold(label_lock_);
         if (rgba.size() != std::size_t(width) * height || width > kLabelMaxW || height > kLabelMaxH) rgba.clear();
         if (rgba == label_pixels_ && width == label_w_ && height == label_h_ && x0 == label_rect_[0] &&
-            y0 == label_rect_[1] && x1 == label_rect_[2] && y1 == label_rect_[3])
+            y0 == label_rect_[1] && x1 == label_rect_[2] && y1 == label_rect_[3] && layer_w == label_layer_w_ &&
+            layer_h == label_layer_h_)
             return;
         label_pixels_ = std::move(rgba);
         label_w_ = width;
         label_h_ = height;
+        label_layer_w_ = layer_w;
+        label_layer_h_ = layer_h;
         label_rect_[0] = x0;
         label_rect_[1] = y0;
         label_rect_[2] = x1;
@@ -303,6 +306,10 @@ public:
         mouse_.moved = false;
         return true;
     }
+    std::uint32_t MouseHeld() override {
+        std::lock_guard<std::mutex> hold(mouse_lock_);
+        return mouse_.held;
+    }
     void SetCursorArt(std::vector<std::uint32_t> rgba, std::uint32_t width, std::uint32_t height,
                       std::uint32_t hot_x, std::uint32_t hot_y) override {
         std::lock_guard<std::mutex> hold(mouse_lock_);
@@ -385,6 +392,14 @@ private:
     bool stamp_tried_ = false;
     bool present_stamped_[kInFlight] = {};
     bool copy_stamped_[5] = {};
+    // The present's steps (g_display_post_ns): kPostSteps + 1 marks a slot, in a pool of their own.
+    VkQueryPool post_stamps_ = VK_NULL_HANDLE;
+    bool post_stamped_[kInFlight] = {};
+    void PostMark(int mark) {
+        if (post_stamps_)
+            vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, post_stamps_,
+                                std::uint32_t(slot_ * (kPostSteps + 1) + mark));
+    }
     void EnsureStamps();
     void TakeStamp(std::uint32_t first, std::atomic<std::uint64_t>& into);
     int slot_ = 0;
@@ -479,6 +494,7 @@ private:
     std::vector<std::uint32_t> label_pixels_;
     std::uint32_t label_w_ = 0, label_h_ = 0;
     float label_rect_[4] = {};
+    std::uint32_t label_layer_w_ = 0, label_layer_h_ = 0;      // SetPictureLabel's layer_w / layer_h
     std::uint64_t label_generation_ = 0, label_uploaded_ = 0;
     VkImage label_image_[3] = {};
     VkDeviceMemory label_memory_[3] = {};
@@ -500,7 +516,8 @@ private:
        no label (or it could not be made): the picture as it is. */
     // (width / height: the picture's in, the label's result's out - at the label's own size when it covers the
     // whole picture and is larger: a menu page's letters are not squeezed into a 224-line picture first.)
-    bool RecordLabel(VkImage source, std::uint32_t& width, std::uint32_t& height);
+    bool RecordLabel(VkImage source, std::uint32_t& width, std::uint32_t& height, std::uint32_t shown_w,
+                     std::uint32_t shown_h);
     std::uint32_t label_out_w_ = 0, label_out_h_ = 0;
     void DestroyLabel();
     // PS2HOST_DISPLAY_SHOT=<n>:<file.bmp> (development): the n-th present's picture as it is blitted to the
@@ -579,6 +596,10 @@ private:
     std::condition_variable paced_wake_;
     std::deque<int> ready_;                 // pictures waiting to be shown, oldest first
     int taken_ = -1;                        // the one being shown
+    // When each picture was last copied into (PresentImageAt's count): the free one copied into longest ago is
+    // taken next, so its last copy has had the most time on the GPU.
+    std::uint64_t paced_used_[kPaced] = {};
+    std::uint64_t paced_count_ = 0;
     bool stop_ = false;
     std::thread present_thread_;
     std::mutex present_lock_;               // the swapchain and cmds_: the present thread, or Present
@@ -738,6 +759,10 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT f3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     const bool dynamic_blend = OfferDynamicBlend(gpu_, &f3, &device_extensions);
     if (dynamic_blend) v13.pNext = &f3;
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR stats{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    const bool pipeline_stats = OfferPipelineStats(gpu_, &stats, &device_extensions);
+    if (pipeline_stats) stats.pNext = v13.pNext, v13.pNext = &stats;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &features;
     dci.queueCreateInfoCount = 1;
@@ -746,6 +771,7 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
     dci.ppEnabledExtensionNames = device_extensions.data();
     if (!Check(vkCreateDevice(gpu_, &dci, nullptr, &device_), "vkCreateDevice")) return false;
     g_dynamic_blend = dynamic_blend;
+    g_pipeline_stats = pipeline_stats;
     // Device functions stay the loader's: see gpu.cpp.
     vkGetDeviceQueue(device_, family_, 0, &queue_);
 
@@ -1040,6 +1066,20 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
         vkCmdResetQueryPool(cmd_, stamps_, 2 * std::uint32_t(slot_), 2);
         vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stamps_, 2 * std::uint32_t(slot_));
     }
+    if (post_stamps_) {
+        const std::uint32_t first = std::uint32_t(slot_ * (kPostSteps + 1));
+        if (post_stamped_[slot_]) {
+            std::uint64_t ticks[kPostSteps + 1] = {};
+            if (vkGetQueryPoolResults(device_, post_stamps_, first, kPostSteps + 1, sizeof ticks, ticks,
+                                      sizeof ticks[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                for (int i = 0; i < kPostSteps; ++i)
+                    if (ticks[i + 1] >= ticks[i])
+                        g_display_post_ns[i].fetch_add(std::uint64_t(double(ticks[i + 1] - ticks[i]) * stamp_ns_),
+                                                       std::memory_order_relaxed);
+        }
+        post_stamped_[slot_] = false;
+        vkCmdResetQueryPool(cmd_, post_stamps_, first, kPostSteps + 1);
+    }
     return true;
 }
 
@@ -1058,6 +1098,8 @@ void VulkanDisplay::EnsureStamps() {
         return;
     }
     stamp_ns_ = p.limits.timestampPeriod;
+    qci.queryCount = (kPostSteps + 1) * kInFlight;
+    if (vkCreateQueryPool(device_, &qci, nullptr, &post_stamps_) != VK_SUCCESS) post_stamps_ = VK_NULL_HANDLE;
 }
 
 void VulkanDisplay::TakeStamp(std::uint32_t first, std::atomic<std::uint64_t>& into) {
@@ -1859,7 +1901,8 @@ void VulkanDisplay::WriteLabelSet() {
     vkUpdateDescriptorSets(device_, 3, writes, 0, nullptr);
 }
 
-bool VulkanDisplay::RecordLabel(VkImage source, std::uint32_t& width, std::uint32_t& height) {
+bool VulkanDisplay::RecordLabel(VkImage source, std::uint32_t& width, std::uint32_t& height, std::uint32_t shown_w,
+                                std::uint32_t shown_h) {
     std::unique_lock<std::mutex> hold(label_lock_);
     if (label_pixels_.empty() || label_failed_ || !width || !height) return false;
     label_failed_ = true;                   // until it is all made
@@ -1892,7 +1935,7 @@ bool VulkanDisplay::RecordLabel(VkImage source, std::uint32_t& width, std::uint3
         dai.descriptorSetCount = 1;
         dai.pSetLayouts = &label_set_layout_;
         if (!Check(vkAllocateDescriptorSets(device_, &dai, &label_set_), "label descriptor set")) return false;
-        const VkPushConstantRange params{VK_SHADER_STAGE_COMPUTE_BIT, 0, 24};
+        const VkPushConstantRange params{VK_SHADER_STAGE_COMPUTE_BIT, 0, 48};
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pli.setLayoutCount = 1;
         pli.pSetLayouts = &label_set_layout_;
@@ -1929,13 +1972,23 @@ bool VulkanDisplay::RecordLabel(VkImage source, std::uint32_t& width, std::uint3
     }
     // The images at the picture's size and the label's (made again when either changes; earlier presents may
     // still read the old ones), the label's pixels uploaded when they changed.
-    const bool whole = label_rect_[0] <= 0.001f && label_rect_[1] <= 0.001f && label_rect_[2] >= 0.999f &&
-                       label_rect_[3] >= 0.999f;
-    const std::uint32_t out_w = whole ? std::max(width, label_w_) : width;
-    const std::uint32_t out_h = whole ? std::max(height, label_h_) : height;
+    // A layer over the whole picture (its part sent, SetPictureLabel's layer_w / layer_h, or all of it): blended at
+    // its own size where the picture is smaller - its letters as sharp as drawn - but never past the size shown
+    // (God of War II's prompt layer, 2048 x 1152 sent whole: a 1920 x 1080 picture taken to 2048 x 1152 for the
+    // rest of the post and averaged back down - its label step ~0.7-0.8 ms of a present, P1 2026-12-10).
+    const bool whole = label_layer_w_ || (label_rect_[0] <= 0.001f && label_rect_[1] <= 0.001f &&
+                                          label_rect_[2] >= 0.999f && label_rect_[3] >= 0.999f);
+    const std::uint32_t layer_w = label_layer_w_ ? label_layer_w_ : label_w_;
+    const std::uint32_t layer_h = label_layer_h_ ? label_layer_h_ : label_h_;
+    const std::uint32_t out_w = whole ? std::max(width, shown_w ? std::min(layer_w, shown_w) : layer_w) : width;
+    const std::uint32_t out_h = whole ? std::max(height, shown_h ? std::min(layer_h, shown_h) : layer_h) : height;
     const bool resize = width != label_size_w_ || height != label_size_h_ || out_w != label_out_w_ ||
                         out_h != label_out_h_ || !label_image_[1];
-    const bool retex = label_w_ != label_tex_w_ || label_h_ != label_tex_h_ || !label_image_[2];
+    // The label's image only made anew when the label outgrows it (label.comp reads its top left, clamped at the
+    // label's own edge): God of War II's pulsing mash circle - a label of a new size every frame - made a new image
+    // and waited for an idle GPU each frame (P1 2026-12-10, his fight's slow windows ~72-80 against ~78-94 with the
+    // label drawn once). Grown by a quarter at least, in steps of 64.
+    const bool retex = label_w_ > label_tex_w_ || label_h_ > label_tex_h_ || !label_image_[2];
     const bool upload = label_generation_ != label_uploaded_;
     // New images wait for the GPU (earlier frames may read the old ones); new pixels do not - they go through this
     // frame's own part of the staging buffer, and the copy's barrier orders it after the frames before (a label
@@ -1956,11 +2009,17 @@ bool VulkanDisplay::RecordLabel(VkImage source, std::uint32_t& width, std::uint3
         label_out_h_ = out_h;
     }
     if (retex) {
-        if (!MakeLabelImage(2, label_w_, label_h_, VK_FORMAT_B8G8R8A8_UNORM,
+        auto grown = [](std::uint32_t need, std::uint32_t had, std::uint32_t most) {
+            const std::uint32_t want = std::max(need, had + had / 4);
+            return std::min(most, std::max(need, (want + 63u) & ~63u));
+        };
+        const std::uint32_t tex_w = grown(label_w_, label_tex_w_, std::max(kLabelMaxW, label_w_));
+        const std::uint32_t tex_h = grown(label_h_, label_tex_h_, std::max(kLabelMaxH, label_h_));
+        if (!MakeLabelImage(2, tex_w, tex_h, VK_FORMAT_B8G8R8A8_UNORM,
                             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
             return false;
-        label_tex_w_ = label_w_;
-        label_tex_h_ = label_h_;
+        label_tex_w_ = tex_w;
+        label_tex_h_ = tex_h;
     }
     if (resize || retex) WriteLabelSet();
     if (upload || retex) {
@@ -1979,8 +2038,9 @@ bool VulkanDisplay::RecordLabel(VkImage source, std::uint32_t& width, std::uint3
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         label_uploaded_ = label_generation_;
     }
-    struct { float rect[4]; std::int32_t size[2]; } params{
-        {label_rect_[0], label_rect_[1], label_rect_[2], label_rect_[3]}, {std::int32_t(out_w), std::int32_t(out_h)}};
+    struct { float rect[4]; std::int32_t size[2]; float pad[2]; float texels[4]; } params{
+        {label_rect_[0], label_rect_[1], label_rect_[2], label_rect_[3]}, {std::int32_t(out_w), std::int32_t(out_h)},
+        {0, 0}, {float(label_w_), float(label_h_), float(label_tex_w_), float(label_tex_h_)}};
     hold.unlock();
     // The picture as RGBA (a blit converts the display's BGRA), to be sampled.
     Barrier(cmd_, label_image_[0], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
@@ -2305,6 +2365,7 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     shown_seen_.store(true);
     shown_h_.store(std::max(dh, 1));
     // Anti-aliasing: FXAA or SMAA at the picture's size.
+    PostMark(0);
     const AntiAliasing mode = AntiAliasing(anti_aliasing_.load());
     if (mode == AntiAliasing::kFxaa && EnsurePost(width, height, width, height)) {
         RecordPost(source, width, height, fxaa_pipeline_);
@@ -2313,6 +2374,7 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
         RecordSmaa(source, width, height);
         source = post_out_;
     }
+    PostMark(1 + kPostAa);
     // BLOOM: the bright parts' glow added, after the anti-aliasing, at the picture's size (before it is scaled).
     bool rgba = source == post_out_;
     if (bloom_.load() > 0 && width && height && EnsureBloom(width, height)) {
@@ -2320,11 +2382,13 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
         source = bloom_image_[3];
         rgba = true;
     }
+    PostMark(1 + kPostBloom);
     // A port's label in the picture (SetPictureLabel): after the post effects, before the scaling.
-    if (RecordLabel(source, width, height)) {
+    if (RecordLabel(source, width, height, std::uint32_t(dw), std::uint32_t(dh))) {
         source = label_image_[1];
         rgba = true;
     }
+    PostMark(1 + kPostLabel);
     // To the shown size (RecordScale), then copied 1:1: a picture drawn larger averaged down (downsample.comp -
     // what SSAA did, for every render size above the window); smaller, FSR 1's EASU for a picture at most as
     // large each way (UPSCALING FSR) or bilinear; then SHARPENING (RCAS) whatever came before. Nothing to do -
@@ -2341,6 +2405,7 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
         height = std::uint32_t(dh);
         rgba = true;
     }
+    PostMark(1 + kPostScale);
     ShotRecord(source, width, height, rgba);
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -2354,6 +2419,8 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     Barrier(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    PostMark(1 + kPostBlit);
+    if (post_stamps_) post_stamped_[slot_] = true;
     return true;
 }
 
@@ -2504,13 +2571,25 @@ bool VulkanDisplay::PresentImageAt(std::uint64_t image, int layout, std::uint32_
     int slot = -1;
     {
         std::lock_guard<std::mutex> hold(paced_lock_);
-        for (int i = 0; i < kPaced && slot < 0; ++i)
-            if (i != taken_ && std::find(ready_.begin(), ready_.end(), i) == ready_.end()) slot = i;
+        // The free one copied into longest ago - not the first free: with one shown and none waiting that was
+        // picture 0 or 1 in turn, each copied into again two pictures on, and its last blit not yet run on the GPU
+        // there (God of War II's slow fight pictures: the renderer's thread waited on that fence ~2.9 ms in every
+        // second picture, 1.2 s of its 6.7 s, P1's timeline on v1211zl, 2026-12-11). PS2HOST_PACED_FIRST_FREE=1:
+        // the first free, as before.
+        static const bool first_free = [] {
+            const char* e = std::getenv("PS2HOST_PACED_FIRST_FREE");
+            return e && *e == '1';
+        }();
+        for (int i = 0; i < kPaced; ++i)
+            if (i != taken_ && std::find(ready_.begin(), ready_.end(), i) == ready_.end() &&
+                (slot < 0 || (!first_free && paced_used_[i] < paced_used_[slot])))
+                slot = i;
         if (slot < 0) {
             slot = ready_.front();
             ready_.pop_front();
             if (observer_) observer_(paced_[slot].due_ns, 0, true);     // its turn lost
         }
+        paced_used_[slot] = ++paced_count_;
     }
     PacedPicture& p = paced_[slot];
     vkWaitForFences(device_, 1, &p.copied, VK_TRUE, UINT64_MAX);    // its command buffer, from last time
@@ -3076,7 +3155,8 @@ bool VulkanDisplay::PumpEvents() {
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) {
             MouseAt(e.button.x, e.button.y);
             const int bit = e.button.button == SDL_BUTTON_LEFT ? 0 : e.button.button == SDL_BUTTON_MIDDLE ? 1
-                          : e.button.button == SDL_BUTTON_RIGHT ? 2 : -1;
+                          : e.button.button == SDL_BUTTON_RIGHT ? 2 : e.button.button == SDL_BUTTON_X1 ? 3
+                          : e.button.button == SDL_BUTTON_X2 ? 4 : -1;
             std::lock_guard<std::mutex> hold(mouse_lock_);
             if (bit >= 0 && e.button.down) {
                 mouse_.held |= 1u << bit;
@@ -3223,17 +3303,26 @@ void VulkanDisplay::UpdateCursor() {
 
 namespace {
 std::uint8_t FamilyOf(SDL_Gamepad* pad) {
-    switch (SDL_GetGamepadType(pad)) {
+    // (The prompts' templates, prompts.h: a PlayStation or Nintendo controller by its type first - SDL names it
+    // even through Steam Input; then Valve's own (vendor 0x28DE: a Steam Controller, the Steam Deck's controls,
+    // Steam Input's virtual pad); then Xbox.)
+    const SDL_GamepadType type = SDL_GetGamepadType(pad);
+    switch (type) {
         case SDL_GAMEPAD_TYPE_PS3:
         case SDL_GAMEPAD_TYPE_PS4:
         case SDL_GAMEPAD_TYPE_PS5:
             return Display::kPlayStationController;
-        case SDL_GAMEPAD_TYPE_XBOX360:
-        case SDL_GAMEPAD_TYPE_XBOXONE:
-            return Display::kXboxController;
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+            return Display::kNintendoController;
         default:
-            return Display::kOtherController;
+            break;
     }
+    if (SDL_GetGamepadVendor(pad) == 0x28DE) return Display::kSteamController;
+    if (type == SDL_GAMEPAD_TYPE_XBOX360 || type == SDL_GAMEPAD_TYPE_XBOXONE) return Display::kXboxController;
+    return Display::kOtherController;
 }
 
 /* One controller as a DualShock 2 reads. */
@@ -3266,6 +3355,13 @@ Display::PadState ReadPad(SDL_Gamepad* pad) {
         s.sticks[i] = (v > -4096 && v < 4096) ? 0x80 : std::uint8_t((v + 32768) >> 8);
     }
     s.family = FamilyOf(pad);
+    // Beyond a DualShock (only through a binding - bind::PadExtraSource): the back grips (SDL's paddles: 1 the upper,
+    // L4 / R4, 2 the lower, L5 / R5), Quick Access (misc 1 on the Steam Deck) and the guide (Steam) button.
+    static const SDL_GamepadButton kExtras[6] = {SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1,
+                                                 SDL_GAMEPAD_BUTTON_LEFT_PADDLE2, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2,
+                                                 SDL_GAMEPAD_BUTTON_MISC1, SDL_GAMEPAD_BUTTON_GUIDE};
+    for (int i = 0; i < 6; ++i)
+        if (SDL_GetGamepadButton(pad, kExtras[i])) s.extra |= std::uint8_t(1u << i);
     return s;
 }
 }  // namespace
@@ -3367,6 +3463,7 @@ VulkanDisplay::~VulkanDisplay() {
     if (overlay_buffer_) vkDestroyBuffer(device_, overlay_buffer_, nullptr);
     if (overlay_memory_) vkFreeMemory(device_, overlay_memory_, nullptr);
     if (stamps_) vkDestroyQueryPool(device_, stamps_, nullptr);
+    if (post_stamps_) vkDestroyQueryPool(device_, post_stamps_, nullptr);
     DestroyLabel();
     DestroyBloomImages();
     if (bloom_pipeline_) vkDestroyPipeline(device_, bloom_pipeline_, nullptr);

@@ -28,9 +28,12 @@ namespace ps2host {
 namespace mc2 {
 
 /* The card's directory; empty when no card was given (the game then finds
-   none, through its own handlers). */
-const std::string& CardDirectory();
-void SetCardDirectory(const std::string& directory);
+   none, through its own handlers). Socket 0 is slot 1 (--memcard), socket 1
+   slot 2 (--memcard2, or set by the port: God of War II moves a full card
+   there, the maintainer 2026-12-09); slot 2 without a directory answers "no
+   card" (0x81010013) as libmc2's own handler does with the slot empty. */
+const std::string& CardDirectory(int socket = 0);
+void SetCardDirectory(const std::string& directory, int socket = 0);
 
 /* (socket, SceMc2InfoParam*): type 2 (a PS2 card), formatted, free KB. */
 void GetInfo(lifted::Context& c);
@@ -49,6 +52,31 @@ void GetDir(lifted::Context& c);
    +0, size +4, created +8, modified +0x18, name +0x40); 0x81010011 when found,
    as libmc2's has it. SearchFile is made of it. */
 void Lookup(lifted::Context& c);
+
+/* A full card moves on (Option P, the maintainer 2026-12-09: every port - "es
+   ist hilfreich und hat für kein spiel einen nachteil"). At the game's start,
+   before it boots, never in play: when slot 1's card is full, the card in slot
+   2 goes to the archive (a folder of its own there, named by the time; kept,
+   never deleted - he renames one back to slot 2's name to load it), slot 1's
+   card moves to slot 2, and slot 1 gets a new empty card. Full: `saves` (the
+   game's own limit, found at bring-up: God of War II 10) reached, counted by
+   `count` (none: the card's top-level directories, one a save for most
+   games), or less free than `save_kb` (one save of the game), whichever
+   first; 0 leaves that test out. Slot 2's place: SetCardDirectory(dir, 1), or
+   else beside slot 1's, its name with "2" (memcard -> memcard2); the archive
+   beside them, "<slot 1's name>_archive". True when the cards moved. */
+struct CardLimits {
+    int saves = 0;
+    int (*count)(const std::string& card) = nullptr;
+    unsigned save_kb = 0;
+};
+bool RotateIfFull(const CardLimits& limits);
+/* The port's limits, given when it registers (before the host has the
+   cards): the host then calls RotateIfFull itself, once the cards are set and
+   before the game boots. Without them nothing rotates. */
+void SetCardLimits(const CardLimits& limits);
+/* (host.cpp, after --memcard / --memcard2: the rotation with the port's limits.) */
+void RotateAtStart();
 
 }  // namespace mc2
 }  // namespace ps2host

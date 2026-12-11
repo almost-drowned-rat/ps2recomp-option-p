@@ -202,6 +202,7 @@ std::string Scratchpad(const Channel& ch, u32 chcr, bool describe) {
                 u8* to = Plain(m, to_address + i) ? m.Translate(to_address + i, run) : nullptr;
                 if (const u8* source = to ? m.Translate(from, run) : nullptr) {
                     std::memmove(to, source, run);
+                    m.NoteBulkWrite(to_address + i, run, "SPR_FROM DMA");
                     i += run;
                     continue;
                 }
@@ -937,7 +938,8 @@ void FinishCapture(u64 frame) {
                      (unsigned long long)(gs::DisplayFlips() - g_capture_flips),
                      (unsigned long long)(g.primitives() - g_capture_prims),
                      (long long)frame - g_capture_frame + 2);
-        std::fprintf(f, "files: screen.bmp (as drawn, at the internal resolution), screen_1x.bmp (the PS2's "
+        std::fprintf(f, "files: screen.bmp (as drawn, at the internal resolution), screen_shown.bmp (that with the "
+                        "port's texts and prompt icons over it, as the window shows them), screen_1x.bmp (the PS2's "
                         "640x448, a PAL game's 640x512), passes/ (each target as a pass left it, at 1x), gsmem.bin (GS local memory "
                         "after the frame: engine/tools/gsmem.py), trace.txt (the frame's GS packets and "
                         "primitives), replay.bin (the frames' GS stream: --gs-replay, PS2HOST_REPLAY_GPU, "
@@ -1155,10 +1157,25 @@ void FrameDone(u64 frame) {
     // no trace): the GS thread ends the frame itself where the frame's
     // packets end - the GPU's frame, the window's picture - and the EE goes
     // straight on (it waited for the GS and the GPU at every frame before).
-    // PS2HOST_CAPTURE_FRAME=N: as F12 at frame N (a scripted run's).
-    static const long long capture_at = std::getenv("PS2HOST_CAPTURE_FRAME") ? std::atoll(std::getenv("PS2HOST_CAPTURE_FRAME")) : -1;
-    if ((long long)frame == capture_at) g_capture_request = true;
-    if (g_capture_request.exchange(false) && g_capture_frame < 0 && GpuPrimary()) StartCapture(frame);
+    // PS2HOST_CAPTURE_FRAME=N or N1,N2,...: as F12 at those frames (a scripted run's; several - one run's full-size
+    // pictures for a gate, P1 2026-12-10). A capture asked for while one is still being taken waits for it.
+    static const std::vector<long long> capture_at = [] {
+        std::vector<long long> v;
+        if (const char* e = std::getenv("PS2HOST_CAPTURE_FRAME"))
+            for (const char* s = e; *s;) {
+                char* end = nullptr;
+                const long long n = std::strtoll(s, &end, 10);
+                if (end == s) break;
+                v.push_back(n);
+                s = *end == ',' ? end + 1 : end;
+            }
+        return v;
+    }();
+    if (std::find(capture_at.begin(), capture_at.end(), (long long)frame) != capture_at.end()) g_capture_request = true;
+    if (g_capture_request && g_capture_frame < 0 && GpuPrimary()) {
+        g_capture_request = false;
+        StartCapture(frame);
+    }
     // The capture ends two vertical blanks on - and only once the game showed pictures in them: a game behind
     // gets the blanks it missed back to back, with nothing drawn between (ZOE US 2026-11-13: 7 of 8 captures in
     // explosions held GS memory and no packet). At least 3 display flips (a whole picture for a game that flips

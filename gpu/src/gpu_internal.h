@@ -27,6 +27,8 @@ inline VkResult LoadVulkan() {
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <unordered_map>
@@ -61,6 +63,29 @@ inline std::atomic<bool> g_dynamic_blend{false};
    NVIDIA, Turnip, ...); FAST on wherever offered; COMPATIBLE off. The renderer's "[gpu] blending:" line says why. */
 inline std::atomic<int> g_gpu_blending{int(GpuBlending::kAuto)};
 inline std::atomic<const char*> g_dynamic_blend_why{"not offered"};
+/* PS2HOST_PIPELINE_STATS=1 (a measurement, P 2026-12-09): the GS pipelines made with the driver's statistics
+   captured (VK_KHR_pipeline_executable_properties) and each one's logged - registers, occupancy, instructions as the
+   driver names them - to see what the textured gs.frag pipelines cost the GPU in registers (12-04: any early exit
+   of a textured draw's shading -0.6 ms at 5x, whichever: its code's size, not its work). Set by whoever makes the
+   device (OfferPipelineStats). */
+inline std::atomic<bool> g_pipeline_stats{false};
+inline bool OfferPipelineStats(VkPhysicalDevice gpu, VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR* f,
+                               std::vector<const char*>* extensions) {
+    const char* e = std::getenv("PS2HOST_PIPELINE_STATS");
+    if (!e || e[0] != '1') return false;
+    std::uint32_t count = 0;
+    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr);
+    std::vector<VkExtensionProperties> offered(count);
+    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, offered.data());
+    for (const VkExtensionProperties& x : offered)
+        if (std::strcmp(x.extensionName, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) == 0) {
+            f->pipelineExecutableInfo = VK_TRUE;
+            extensions->push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+            return true;
+        }
+    std::fprintf(stderr, "[gpu] PS2HOST_PIPELINE_STATS: the device has no VK_KHR_pipeline_executable_properties\n");
+    return false;
+}
 /* The device's offer: true with `f3` filled in (all three on) and the extension's name added to `extensions` - the
    caller chains `f3` into its features and enables them, then sets g_dynamic_blend. */
 inline bool OfferDynamicBlend(VkPhysicalDevice gpu, VkPhysicalDeviceExtendedDynamicState3FeaturesEXT* f3,
@@ -119,6 +144,11 @@ inline std::atomic<std::uint64_t> g_gpu_ns{0};
 /* PS2HOST_GPU_PROFILE: the display's own GPU time, apart from the renderer's (its
    presents' command buffers: clear, AA / FSR, blit, overlay; and the paced copies). */
 inline std::atomic<std::uint64_t> g_display_present_ns{0}, g_display_copy_ns{0}, g_display_presents{0};
+/* PS2HOST_GPU_PROFILE: a present's steps, each from the end of the one before (timestamps at the bottom of the pipe:
+   the GPU done with all before it): anti-aliasing, bloom, the label, scaling + sharpening, the window's blit +
+   overlay (P 2026-12-10: God of War II's post at 1080 ~1.9 ms a picture, by step unknown). */
+enum { kPostAa, kPostBloom, kPostLabel, kPostScale, kPostBlit, kPostSteps };
+inline std::atomic<std::uint64_t> g_display_post_ns[kPostSteps] = {};
 /* PS2HOST_GPU_PROFILE: the GPU's time by what it did (GpuProfileReport). */
 /* (kProfSwizzle: a colour target to memory; from memory, depth out / in, the views' conversions and the channel
    shuffle each apart - P 2026-12-01: GoW II's 16:9 1920x1080 "swizzle" was a fifth of its GPU time, by kind unknown.) */
@@ -201,12 +231,25 @@ public:
     }
     /* Counts command buffers begun: what was set in one is not in the next. */
     std::uint64_t recording_id() const { return recordings_; }
+    /* Record's calls so far: work outside the batches' draws (anything of it may write a target). */
+    std::uint64_t records() const { return records_; }
     /* The recording the next recorded work goes into: the open one, or the one the next Record begins - for what
        is placed for it ahead (the GS renderer's CLUT ring, filled as primitives arrive): recording_id() is the
        next one's only once it has begun (agent L, 2026-11-22: what was placed before a frame's first recording
        began was counted for the recording before, and the new one's own entries wrote over it). */
     std::uint64_t filling_id() const { return open_ ? recordings_ : recordings_ + 1; }
-    static constexpr int kSlots = 3;
+    /* The command buffer slots made (kSlots) and used in turn (slots_: PS2HOST_GPU_SLOTS, 2 to kSlots, 5 by
+       default - how many submissions may be in flight before Flush waits for the oldest: God of War II's lightning
+       waits there ~26 % of its renderer thread while the GPU's stamped work fills about half of the frame, P1's
+       samples 2026-12-10). 3 until 2026-12-11: P1's A/B in the fight (2 rounds, interleaved) 89.7/92.7 pictures a
+       second at 3, 94.1/94.5 at 5, the worst windows +1 - submissions, not frames (the swapchain still paces those),
+       and every slot's resources made anyway. */
+    static constexpr int kSlots = 6;
+    const int slots_ = [] {
+        const char* e = std::getenv("PS2HOST_GPU_SLOTS");
+        const int n = e ? std::atoi(e) : 5;
+        return n < 2 ? 2 : n > kSlots ? kSlots : n;
+    }();
     /* The command buffer recording goes into (or will). */
     int slot() const { return current_; }
     /* Records with `record`, submits, and waits for it to finish. */
@@ -237,6 +280,7 @@ private:
     std::string describe_;
     bool open_ = false;
     std::uint64_t recordings_ = 0;
+    std::uint64_t records_ = 0;
     // Two timestamps a slot: as its command buffer starts and as it ends.
     VkQueryPool timestamps_ = VK_NULL_HANDLE;
     double timestamp_ns_ = 0;               // a tick, in nanoseconds
@@ -285,6 +329,7 @@ inline int g_record_line = 0;
 template <typename F>
 void VulkanGpu::Record(F&& record, int line) {
     g_record_line = line;
+    ++records_;
     RecordInPass([&](VkCommandBuffer c) {
         if (end_pass) end_pass(c);
         record(c);
@@ -368,7 +413,7 @@ inline bool VulkanGpu::Flush() {
         for (auto& f : slot_done_[current_]) f();
         slot_done_[current_].clear();
     }
-    current_ = (current_ + 1) % kSlots;
+    current_ = (current_ + 1) % slots_;
     cmd = cmds[current_];
     return Retire(current_, "a full ring") && ok;
 }
@@ -376,7 +421,7 @@ inline bool VulkanGpu::Flush() {
 inline bool VulkanGpu::Submit(const char* why) {
     bool ok = Flush();
     // Oldest first: current_ is free, the one after it was handed over first.
-    for (int i = 1; i <= kSlots; ++i) ok = Retire((current_ + i) % kSlots, why) && ok;
+    for (int i = 1; i <= slots_; ++i) ok = Retire((current_ + i) % slots_, why) && ok;
     std::vector<std::function<void()>> done;        // waited on nothing recorded
     done.swap(after_submit_);
     for (auto& f : done) f();

@@ -10,6 +10,9 @@ layout(set = 0, binding = 2) uniform sampler2D label;      // the label, bilinea
 layout(push_constant) uniform Params {
     vec4 rect;          // x0, y0, x1, y1 of the label in the picture (0..1)
     ivec2 size;         // the picture's (and the target's) size
+    vec4 texels;        // the label's size (x, y) in its image's top left, the image's size (z, w): an image kept
+                        // as large as the largest label yet - a pulsing prompt icon, a new size every frame, no new
+                        // image (and wait for an idle GPU) each time; its edge clamped as the sampler's own
 } p;
 
 void main() {
@@ -19,7 +22,8 @@ void main() {
     vec4 c = textureLod(source, uv, 0.0);
     if (uv.x >= p.rect.x && uv.x < p.rect.z && uv.y >= p.rect.y && uv.y < p.rect.w) {
         const vec2 luv = (uv - p.rect.xy) / (p.rect.zw - p.rect.xy);
-        const vec4 l = textureLod(label, luv, 0.0);
+        const vec2 at_texel = clamp(luv * p.texels.xy, vec2(0.5), p.texels.xy - 0.5);
+        const vec4 l = textureLod(label, at_texel / p.texels.zw, 0.0);
         c.rgb = mix(c.rgb, l.rgb, l.a);
     }
     imageStore(target, at, vec4(c.rgb, 1.0));

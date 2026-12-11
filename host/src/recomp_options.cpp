@@ -54,15 +54,18 @@ unsigned long long (*g_now)() = SteadyNs;     // SetClockForTests
 // The page an engine setting goes on: by its panel page, or for DISPLAY and RENDERING by name (TEXTURE FILTERING on
 // RENDERING beside the shader lines, the maintainer 2026-11-23).
 int PageOfSetting(const PcSetting& s) {
-    if (s.label == "TEXTURE FILTERING") return kRender;
+    // OPTION-P (the maintainer 2026-12-10, "klingt sehr gut"): the emulation's own settings - RENDERING's (gone),
+    // TEXTURES, CORE HINTS (from PERFORMANCE), BUTTON ICONS.
+    if (s.label == "BUTTON ICONS" || s.label == "TEXTURE FILTERING" || s.label == "SHADER COMPILE" ||
+        s.label == "SHADER NOTICE" || s.label == "TEXTURES" || s.label == "CORE HINTS")
+        return kOptionP;
     if (s.page == "POST PROCESSING") return kPost;
     if (s.page == "PERFORMANCE") return kRate;
     if (s.label == "DISPLAY MODE" || s.label == "RENDER RESOLUTION" || s.label == "ASPECT RATIO" ||
         s.label == "STRETCH CUTSCENES" || s.label == "FIELD OF VIEW")
         return kDisplay;
-    if (s.label == "SHADER COMPILE" || s.label == "SHADER NOTICE") return kRender;
     if (s.label == "LANGUAGE" || s.label == "DUB") return kLanguage;
-    return kTop;                // TEXTURES (with a pack)
+    return kTop;
 }
 
 std::vector<std::pair<std::string, std::string>> RestartLines() {
@@ -145,6 +148,7 @@ const char* PageName(int page) {
         case kRender: return "RENDERING";
         case kEnhance: return "ENHANCEMENTS";     // was GAME ENHANCEMENTS (the maintainer 2026-12-06: shorter)
         case kLanguage: return "LANGUAGE";
+        case kOptionP: return "OPTION-P";
         case kRestart: return "RESTART NEEDED";
         default: return "";
     }
@@ -180,10 +184,12 @@ std::vector<Line> Lines(int page) {
         const bool row = st.side_by_side ? st.side_by_side(s.label, s.values.size()) : s.values.size() == 2;
         lines.push_back({Kind::kSetting, label, i, s.value, row ? s.values : std::vector<std::string>{}});
     };
+    // (A port's line on RENDERING - gone 2026-12-10 - is on OPTION-P.)
+    const auto port_page = [](int p) { return p == kRender ? int(kOptionP) : p; };
     const auto port = [&](int on) {
         for (int i = 0; i < int(st.port_lines.size()); ++i) {
             const PortLine& p = st.port_lines[std::size_t(i)];
-            if (p.page == on) lines.push_back({Kind::kPort, p.label, i, p.get ? p.get() : "", p.values});
+            if (port_page(p.page) == on) lines.push_back({Kind::kPort, p.label, i, p.get ? p.get() : "", p.values});
         }
     };
     const auto language = [&] {
@@ -195,10 +201,11 @@ std::vector<Line> Lines(int page) {
     };
     if (page == kTop) {
         // DISPLAY first, then POST PROCESSING (the maintainer 2026-11-20).
-        for (int group : {kDisplay, kPost, kRate, kRender, kEnhance}) {
+        // (RENDERING gone, the maintainer 2026-12-10: its lines on OPTION-P - "option-p vor enhancments".)
+        for (int group : {kDisplay, kPost, kRate, kOptionP, kEnhance}) {
             bool any = false;
             for (const auto& s : settings) any = any || PageOfSetting(s) == group;
-            for (const auto& p : st.port_lines) any = any || p.page == group;
+            for (const auto& p : st.port_lines) any = any || port_page(p.page) == group;
             if (any) lines.push_back({Kind::kGroup, PageName(group), group, "", {}});
         }
         port(kTop);
@@ -222,6 +229,20 @@ std::vector<Line> Lines(int page) {
     } else if (page == kRestart) {
         lines.push_back({Kind::kRestartNow, "RESTART NOW", 0, "", {}});
         lines.push_back({Kind::kRestartLater, "LATER", 0, "", {}});
+    } else if (page == kOptionP) {
+        // OPTION-P (the maintainer 2026-12-10): BUTTON ICONS, then RENDERING's lines and CORE HINTS as here, then
+        // the port's own (God of War II's VU FLOAT, ALPHA TEST).
+        for (const char* name : {"BUTTON ICONS", "TEXTURE FILTERING", "SHADER COMPILE", "SHADER NOTICE", "TEXTURES",
+                                 "CORE HINTS"})
+            for (int i = 0; i < int(settings.size()); ++i)
+                if (settings[std::size_t(i)].label == name) setting(i);
+        for (int i = 0; i < int(settings.size()); ++i) {         // any other an engine puts there later
+            const std::string& l = settings[std::size_t(i)].label;
+            if (PageOfSetting(settings[std::size_t(i)]) == kOptionP && l != "BUTTON ICONS" && l != "TEXTURE FILTERING" &&
+                l != "SHADER COMPILE" && l != "SHADER NOTICE" && l != "TEXTURES" && l != "CORE HINTS")
+                setting(i);
+        }
+        port(kOptionP);
     } else if (page != kClosed) {
         port(page);
         for (int i = 0; i < int(settings.size()); ++i)

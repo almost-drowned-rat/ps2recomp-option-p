@@ -30,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <unordered_set>
 
 #include "iop_vm_internal.h"
 #include "spu2.h"
@@ -37,6 +38,7 @@
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
 #include "ps2host/profile.h"
+#include "ps2host/settings.h"
 #include "ps2platform/platform.h"
 
 namespace ps2host {
@@ -969,6 +971,107 @@ Outcome SetDmaIntr(Vm& vm, Context& c) {
 
 Outcome DmaStat(Vm&, Context& c) { return Ret(c, u32(-1)); }    // < 0: finished
 
+// ---------------------------------------------------------------- speech
+// A port's speech files (SetSpeechFiles: God of War II's .VAG/.VA1-5 dialogue and its VPK's .VP1-5, the maintainer
+// 2026-12-10's voice slider): the disc's sectors they hold; IOP memory a read of them filled, tagged (a byte each
+// 64 bytes); a voice transfer from tagged memory tags SPU RAM (Spu2::TagSpeech), whose voices SetSpeechVolume
+// scales. A read of anything else into the same memory clears its tag.
+struct Speech {
+    std::vector<std::string> extensions;            // upper case, no dot
+    std::vector<std::pair<u32, u32>> ranges;        // SetSpeechSectors' (files inside a game's own archives)
+    std::vector<std::pair<u32, u32>> sectors;       // [first, end) of each speech file, sorted, merged
+    bool listed = false;                            // sectors worked out from the disc (on the first read after)
+    std::vector<u8> iop = std::vector<u8>((2u << 20) >> 6);
+    u64 tagged_reads = 0, tagged_bytes = 0;         // PS2HOST_SPEECH_LOG
+    bool On() const { return !extensions.empty() || !ranges.empty(); }
+};
+Speech& TheSpeech() {
+    static Speech s;
+    return s;
+}
+bool SpeechSectors(u32 lsn, u32 count) {
+    Speech& s = TheSpeech();
+    if (!s.On()) return false;
+    if (!s.listed) {
+        s.listed = true;
+        s.sectors = s.ranges;
+        // PS2HOST_SPEECH_SECTORS=first-end,...: more runs (a test: a stream the route plays taken as speech).
+        if (const char* extra = std::getenv("PS2HOST_SPEECH_SECTORS"))
+            for (std::istringstream in(extra); in;) {
+                unsigned long first = 0, end = 0;
+                char dash = 0, comma = 0;
+                if (!(in >> first >> dash >> end) || dash != '-') break;
+                if (end > first) s.sectors.push_back({u32(first), u32(end)});
+                in >> comma;
+            }
+        if (GuestDisc().IsOpen() && !s.extensions.empty())
+            for (const Disc::IsoFile& f : GuestDisc().Files()) {
+                const std::size_t dot = f.path.rfind('.');
+                if (dot == std::string::npos) continue;
+                std::string ext = f.path.substr(dot + 1);
+                for (char& ch : ext) ch = char(std::toupper(static_cast<unsigned char>(ch)));
+                if (std::find(s.extensions.begin(), s.extensions.end(), ext) != s.extensions.end())
+                    s.sectors.push_back({f.lsn, f.lsn + (f.size + kSectorSize - 1) / kSectorSize});
+            }
+        std::sort(s.sectors.begin(), s.sectors.end());
+        std::vector<std::pair<u32, u32>> merged;        // (overlapping or touching runs one: the lookup's order)
+        for (const auto& r : s.sectors)
+            if (!merged.empty() && r.first <= merged.back().second) merged.back().second = std::max(merged.back().second, r.second);
+            else merged.push_back(r);
+        if (std::getenv("PS2HOST_SPEECH_LOG"))
+            std::fprintf(stderr, "[speech] %zu speech files on the disc (%zu given as sectors), %zu runs\n",
+                         s.sectors.size(), s.ranges.size(), merged.size());
+        s.sectors = std::move(merged);
+    }
+    auto it = std::upper_bound(s.sectors.begin(), s.sectors.end(), std::make_pair(lsn, ~0u));
+    if (it != s.sectors.begin() && std::prev(it)->second > lsn) return true;
+    return it != s.sectors.end() && it->first < lsn + count;
+}
+void TagIopSpeech(u32 address, u32 size, bool speech) {
+    Speech& s = TheSpeech();
+    if (!s.On() || !size) return;
+    if (speech) ++s.tagged_reads, s.tagged_bytes += size;
+    for (u32 at = address & ~63u; at < address + size; at += 64) s.iop[(at & ((2u << 20) - 1)) >> 6] = speech ? 1 : 0;
+}
+bool IopSpeech(u32 address) { return TheSpeech().iop[(address & ((2u << 20) - 1)) >> 6] != 0; }
+
+// By content (the fight route 2026-12-11: SMPD reads a bark into its disc buffer, 00094AD0, and transfers it to
+// SPU RAM from its stream buffers, 0004B1D0 ...: copied - the address tag never reaches the transfer). A speech
+// read's 16-byte ADPCM frames (a file's are 16-aligned from its sector) are remembered by hash; a transfer's
+// frames found among them are speech wherever they were copied to. Silent frames (all data bytes one value) are
+// left out - music has them too. At ~1M frames (16 MB of speech) forgotten and begun again.
+u64 SpeechFrameHash(const u8* frame) {
+    u64 a, b;
+    std::memcpy(&a, frame, 8);
+    std::memcpy(&b, frame + 8, 8);
+    u64 h = a * 0x9E3779B97F4A7C15ull ^ (b + 0x632BE59BD9B4E019ull) * 0xC2B2AE3D27D4EB4Full;
+    return h ^ (h >> 29);
+}
+bool SilentFrame(const u8* frame) {
+    for (int i = 3; i < 16; ++i)
+        if (frame[i] != frame[2]) return false;
+    return true;
+}
+std::unordered_set<u64>& SpeechFrames() {
+    static std::unordered_set<u64> frames;
+    return frames;
+}
+void RememberSpeechFrames(const u8* data, u32 size) {
+    auto& frames = SpeechFrames();
+    if (frames.size() > (1u << 20)) frames.clear();
+    for (u32 at = 0; at + 16 <= size; at += 16)
+        if (!SilentFrame(data + at)) frames.insert(SpeechFrameHash(data + at));
+}
+// A 64-byte block of a transfer: speech when its sounding frames are (at least one, and half or more).
+bool SpeechBlock(const u8* data, u32 size) {
+    const auto& frames = SpeechFrames();
+    if (frames.empty()) return false;
+    u32 sounding = 0, found = 0;
+    for (u32 at = 0; at + 16 <= size; at += 16)
+        if (!SilentFrame(data + at)) ++sounding, found += frames.count(SpeechFrameHash(data + at)) ? 1 : 0;
+    return found && found * 2 >= sounding;
+}
+
 // ---------------------------------------------------------------- cdvdman
 // The disc, read from the user's image. Reads finish at once.
 
@@ -993,6 +1096,11 @@ Outcome CdRead(Vm& vm, Context& c) {
     }
     if (!read) return Ret(c, 0);
     std::memcpy(vm.At(buffer, u32(data.size())), data.data(), data.size());
+    const bool speech = SpeechSectors(lsn, sectors);
+    TagIopSpeech(buffer, u32(data.size()), speech);
+    if (speech && pattern == 0)                         // (each speech sector's frames, not a neighbour's)
+        for (u32 i = 0; i < sectors; ++i)
+            if (SpeechSectors(lsn + i, 1)) RememberSpeechFrames(data.data() + std::size_t(i) * kSectorSize, kSectorSize);
     return Ret(c, 1);
 }
 
@@ -1114,6 +1222,9 @@ Outcome IoRead(Vm& vm, Context& c) {
     std::vector<u8> sectors(std::size_t(last - first) * kSectorSize);
     if (!GuestDisc().Read(f.file.lsn + first, last - first, sectors.data())) return Ret(c, u32(kIoError));
     std::memcpy(vm.At(buffer, size), sectors.data() + (f.position - first * kSectorSize), size);
+    const bool speech = SpeechSectors(f.file.lsn + first, last - first);
+    TagIopSpeech(buffer, size, speech);
+    if (speech) RememberSpeechFrames(sectors.data() + (f.position - first * kSectorSize), size);
     f.position += size;
     return Ret(c, size);
 }
@@ -1299,7 +1410,24 @@ Outcome SdVoiceTrans(Vm& vm, Context& c) {
     if (SdLogLine())
         std::fprintf(stderr, "[sd] VoiceTrans ch %u mode %04X iop %08X spu %08X size %X\n", channel, mode, iop, spu, size);
     if ((mode & 3) == 0) {
-        if (size) s.spu.Write(spu, vm.At(iop, size), size);
+        if (size) {
+            s.spu.Write(spu, vm.At(iop, size), size);
+            // (Speech: each 64 bytes tagged as the IOP memory it came from was - SetSpeechFiles.)
+            if (TheSpeech().On()) {
+                u32 tagged = 0;
+                for (u32 at = 0; at < size; at += 64)
+                    if (IopSpeech(iop + at) || SpeechBlock(vm.At(iop + at, std::min<u32>(64, size - at)), std::min<u32>(64, size - at)))
+                        s.spu.TagSpeech(spu + at, std::min<u32>(64, size - at), true), ++tagged;
+                // PS2HOST_SPEECH_LOG=1: each transfer that carried speech (the first 300).
+                static const bool log = std::getenv("PS2HOST_SPEECH_LOG") != nullptr;
+                static int lines = 0;
+                if (log && tagged && lines < 300) {
+                    ++lines;
+                    std::fprintf(stderr, "[speech] picture %llu: %u of %u bytes speech, iop %08X -> spu %08X\n",
+                                 (unsigned long long)GamePictures(), tagged * 64, size, iop, spu);
+                }
+            }
+        }
     } else if ((mode & 3) == 1) {
         if (size) s.spu.Read(spu, vm.At(iop, size), size);
     }
@@ -1531,6 +1659,29 @@ std::string ExportName(const std::string& library, u32 index) {
 
 void SetPcmInputVolume(u32 core, u32 percent) { S().spu.SetInputVolume(core, percent); }
 
+void SetSpeechFiles(const std::vector<std::string>& extensions) {
+    Speech& s = TheSpeech();
+    s.extensions.clear();
+    for (std::string e : extensions) {
+        for (char& ch : e) ch = char(std::toupper(static_cast<unsigned char>(ch)));
+        if (!e.empty() && e[0] == '.') e.erase(0, 1);
+        s.extensions.push_back(e);
+    }
+    s.sectors.clear();
+    s.listed = false;
+}
+
+void SetSpeechSectors(const std::vector<std::pair<u32, u32>>& ranges) {
+    Speech& s = TheSpeech();
+    s.ranges.clear();
+    for (const auto& r : ranges)
+        if (r.second > r.first) s.ranges.push_back(r);
+    s.sectors.clear();
+    s.listed = false;
+}
+
+void SetSpeechVolume(u32 percent) { S().spu.SetSpeechGain(percent); }
+
 void EnableSound() {
     S().spu.SetOutput([](const Spu2::s16* frames, u32 count) { AudioFrames(frames, count); });
 }
@@ -1573,6 +1724,18 @@ bool SoundInterrupts(Vm& vm, bool idle) {
     const bool streaming = s.spu.InputActive(0) || s.spu.InputActive(1);
     u64 to = idle || !played || !streaming ? now : std::min(now, played + executed * 1000 / 36864);
     if (to + 50'000 < now) to = now - 50'000;
+    // SPEECH's volume (where a port names speech files): pc_settings.ini voice_volume, 0-10, 5 the original (P1's
+    // interface, his OK 2026-12-10: gain = value / 5) - read live, every 100 ms of the clock, a menu's bar heard
+    // at once.
+    if (TheSpeech().On()) {
+        static u64 next_us = 0;
+        if (now >= next_us) {
+            next_us = now + 100'000;
+            const std::string v = Setting("voice_volume", "5");
+            const int steps = v.empty() ? 5 : std::max(0, std::min(10, std::atoi(v.c_str())));
+            s.spu.SetSpeechGain(u32(steps * 20));
+        }
+    }
     // The SPU2's own interrupt: playback (or a transfer) reached IRQA.
     Timed timed(Section::Spu2);
     s.spu.Advance(to, [&](u32 core) {

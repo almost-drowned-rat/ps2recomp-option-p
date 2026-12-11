@@ -181,6 +181,9 @@ void SetFrameDumps(const std::string& dir, int every, int limit, u64 from = 0);
 enum class GpuMode { Shadow, ShadowRtt, Primary };
 bool StartGpuRenderer(std::string* error, GpuMode mode, bool show);
 void GpuShadowFrame(u64 frame, const std::string& dump_dir);
+/* The frame's button symbols and lettered plates read and published now (prompts.h), not at the next frame's first
+   draw - for --gs-replay, whose last picture has no next frame (on the thread that draws). */
+void GpuSymbolsFrameEnd();
 /* A capture (F12): the GPU's passes of `frame` dumped into `passes_dir`;
    then the picture shown, at the internal resolution and the PS2's, into
    `dir` (screen.bmp, screen_1x.bmp) - what it was, as text. GpuPrimary:
@@ -208,6 +211,9 @@ void GpuSetSoftDate(u32 fbp, u32 radius, u32 multiply = 0);
 /* ALPHA TEST FAST (ps2gpu::SetAlphaTestFast, a port's RECOMP OPTION): two-pass alpha tests without batch ends, as
    PCSX2 draws them - not exact where a batch's primitives overlap. Any time. Without --gpu: nothing. */
 void GpuSetAlphaTestFast(bool fast);
+/* FEEDBACK FAST (ps2gpu::SetFeedbackFast): a primitive reading its own target where its batch drew does not end the
+   batch, as PCSX2 draws it - not exact where they read each other's pixels. Any time. Without --gpu: nothing. */
+void GpuSetFeedbackFast(bool fast);
 /* RENDER RESOLUTION (gpu_bridge.cpp; the ports' rule): the line's text, the
    shown picture's size in the image's pixels ("896X784"), and a step either
    way, saved; false at the ends or where the device cannot hold it (the
@@ -217,6 +223,10 @@ bool StepRenderScale(int step);
 /* F12 (the window's; no controller combination - games use them): capture the next frame. */
 void RequestCapture();
 std::string GpuShadowSummary();
+/* The GPU bridge's texture decodes so far (--gs-replay's per-pass counts): [0] from the CPU's copy, [1] other texels
+   an image kept under the key held (taken back, no decode), [2] from the GPU's own copy of local memory, [3] kept
+   images let go at the limit a key keeps. */
+void GpuDecodeCounts(u64 counts[4]);
 /* --until-frame: stop the run when frame N is done (with --virtual-time, the
    same point every time). */
 void SetUntilFrame(u64 frame);
@@ -339,7 +349,7 @@ u64 LastMoviePictureNs();
 void FastThread();
 /* The "core_hints" setting (CORE HINTS on PERFORMANCE, off by default, at the next start; PS2HOST_CORE_HINTS=1/0 over
    it): the calling busy thread asks for a physical core of its own -
-   `slot` 0 the EE, 1 the GS thread, 2 VIF1's worker, 3 the renderer's - so that two of them do not share one core's
+   `slot` 0 the EE, 1 the GS thread, 2 VIF1's worker, 3 the renderer's, 4 VIF1's stage 2 - so that two of them do not share one core's
    two logical ones (SMT: on 4 cores / 8 threads God of War II ran 3-4 pictures a second slower than on 4 / 4, P1's
    deck_threads, 2026-12-02). A hint (ps2platform::PreferPhysicalCore). */
 void HintCore(int slot);
@@ -531,6 +541,11 @@ struct GameText {
     std::vector<std::uint8_t> mask;
     u32 mask_w = 0, mask_h = 0;
     float width = 0;
+    // Or a picture in its own colours (keyboard & mouse prompts: prompts::IconFor's icon in a port's legend) -
+    // RGBA8 as a PNG's (R the low byte, alpha 0..255), image_w x image_h, drawn into x, y, `width` x `height`
+    // (fractions), filtered; `colour` unused.
+    std::vector<std::uint32_t> image;
+    u32 image_w = 0, image_h = 0;
 };
 void SetGameTexts(const std::vector<GameText>& texts);
 /* A second font for the letters Liberation Sans has not (ZOE's Japanese subtitles: Noto Sans JP, SIL OFL - the port
@@ -539,9 +554,20 @@ void SetGameTextFallbackFont(const unsigned char* data, std::size_t size);
 /* A second layer over SetGameTexts' (a port's subtitles drawn by it - ZOE's Japanese ones): the same lines, shown
    with whatever SetGameTexts shows; an empty list removes them. */
 void SetGameSubtitleTexts(const std::vector<GameText>& texts);
+/* A third, the toolkit's own (prompts.cpp: icons in place of a game's untextured button symbols), shown with both. */
+void SetGameSymbolTexts(const std::vector<GameText>& texts);
+/* The game's picture's shape as shown (width / height: 4:3, or the screen's with a wide patch) - a GameText's
+   fractions square on screen with width = height / this. */
+float GamePictureAspect();
+/* Every GameText layer as shown now (F12's screen_shown.bmp: the picture with them). */
+std::vector<GameText> ShownGameTexts();
 bool WidescreenSupported();
 float WideAspect();
 int FieldOfViewExtra();
+/* FIELD OF VIEW's line for a port that reads FieldOfViewExtra (the default); false hides it and FieldOfViewExtra
+   reads 0 - a game of fixed camera angles (God of War II, the maintainer 2026-12-09). Before the menus open. */
+void SetFieldOfViewSupported(bool on);
+bool FieldOfViewSupported();
 /* A line after the window's title (a game's tool says what it is doing);
    empty for the title alone. */
 void SetWindowStatus(const std::string& status);
@@ -568,9 +594,18 @@ void SetSelectMenuLook(void (*draw)(bool open, int row));
    its page (OpenPcMenuControls) the engine keeps the page's logic - rows, binding, capture - and calls `draw` with
    its lines (DEVICE, RESET TO DEFAULT, each input with its source; capture: "PRESS A KEY / BUTTON") and the row
    chosen, open = false as it closes; Circle chooses, Cross goes back, no Back row. */
+namespace prompts {
+struct Icon;
+}
+/* (The maintainer 2026-12-09: DEVICE chooses KEYBOARD + MOUSE or CONTROLLER, and each input's sources show as
+   icons - `icons`: the keys' / mouse buttons' (Kenney's, dark), a controller's in its family's set; null where the
+   game's own symbol is meant (a PlayStation controller): `pad_inputs` then the DualShock 2 input (0-15) whose symbol
+   the port draws, -1 none. `value` keeps the text, for a port drawing no icons.) */
 struct ControlsLine {
     std::string label, value;
     bool capture = false, doubled = false;
+    const prompts::Icon* icons[2] = {nullptr, nullptr};
+    int pad_inputs[2] = {-1, -1};
 };
 void SetControlsLook(void (*draw)(bool open, const std::vector<ControlsLine>& lines, int row));
 /* SELECT's rows (the maintainer 2026-11-20): RESUME, SETTINGS, EXIT GAME, EXIT TO MENU (row 0-3). SETTINGS: the
@@ -656,9 +691,11 @@ bool HostKeyDown(int key);
 /* The window's game controller, as a DualShock 2 reads (window.cpp): false
    when none is plugged in. `buttons` bit n is input n held; the sticks are
    right X, Y, left X, Y (0x80 centred); l2, r2 the triggers' travel. */
-enum class ControllerFamily : u8 { kOther, kPlayStation, kXbox };
+// (Steam: Valve's controllers, the Steam Deck's own; Switch: Nintendo's - the prompts' templates, prompts.h.)
+enum class ControllerFamily : u8 { kOther, kPlayStation, kXbox, kSteam, kSwitch };
 struct HostPadState {
     u16 buttons = 0;
+    u8 extra = 0;               // buttons beyond a DualShock's (bind::kExtra*: back grips, Quick Access, guide)
     u8 sticks[4] = {0x80, 0x80, 0x80, 0x80};
     u8 l2 = 0, r2 = 0;
     u8 pressure[16] = {};       // each input's pressure (a controller filter's to change; 0xFF pressed)
@@ -712,6 +749,9 @@ struct HostMouseState {
     bool moved = false;
 };
 bool TakeHostMouse(HostMouseState* state);
+/* The mouse buttons down now (HostMouseState's `held` bits: 0 left, 1 middle, 2 right, 3 back, 4 forward), taking
+   nothing - mouse buttons bound to the game's inputs (KEYBOARD & MOUSE, input_bind.h). 0 without a window. */
+u32 HostMouseHeld();
 /* The game's own pointer (RGBA pixels, rows top-down, clicking at hot_x,
    hot_y), scaled with the window; shown while ShowHostCursor(true), the
    system's otherwise (hidden in fullscreen). */
@@ -749,6 +789,11 @@ InputDevice LastInputDevice(u64* frame = nullptr);
    each time the pad is read (once a frame, on the EE's thread, at the
    vertical blank): what the mouse means, say. */
 void SetPadHook(u16 (*hook)());
+/* A game's own left stick (God of War II's "move the stick left and right" prompt, 2026-12-08): asked once a frame
+   like the pad hook; when it returns true, its *lx / *ly (0x00 left/up, 0x80 centred, 0xFF right/down) replace the
+   left stick for both ports - after the controllers' and W A S D, not while the PC panel is open, and HoldGameInput
+   still makes the report neutral. */
+void SetStickHook(bool (*hook)(u8* lx, u8* ly));
 /* The game's pad held neutral (true) - no button, sticks centred, no pressure - while the port's own page is
    over a game menu that goes on reading the pad (RECOMP OPTIONS over God of War II's PAUSE > Options).
    PadButtonsHeld and BoundButtonsNow still give the real buttons, --press and a replay's included. */

@@ -42,6 +42,7 @@
 #include <sstream>
 #include <thread>
 #include <utility>
+#include <vector>
 #include <condition_variable>
 #include <mutex>
 #include <string>
@@ -424,8 +425,51 @@ bool HoldToCores(std::uint64_t mask) {
     return any || sched_setaffinity(0, sizeof set, &set) == 0;
 }
 
-// No hint here yet: Linux has no ideal processor - only affinity, a hold (platform.h).
-bool PreferPhysicalCore(int) { return false; }
+namespace {
+// A number from a sysfs file (-1 if none).
+long SysNumber(const std::string& path) {
+    std::ifstream in(path);
+    long v = -1;
+    return in >> v ? v : -1;
+}
+}  // namespace
+
+// Linux has no ideal processor - only affinity: the calling thread held to its physical core's logical ones (both
+// SMT siblings, so the scheduler still has two). The physical cores the process may use, the strongest first
+// (cpu_capacity: an ARM big.LITTLE's, Android's; none on x86 - there all alike, in number order), and the five busy
+// threads by load (the maintainer 2026-12-10: "ja wir bauen sie ein", for the Deck - SteamOS - and weaker machines,
+// Linux and Android): VIF1 stage 2 the strongest, then the EE, the GS, VIF1's worker, the renderer; with fewer cores
+// the two lightest together on the last.
+bool PreferPhysicalCore(int slot, int* chosen) {
+    cpu_set_t process;
+    CPU_ZERO(&process);
+    if (sched_getaffinity(0, sizeof process, &process) != 0) return false;
+    struct Core { long package, id, capacity; int first; cpu_set_t cpus; };
+    std::vector<Core> cores;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &process)) continue;
+        const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+        const long package = SysNumber(dir + "/topology/physical_package_id");
+        const long id = SysNumber(dir + "/topology/core_id");
+        const long capacity = SysNumber(dir + "/cpu_capacity");
+        auto same = std::find_if(cores.begin(), cores.end(), [&](const Core& c) {
+            return id >= 0 && c.package == package && c.id == id;
+        });
+        if (same == cores.end()) {
+            cores.push_back(Core{package, id, capacity, cpu, {}});
+            CPU_ZERO(&cores.back().cpus);
+            same = cores.end() - 1;
+        }
+        CPU_SET(cpu, &same->cpus);
+    }
+    if (cores.empty()) return false;
+    std::stable_sort(cores.begin(), cores.end(), [](const Core& a, const Core& b) { return a.capacity > b.capacity; });
+    static constexpr std::size_t kByLoad[5] = {1, 2, 3, 4, 0};     // slot -> its place: stage 2 first
+    const std::size_t core = slot >= 0 && slot < 5 ? std::min(kByLoad[slot], cores.size() - 1)
+                                                   : std::size_t(slot < 0 ? 0 : slot) % cores.size();
+    if (chosen) *chosen = int(core);
+    return sched_setaffinity(0, sizeof cores[core].cpus, &cores[core].cpus) == 0;
+}
 
 // ---- Files and the process.
 std::filesystem::path ExePath() {

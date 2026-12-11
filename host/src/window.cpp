@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <thread>
 #include <cmath>
@@ -17,12 +18,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <functional>
 #include <vector>
 
 #include "game_text.h"
 #include "ps2host/gs.h"
+#include "ps2host/prompts.h"
 #include "ps2host/timeline.h"
 #include "ps2host/run.h"
 #include "ps2host/settings.h"
@@ -185,7 +188,8 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
             if (dropped) timeline::Dropped(due_ns);
             else timeline::Presented(due_ns, shown_ns);
         });
-        if (SettingOn("vsync")) g_display->SetVsync(true);
+        // V-sync on unless the settings say off (the maintainer 2026-12-08: on by default in every port).
+        if (SettingOn("vsync", true)) g_display->SetVsync(true);
         g_display->SetAspect(SettingAspect());
         g_display->SetAntiAliasing(DisplayAntiAliasing(AntiAliasingSetting()));
         g_display->SetUpscaling(Setting("upscaling", "linear").rfind("fsr", 0) == 0
@@ -292,6 +296,13 @@ bool TakeHostMouse(HostMouseState* state) {
     return false;
 }
 
+u32 HostMouseHeld() {
+#ifdef PS2HOST_VULKAN
+    if (g_display) return g_display->MouseHeld();
+#endif
+    return 0;
+}
+
 // The game's pointer (SetHostCursor), kept for a window opened after it is set.
 struct CursorArt {
     std::vector<u32> rgba;
@@ -329,10 +340,13 @@ namespace {
 ControllerFamily Family(std::uint8_t family) {
     return family == ps2gpu::Display::kPlayStationController ? ControllerFamily::kPlayStation
            : family == ps2gpu::Display::kXboxController      ? ControllerFamily::kXbox
+           : family == ps2gpu::Display::kSteamController     ? ControllerFamily::kSteam
+           : family == ps2gpu::Display::kNintendoController  ? ControllerFamily::kSwitch
                                                              : ControllerFamily::kOther;
 }
 void Convert(const ps2gpu::Display::PadState& pad, HostPadState* state) {
     state->buttons = pad.buttons;
+    state->extra = pad.extra;
     for (int i = 0; i < 4; ++i) state->sticks[i] = pad.sticks[i];
     state->l2 = pad.l2;
     state->r2 = pad.r2;
@@ -467,6 +481,7 @@ bool PumpWindow() {
             g_display->SetPictureAspect(SettingAspect() > 4.0f / 3.0f + 0.01f && !g_shows_wide() ? 4.0f / 3.0f : 0.0f);
         UpdatePcMenu();                     // F9: the PC settings panel (pc_menu.cpp)
         UpdateSelectMenu();                 // Select: EXIT GAME / EXIT TO MENU (a port's EnableSelectMenu)
+        prompts::Update();                  // keyboard & mouse prompts: the device and bindings (prompts.h)
         // F1: the PERFORMANCE OVERLAY on or off; its figures redrawn twice a second.
         static std::chrono::steady_clock::time_point fps_drawn{};
         const auto now = std::chrono::steady_clock::now();
@@ -832,20 +847,83 @@ void DumpGameTexts(const std::vector<std::uint32_t>& pixels, u32 width, u32 heig
 
 namespace {
 void ShowGameTexts(const std::vector<GameText>& texts);
-std::vector<GameText> g_menu_texts, g_subtitle_texts;      // the two layers (SetGameTexts, SetGameSubtitleTexts)
+// The three layers (SetGameTexts, SetGameSubtitleTexts, SetGameSymbolTexts) - set from more than one thread (a
+// port's EE code, the window pump's prompts::Update): one lock.
+std::mutex g_layers_lock;
+std::vector<GameText> g_menu_texts, g_subtitle_texts, g_symbol_texts;
+/* The label built on its own thread from the layers as they are then (the latest wins): not on the setter's -
+   God of War II's EE thread, a pulsing prompt icon a new label every frame (P1 2026-12-10: even drawn only where
+   it is, 836f8ea, the slow windows of his fight ~68-78 pictures a second against ~81-95 with the label drawn once).
+   g_layers_lock guards the layers and these flags; ShowGameTexts' own state is the builder's alone. */
+std::condition_variable g_layers_wake;
+bool g_layers_dirty = false, g_layers_building = false, g_layers_quit = false, g_layers_started = false;
+void LayersBuilder() {
+    std::unique_lock<std::mutex> hold(g_layers_lock);
+    for (;;) {
+        g_layers_wake.wait(hold, [] { return g_layers_dirty || g_layers_quit; });
+        if (g_layers_quit) break;
+        g_layers_dirty = false;
+        std::vector<GameText> all = g_menu_texts;
+        all.insert(all.end(), g_subtitle_texts.begin(), g_subtitle_texts.end());
+        all.insert(all.end(), g_symbol_texts.begin(), g_symbol_texts.end());
+        g_layers_building = true;
+        hold.unlock();
+        ShowGameTexts(all);
+        hold.lock();
+        g_layers_building = false;
+        g_layers_wake.notify_all();
+    }
+}
+// (g_layers_lock held.)
 void ShowLayers() {
-    std::vector<GameText> all = g_menu_texts;
-    all.insert(all.end(), g_subtitle_texts.begin(), g_subtitle_texts.end());
-    ShowGameTexts(all);
+    static const bool dump = std::getenv("PS2HOST_GAME_TEXT_DUMP") != nullptr;
+#ifdef PS2HOST_VULKAN
+    if (!g_display && !dump) return;
+#else
+    if (!dump) return;
+#endif
+    if (g_layers_quit) return;
+    if (!g_layers_started) {
+        g_layers_started = true;
+        std::thread(LayersBuilder).detach();
+        // At exit, before the display goes (static destruction): no label built any more, none half built.
+        std::atexit([] {
+            std::unique_lock<std::mutex> hold(g_layers_lock);
+            g_layers_quit = true;
+            g_layers_wake.notify_all();
+            g_layers_wake.wait(hold, [] { return !g_layers_building; });
+        });
+    }
+    g_layers_dirty = true;
+    g_layers_wake.notify_all();
 }
 }  // namespace
 
+void SetGameSymbolTexts(const std::vector<GameText>& texts) {
+    std::lock_guard<std::mutex> hold(g_layers_lock);
+    if (texts.empty() && g_symbol_texts.empty()) return;
+    g_symbol_texts = texts;
+    ShowLayers();
+}
+
+std::vector<GameText> ShownGameTexts() {
+    std::lock_guard<std::mutex> hold(g_layers_lock);
+    std::vector<GameText> all = g_menu_texts;
+    all.insert(all.end(), g_subtitle_texts.begin(), g_subtitle_texts.end());
+    all.insert(all.end(), g_symbol_texts.begin(), g_symbol_texts.end());
+    return all;
+}
+
+float GamePictureAspect() { return g_shows_wide && g_shows_wide() ? SettingAspect() : 4.0f / 3.0f; }
+
 void SetGameTexts(const std::vector<GameText>& texts) {
+    std::lock_guard<std::mutex> hold(g_layers_lock);
     g_menu_texts = texts;
     ShowLayers();
 }
 
 void SetGameSubtitleTexts(const std::vector<GameText>& texts) {
+    std::lock_guard<std::mutex> hold(g_layers_lock);
     if (texts.empty() && g_subtitle_texts.empty()) return;
     g_subtitle_texts = texts;
     ShowLayers();
@@ -869,7 +947,8 @@ void ShowGameTexts(const std::vector<GameText>& texts) {
         for (std::size_t i = 0; i < texts.size(); ++i) {
             const GameText &a = texts[i], &b = last[i];
             if (a.text != b.text || a.x != b.x || a.y != b.y || a.height != b.height || a.colour != b.colour ||
-                a.right != b.right || a.centre != b.centre || a.stretch != b.stretch || a.width != b.width || a.mask != b.mask)
+                a.right != b.right || a.centre != b.centre || a.stretch != b.stretch || a.width != b.width || a.mask != b.mask ||
+                a.image != b.image)
                 return false;
         }
         return true;
@@ -881,13 +960,113 @@ void ShowGameTexts(const std::vector<GameText>& texts) {
     // sharp next to them, the maintainer 2026-11-20).
     constexpr u32 kLines = 448;
     const u32 columns = u32(std::lround(kLines * shown));
-    std::vector<std::uint32_t> pixels;
-    if (!texts.empty() && !DrawGameTexts(texts, columns, kLines, &pixels)) return;
-    if (dump) DumpGameTexts(pixels, columns, kLines);
+    // The layers kept from call to call (LayersBuilder's thread alone calls this): each cleared only where the last
+    // drawing put something, and the work below only over where this one does (P1 2026-12-10: God of War II's
+    // pulsing mash circle, a new size every frame - the whole 2048 x 1152 layer cleared, scaled and scanned at
+    // 120 frames a second, 34 % of the EE thread in a fight).
+    static std::vector<std::uint32_t> layer, coarse;
+    static u32 layer_w = 0, layer_h = 0, coarse_w = 0, coarse_h = 0;
+    static int layer_box[4] = {}, coarse_box[4] = {};
+    // Draws `list` into `into` (w x h): cleared only within `box` if it is that size already; `box` then where
+    // this drawing went.
+    auto draw = [](const std::vector<GameText>& list, u32 w, u32 h, std::vector<std::uint32_t>& into, u32& into_w,
+                   u32& into_h, int* box) {
+        if (into_w != w || into_h != h) into.clear();
+        into_w = into_h = 0;        // (unknown until drawn)
+        if (!DrawGameTexts(list, w, h, &into, box)) return false;
+        into_w = w, into_h = h;
+        return true;
+    };
+    std::vector<std::uint32_t>& pixels = layer;
+    int scan[4] = {0, 0, 0, 0};     // where `pixels` may hold something
+    // Pictures (prompt icons) at 1440 lines (P1 2026-12-09, his POWER-UP menu: an icon of ~13 of the 448 lines,
+    // stretched to the window, came out "extremely small and blurry"): the letters still drawn at 448 and scaled up
+    // as the GPU would (bilinear: the same softness), the pictures drawn over them at the finer size.
+    // (Within the display's largest label, 2048 x 1152 - vulkan_display.cpp's kLabelMaxW / kLabelMaxH: a larger one
+    // is not shown at all, letters included - b1806f9's 1440 lines, his session 2026-12-09: no icons, no texts.)
+    const u32 fine_lines = std::min<u32>(1152u, u32(2048.0f / shown));
+    std::vector<GameText> words, pictures;
+    for (const GameText& t : texts) (t.image.empty() ? words : pictures).push_back(t);
+    u32 out_w = columns, out_h = kLines;
+    if (!pictures.empty() && fine_lines > kLines) {
+        out_h = fine_lines;
+        out_w = std::min<u32>(2048u, u32(std::lround(fine_lines * shown)));
+        if (!words.empty() && !draw(words, columns, kLines, coarse, coarse_w, coarse_h, coarse_box)) return;
+        if (!draw(pictures, out_w, out_h, pixels, layer_w, layer_h, layer_box)) return;
+        std::copy_n(layer_box, 4, scan);
+        if (!words.empty() && coarse_box[2] > coarse_box[0] && coarse_box[3] > coarse_box[1]) {
+            // The letters' layer scaled up (premultiplied bilinear), the pictures over it - only where a sample
+            // of the letters' rectangle reaches (elsewhere all four are clear: nothing changes).
+            const double kx = double(out_w) / columns, ky = double(out_h) / kLines;
+            const int fx0 = std::max(0, int(std::floor((coarse_box[0] - 1.5) * kx)) - 1);
+            const int fy0 = std::max(0, int(std::floor((coarse_box[1] - 1.5) * ky)) - 1);
+            const int fx1 = std::min(int(out_w), int(std::ceil((coarse_box[2] + 0.5) * kx)) + 1);
+            const int fy1 = std::min(int(out_h), int(std::ceil((coarse_box[3] + 0.5) * ky)) + 1);
+            scan[0] = std::min(scan[0], fx0), scan[1] = std::min(scan[1], fy0);
+            scan[2] = std::max(scan[2], fx1), scan[3] = std::max(scan[3], fy1);
+            std::copy_n(scan, 4, layer_box);        // (cleared next time)
+            for (u32 y = u32(fy0); y < u32(fy1); ++y)
+                for (u32 x = u32(fx0); x < u32(fx1); ++x) {
+                    const float u = (x + 0.5f) * columns / out_w - 0.5f, v = (y + 0.5f) * kLines / out_h - 0.5f;
+                    const int ix = int(std::floor(u)), iy = int(std::floor(v));
+                    const float fx = u - ix, fy = v - iy;
+                    float c[4] = {};
+                    for (int k = 0; k < 4; ++k) {
+                        const int sx = std::clamp(ix + (k & 1), 0, int(columns) - 1);
+                        const int sy = std::clamp(iy + (k >> 1), 0, int(kLines) - 1);
+                        const float wgt = ((k & 1) ? fx : 1 - fx) * ((k >> 1) ? fy : 1 - fy);
+                        const std::uint32_t s = coarse[std::size_t(sy) * columns + sx];
+                        const float a = (s >> 24) / 255.0f * wgt;
+                        c[0] += ((s >> 16) & 0xFF) * a, c[1] += ((s >> 8) & 0xFF) * a, c[2] += (s & 0xFF) * a;
+                        c[3] += a;
+                    }
+                    if (c[3] <= 0) continue;
+                    std::uint32_t& p = pixels[std::size_t(y) * out_w + x];
+                    const float top = (p >> 24) / 255.0f, total = top + c[3] * (1 - top);
+                    auto mix = [&](float under_premultiplied, std::uint32_t over) {
+                        return std::uint32_t(std::min(255.0f, (over * top + under_premultiplied * (1 - top)) /
+                                                                  std::max(total, 1e-6f) + 0.5f));
+                    };
+                    p = (std::uint32_t(total * 255.0f + 0.5f) << 24) | (mix(c[0], (p >> 16) & 0xFF) << 16) |
+                        (mix(c[1], (p >> 8) & 0xFF) << 8) | mix(c[2], p & 0xFF);
+                }
+        }
+    } else if (!texts.empty()) {
+        if (!draw(texts, columns, kLines, pixels, layer_w, layer_h, layer_box)) return;
+        std::copy_n(layer_box, 4, scan);
+    }
+    if (dump) DumpGameTexts(texts.empty() ? std::vector<std::uint32_t>{} : pixels, out_w, out_h);
 #ifdef PS2HOST_VULKAN
     if (!g_display) return;
-    if (texts.empty()) g_display->SetPictureLabel({}, 0, 0, 0, 0, 0, 0);
-    else g_display->SetPictureLabel(std::move(pixels), columns, kLines, 0.0f, 0.0f, 1.0f, 1.0f);
+    if (texts.empty() || pixels.empty()) {
+        g_display->SetPictureLabel({}, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+    // Only the part that holds something, with 2 clear pixels round it (the label's bilinear reads past its edge
+    // see clear, as the whole layer's did): a prompt's few symbols are not a whole 2048 x 1152 layer uploaded and
+    // blended (P1 2026-12-10, God of War II's magic with the mash circle: 0.7-0.8 ms of a present). Looked for only
+    // where this drawing went (the rest is clear).
+    u32 x0 = out_w, y0 = out_h, x1 = 0, y1 = 0;
+    const u32 sx0 = u32(std::clamp(scan[0], 0, int(out_w))), sx1 = u32(std::clamp(scan[2], 0, int(out_w)));
+    const u32 sy0 = u32(std::clamp(scan[1], 0, int(out_h))), sy1 = u32(std::clamp(scan[3], 0, int(out_h)));
+    for (u32 y = sy0; y < sy1; ++y)
+        for (u32 x = sx0; x < sx1; ++x)
+            if (pixels[std::size_t(y) * out_w + x] >> 24) {
+                x0 = std::min(x0, x), x1 = std::max(x1, x + 1);
+                y0 = std::min(y0, y), y1 = std::max(y1, y + 1);
+            }
+    if (x1 <= x0 || y1 <= y0) {
+        g_display->SetPictureLabel({}, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+    x0 = x0 >= 2 ? x0 - 2 : 0, y0 = y0 >= 2 ? y0 - 2 : 0;
+    x1 = std::min(out_w, x1 + 2), y1 = std::min(out_h, y1 + 2);
+    std::vector<std::uint32_t> part(std::size_t(x1 - x0) * (y1 - y0));
+    for (u32 y = y0; y < y1; ++y)
+        std::copy_n(pixels.begin() + std::ptrdiff_t(std::size_t(y) * out_w + x0), x1 - x0,
+                    part.begin() + std::ptrdiff_t(std::size_t(y - y0) * (x1 - x0)));
+    g_display->SetPictureLabel(std::move(part), x1 - x0, y1 - y0, float(x0) / float(out_w), float(y0) / float(out_h),
+                               float(x1) / float(out_w), float(y1) / float(out_h), out_w, out_h);
 #endif
 }
 }  // namespace
@@ -903,8 +1082,15 @@ bool WidescreenSupported() { return bool(g_shows_wide); }
 
 float WideAspect() { return SettingAspect(); }
 
+namespace {
+bool g_fov_supported = true;        // SetFieldOfViewSupported
+}  // namespace
+
+void SetFieldOfViewSupported(bool on) { g_fov_supported = on; }
+bool FieldOfViewSupported() { return g_fov_supported; }
+
 int FieldOfViewExtra() {
-    if (!g_shows_wide) return 0;
+    if (!g_shows_wide || !g_fov_supported) return 0;
     return std::clamp(std::atoi(Setting("field_of_view", "0").c_str()), 0, 30) / 5 * 5;
 }
 
@@ -931,7 +1117,7 @@ bool WindowVsync() {
 #ifdef PS2HOST_VULKAN
     if (g_display) return g_display->Vsync();
 #endif
-    return SettingOn("vsync");
+    return SettingOn("vsync", true);
 }
 
 bool WindowFullscreen() {

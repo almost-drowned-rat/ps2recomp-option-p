@@ -56,6 +56,26 @@ void Send(std::uint32_t from, std::uint32_t quadwords, DmaOutcome& outcome, cons
     outcome.quadwords += quadwords;
 }
 
+// A chain tag's 16 bytes. In main RAM or the scratchpad (no register hooks there - Send's data reads them so too):
+// through one pointer, instead of up to five Memory::Read calls a tag - Memory::Read was 2.5 % of God of War II's
+// EE thread in fights, nearly all from this walk (P1's sample on c65a769, 2026-12-10). Elsewhere: Read, as before.
+struct TagWords {
+    std::uint64_t low;
+    std::uint32_t high[2];
+};
+inline TagWords ReadTag(Memory& m, std::uint32_t tadr) {
+    const std::uint32_t physical = tadr & 0x1FFFFFFFu;
+    if (physical < 0x10000000u || (tadr >> 28) == 0x7) {
+        if (const std::uint8_t* p = m.Translate(tadr, 16)) {
+            TagWords t;
+            std::memcpy(&t.low, p, 8);
+            std::memcpy(t.high, p + 8, 8);
+            return t;
+        }
+    }
+    return TagWords{m.Read(tadr, 8), {std::uint32_t(m.Read(tadr + 8, 4)), std::uint32_t(m.Read(tadr + 12, 4))}};
+}
+
 }  // namespace
 
 DmaOutcome SendDma(DmaChannelState& ch, const std::function<void(std::uint32_t)>& word,
@@ -106,11 +126,12 @@ DmaOutcome SendDmaBlocks(DmaChannelState& ch, const DmaBlockSink& word, std::uin
     std::uint32_t depth = (ch.chcr >> 4) & 3;       // ASP: call stack depth
     Memory& m = GuestMemory();
     while (outcome.tags < max_tags) {
-        const std::uint64_t tag = m.Read(ch.tadr, 8);
+        const TagWords tag_words = ReadTag(m, ch.tadr);
+        const std::uint64_t tag = tag_words.low;
         // A tag the game has not written yet (UnwrittenTag): the walk waits there, nothing of it sent - or, given up
         // waiting, ends there as the all-zero tag says (refe, no data), its upper half not sent.
         if (unwritten != kUnwrittenSend && transfer_tags &&
-            UnwrittenTag(tag, std::uint32_t(m.Read(ch.tadr + 8, 4)), std::uint32_t(m.Read(ch.tadr + 12, 4)))) {
+            UnwrittenTag(tag, tag_words.high[0], tag_words.high[1])) {
             if (unwritten == kUnwrittenWait) {
                 outcome.waiting = true;
                 break;
@@ -143,7 +164,7 @@ DmaOutcome SendDmaBlocks(DmaChannelState& ch, const DmaBlockSink& word, std::uin
         }
         ch.chcr = (ch.chcr & 0xFFFFu) | (std::uint32_t(tag) & 0xFFFF0000u);     // TAG
         if (transfer_tags) {
-            const std::uint32_t high[2] = {std::uint32_t(m.Read(ch.tadr + 8, 4)), std::uint32_t(m.Read(ch.tadr + 12, 4))};
+            const std::uint32_t high[2] = {tag_words.high[0], tag_words.high[1]};
             // Diagnosis (the VIF1 stall, 2026-11-23): a tag whose upper half holds no VIFcode - a chain that reached
             // data, or data where a tag should be - said with the tags walked before it (the first few times).
             // (A command's data may also run on through a tag's upper half: then it is no error.)

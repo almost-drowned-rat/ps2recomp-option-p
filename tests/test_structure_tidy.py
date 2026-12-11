@@ -279,6 +279,64 @@ class TestMacroChains(unittest.TestCase):
         self.assertEqual(out, [self.EE, "    MacroChain<0x14BE2306Aull, 0x4B01083Dull>(c);  /* vmul.xyzw; vadday.x */",
                                "    v0 = 0x18ull;"])
 
+    MUL5 = "    Cop2NoFlags(c, 0x4BE2316Au);  /* vmul.xyzw $vf5, $vf6, $vf2 */"
+
+    @staticmethod
+    def lq(reg):
+        return ("    { u32 q = ((u32)a3) & ~0xFu; u32 l0 = (u32)ReadU32(q + 0); u32 l1 = (u32)ReadU32(q + 4); "
+                "u32 l2 = (u32)ReadU32(q + 8); u32 l3 = (u32)ReadU32(q + 12); c.vf[%d][0] = l0; c.vf[%d][1] = l1; "
+                "c.vf[%d][2] = l2; c.vf[%d][3] = l3; }" % (reg, reg, reg, reg))
+
+    @staticmethod
+    def sq(reg):
+        return ("    { u32 q = ((u32)sp + 0x10u) & ~0xFu; Write32(q + 0, c.vf[%d][0]); Write32(q + 4, c.vf[%d][1]); "
+                "Write32(q + 8, c.vf[%d][2]); Write32(q + 12, c.vf[%d][3]); }" % (reg, reg, reg, reg))
+
+    def test_an_lqc2_of_an_untouched_register_goes_before(self):
+        out = structure.macro_chains([self.MUL, self.lq(9), self.ADDA])
+        self.assertEqual(out, [self.lq(9), "    MacroChain<0x14BE2306Aull, 0x4B01083Dull>(c);  /* vmul.xyzw; vadday.x */"])
+
+    def test_an_lqc2_of_a_register_the_chain_touched_ends_it(self):
+        out = structure.macro_chains([self.MUL, self.lq(2), self.ADDA])
+        self.assertEqual(out, [self.MUL, self.lq(2), self.ADDA])
+
+    def test_an_sqc2_goes_after_where_no_later_fmac_touches_it(self):
+        out = structure.macro_chains([self.MUL, self.sq(1), self.MUL5])
+        self.assertEqual(out, ["    MacroChain<0x14BE2306Aull, 0x14BE2316Aull>(c);  /* vmul.xyzw; vmul.xyzw */",
+                               self.sq(1)])
+
+    def test_an_sqc2_whose_register_a_later_fmac_writes_ends_it(self):
+        out = structure.macro_chains([self.MUL, self.sq(1), self.MUL])
+        self.assertEqual(out, [self.MUL, self.sq(1), self.MUL])
+
+    def test_an_sqc2_whose_register_a_later_fmac_only_reads_goes_after(self):
+        # (vadday.x reads $vf1 and writes ACC: the register the store reads ends the chain as it stood.)
+        out = structure.macro_chains([self.MUL, self.sq(1), self.ADDA])
+        self.assertEqual(out, ["    MacroChain<0x14BE2306Aull, 0x4B01083Dull>(c);  /* vmul.xyzw; vadday.x */",
+                               self.sq(1)])
+
+    MUL1 = "    Cop2NoFlags(c, 0x4BE2306Au);  /* vmul.xyzw $vf1, $vf6, $vf2 */"
+    MUL_TO_2 = "    Cop2(c, 0x4BE218AAu);  /* vmul.xyzw $vf2, $vf3, $vf2 */"
+
+    def test_a_store_gone_after_is_not_passed_by_a_later_write_of_its_register(self):
+        # (F_00179A48, 2026-12-10: sqc2 $vf2 between two FMACs, the store committed to go after the chain at the
+        # second one - then a later vmul wrote $vf2 and the store, moved past it, wrote the new value.)
+        out = structure.macro_chains([self.MUL1, self.sq(2), self.MUL5, self.ADDA, self.MUL_TO_2, self.ADDA])
+        self.assertEqual(out, ["    MacroChain<0x14BE2306Aull, 0x14BE2316Aull, 0x4B01083Dull>(c);  "
+                               "/* vmul.xyzw; vmul.xyzw; vadday.x */", self.sq(2),
+                               "    MacroChain<0x4BE218AAull, 0x4B01083Dull>(c);  /* vmul.xyzw; vadday.x */"])
+
+    def test_after_a_store_gone_after_an_ee_statement_ends_it(self):
+        # (A statement moved before the chain would go before the store too: its address or memory.)
+        out = structure.macro_chains([self.MUL1, self.sq(2), self.MUL5, "    sp = Sx32(sp + 0x20u);", self.ADDA])
+        self.assertEqual(out[:2], ["    MacroChain<0x14BE2306Aull, 0x14BE2316Aull>(c);  /* vmul.xyzw; vmul.xyzw */",
+                                   self.sq(2)])
+        self.assertEqual(out[2], "    sp = Sx32(sp + 0x20u);")
+
+    def test_after_an_sqc2_an_ee_statement_ends_it(self):
+        out = structure.macro_chains([self.MUL, self.sq(1), self.EE, self.MUL5])
+        self.assertEqual(out, [self.MUL, self.sq(1), self.EE, self.MUL5])
+
     def test_vu_state_or_a_slow_op_ends_it(self):
         for between in (self.LQC2, self.MOVE, "    out(); Cop2Move(c, 0x48230800u, 3);  /* qmfc2 */ in();",
                         "    if (v0 != 0ull) {"):

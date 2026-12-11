@@ -332,6 +332,11 @@ public:
     virtual bool HasTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm) const = 0;
     /* Triangles, three vertices each, in GS order. */
     virtual void DrawTriangles(const GsDrawState& state, const GsVertex* vertices, std::size_t count) = 0;
+    /* The same, where `state`'s bytes are those of the last DrawTriangles' or DrawTrianglesSame's (the threaded
+       renderer's draws of one state in a row): a renderer may skip comparing. */
+    virtual void DrawTrianglesSame(const GsDrawState& state, const GsVertex* vertices, std::size_t count) {
+        DrawTriangles(state, vertices, count);
+    }
     /* The same, where the caller knows `state` is the last DrawTriangles'
        (or DrawTrianglesAgain's) but for `gouraud`: a renderer that compares
        each draw's state with the last may take less care. `run`: the caller
@@ -585,6 +590,11 @@ void SetSoftDate(std::uint32_t fbp, std::uint32_t radius, std::uint32_t multiply
    side; ~1,500 batch ends a frame -> none, GPU -16 points at 1080p). PS2HOST_GPU_ALPHA_TEST_FAST=1: on from the
    start. Any thread; the next batches take it. */
 void SetAlphaTestFast(bool fast);
+/* FEEDBACK FAST: a primitive whose texture is its own target, reading where its batch drew already, does not end the
+   batch (a copy of the target and a render pass end each) - it reads the target as the batch began, as PCSX2 draws
+   it: not exact where a batch's primitives read each other's pixels (God of War II's lightning: ~5600 such batch
+   ends a picture, heat-haze fans a few pixels off). PS2HOST_GPU_FEEDBACK_FAST=1: on from the start. Any thread. */
+void SetFeedbackFast(bool fast);
 /* TEXTURE FILTERING: 0 ACCURATE - the GS's own bilinear filter in gs.frag, bit for bit (and ANISOTROPIC FILTER's
    taps of it); 1 FAST - a texture the GPU's sampler can filter as the GS does (a texture from memory, its texels
    RGBA - palettes baked in -, REPEAT or CLAMP, no mipmaps) is filtered by the sampler, ANISOTROPIC FILTER by the

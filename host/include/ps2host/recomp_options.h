@@ -23,8 +23,10 @@ namespace ps2host {
 namespace options {
 
 /* kEnhance, ENHANCEMENTS: the port's own improvements over the original (God of War II's BETTER SHADOWS, off =
-   the PS2's picture) - its port lines alone, the group shown once a port puts one there. */
-enum Page { kClosed = -1, kTop, kPost, kDisplay, kRate, kRender, kLanguage, kRestart, kEnhance };
+   the PS2's picture) - its port lines alone, the group shown once a port puts one there.
+   kOptionP, OPTION-P (the maintainer 2026-12-10: "eine neue line ... nur option-p spezifische optionen", named
+   "Option-P"): the toolkit's own features - BUTTON ICONS first; a port's lines may go there too. */
+enum Page { kClosed = -1, kTop, kPost, kDisplay, kRate, kRender, kLanguage, kRestart, kEnhance, kOptionP };
 const char* PageName(int page);         // "POST PROCESSING", "DISPLAY", ... ("" for the top page)
 
 enum class Kind { kGroup, kSetting, kPort, kButtonMapping, kRestartNow, kRestartLater };

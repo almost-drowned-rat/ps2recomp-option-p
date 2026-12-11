@@ -75,10 +75,13 @@ std::uint64_t ProcessCpuNs();
 int ProcessCores();
 // The process held to the logical cores in `mask` (bit n: core n); false if not done.
 bool HoldToCores(std::uint64_t mask);
-// A hint for the calling thread: run on physical core `slot` (counted among those the process may use, modulo their
-// number), its first logical one - so that busy threads given different slots do not share a core's two logical ones
-// (SMT). A hint (Windows' ideal processor), not a hold; false where there is none (elsewhere, for now).
-bool PreferPhysicalCore(int slot);
+// A hint for the calling thread: run on physical core `slot` (counted among those the process may use), its first
+// logical one - so that busy threads given different slots do not share a core's two logical ones (SMT). Slots 0-4
+// are the host's five busy threads (ps2host::HintCore: EE, GS, VIF1 worker, renderer, VIF1 stage 2); with fewer
+// physical cores than five, the heaviest each one of its own and the lightest together on the last (others: modulo
+// their number). `core`: the one chosen. Windows: a hint (the ideal processor), not a hold. Linux and Android: a hold
+// to the core's logical ones (no hint there), the strongest cores (big.LITTLE) first and stage 2 on the strongest.
+bool PreferPhysicalCore(int slot, int* core = nullptr);
 
 // ---- Files and the process.
 // The running executable's own path; its folder holds what belongs to it (the .pdb, an -sse4 build).

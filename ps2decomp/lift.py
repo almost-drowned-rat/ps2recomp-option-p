@@ -446,7 +446,24 @@ def _cop2(ins) -> str:
     if m == "vcallmsr":
         # From CMSAR0, VU0 control register 27.
         return "lifted::Vcallms(c, (c.vc[27] & 0xFFFFu) * 8);  /* vcallmsr */"
-    if m in ("qmtc2", "ctc2", "qmfc2", "cfc2"):
+    # qmfc2 / qmtc2 as plain statements, as vu0.cpp's Cop2Move does them (P1's macro sites 2026-12-09: in God of War
+    # II's hot functions each move was out(); Cop2Move(); in() - every local register spilled and loaded again
+    # around it). The low half through c.r (a local after _localize), the upper half c.rh's as lq / sq have it.
+    if m == "qmfc2":
+        index = (ins.raw >> 11) & 0x1F
+        if not ins.rt:
+            return "/* qmfc2 to $zero */"
+        return ("{ const u32* w = c.vf[%d]; c.r[%d] = (u64)w[0] | ((u64)w[1] << 32); "
+                "c.rh[%d] = (u64)w[2] | ((u64)w[3] << 32); }  /* qmfc2 */" % (index, ins.rt, ins.rt))
+    if m == "qmtc2":
+        index = (ins.raw >> 11) & 0x1F
+        if not index:
+            return "/* qmtc2 to $vf0 */"
+        low = "c.r[%d]" % ins.rt if ins.rt else "0ull"
+        return ("{ const u64 lo = %s, hi = c.rh[%d]; c.vf[%d][0] = (u32)lo; c.vf[%d][1] = (u32)(lo >> 32); "
+                "c.vf[%d][2] = (u32)hi; c.vf[%d][3] = (u32)(hi >> 32); }  /* qmtc2 */"
+                % (low, ins.rt, index, index, index, index))
+    if m in ("ctc2", "cfc2"):
         # cfc2 of STATUS, MAC and CLIP: what macro operations or a microprogram left; of TPC: where the last
         # microprogram stopped (lifted::Vcallms hands them back). emu.py runs no microprogram and refuses TPC,
         # so a function that reads it is not verified.

@@ -310,7 +310,13 @@ std::vector<Vu::u32> Reachable(const Vu::Span& micro, Vu::u32 entry) {
     return pcs;
 }
 
-void RecordProgram(const Vu::Span& micro, int unit, Vu::u32 entry) {
+void RecordProgram(const Vu::Span& micro, int unit, Vu::u32 entry, Vu::u64 generation) {
+    // Once per unit, entry and instruction memory as it is (its generation): the walk and the line below cost every
+    // run otherwise - his session 2026-12-10 with --vu-record on, stage 2 at 6 ns a pair (1.55 without), the
+    // Colossus at ~12 pictures a second (P1).
+    static std::unordered_set<Vu::u64> walked;
+    if (walked.size() > (1u << 20)) walked.clear();
+    if (!walked.insert(generation << 17 | Vu::u64(unit) << 16 | (entry & 0xFFFF)).second) return;
     const std::vector<Vu::u32> pcs = Reachable(micro, entry);
     std::string line = "vu" + std::to_string(unit);
     char text[32];
@@ -384,7 +390,16 @@ bool Vu::SameState(const Vu& o, bool flags) const {
         return false;
     if ((flags && (mac != o.mac || status != o.status)) || clip != o.clip || p != o.p || resume != o.resume)
         return false;
-    if (cycle_ != o.cycle_ || !same(vf_ready_, o.vf_ready_, sizeof vf_ready_) || q_next_ != o.q_next_ ||
+    // A field's ready cycle only matters while it is ahead of the cycle (a wait takes the larger): one landed is
+    // the same as any other landed one - the generated code leaves out a store that lands before anything can
+    // wait for it (vurecomp.py's ready_stores, 2026-12-10), the interpreter makes them all.
+    if (cycle_ != o.cycle_)
+        return false;
+    for (int r = 0; r < 32; ++r)
+        for (int lane = 0; lane < 4; ++lane)
+            if (std::max(vf_ready_[r][lane], cycle_) != std::max(o.vf_ready_[r][lane], o.cycle_))
+                return false;
+    if (q_next_ != o.q_next_ ||
         p_next_ != o.p_next_ || q_ready_ != o.q_ready_ || p_ready_ != o.p_ready_ || q_busy_ != o.q_busy_ ||
         p_busy_ != o.p_busy_)
         return false;
@@ -1107,7 +1122,7 @@ Vu::u64 Vu::Run(u32 pc, u64 limit) {
     const int unit = data_mask_ == 0x3FF ? 1 : 0;
     pc &= u32(micro.size() - 1) & ~7u;
     ++start_counts_[pc / 8];
-    if (g_record) RecordProgram(micro, unit, pc);
+    if (g_record) RecordProgram(micro, unit, pc, micro_generation_);
     if (unit == 1 && g_snapshotting.load(std::memory_order_relaxed) && g_snapshots_left) {
         Snapshot s{};
         s.pc = pc;
@@ -1175,7 +1190,7 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
         } else {
             const auto found = Compiled().find(std::uint64_t(unit) << 32 | state.pc);
             if (found == Compiled().end()) {
-                if (g_record && ran) RecordProgram(micro, unit, state.pc);
+                if (g_record && ran) RecordProgram(micro, unit, state.pc, micro_generation_);
                 if (entered && !g_record) *entered = Entered{nullptr, nullptr, micro_generation_, fast};
                 break;
             }
@@ -1230,13 +1245,13 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
                 // Recorded too (--vu-record): an image no compiled program has, where a run of compiled code (or
                 // the interpreter's jump) went on - the run's own start was recorded already, this one not.
                 // Once per memory image: the miss is kept below.
-                if (g_record) RecordProgram(micro, unit, state.pc);
+                if (g_record) RecordProgram(micro, unit, state.pc, micro_generation_);
                 if (entered) *entered = Entered{nullptr, nullptr, micro_generation_, fast};
                 break;
             }
             // An image from the game's files holds here, its blocks a pair each: recorded (--vu-record), the next
             // build compiles this run's code as a program of its own, found before the image.
-            if (g_record && program->every_pair) RecordProgram(micro, unit, state.pc);
+            if (g_record && program->every_pair) RecordProgram(micro, unit, state.pc, micro_generation_);
             blocks = &BlockTable(program, micro.size() / 8, fast);
             if (entered) *entered = Entered{program, blocks, micro_generation_, fast};
         }
@@ -1486,7 +1501,7 @@ void Vu::Interpret(VuRunState& state, u64 limit) {
             // Where a jump to a register's address goes is a program of its own
             // (one recorded, and compiled, from there); compiled code, if any
             // starts here, goes on.
-            if (g_record && by_register) RecordProgram(micro, unit, pc);
+            if (g_record && by_register) RecordProgram(micro, unit, pc, micro_generation_);
             state.pc = pc;
             state.count = count;
             state.delayed = delayed;

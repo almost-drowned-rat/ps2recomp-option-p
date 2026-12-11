@@ -570,6 +570,9 @@ struct Overrides {
     std::mutex lock;
     std::unordered_map<Name, std::shared_ptr<const Image>, NameHash> images;
     std::unordered_map<const void*, std::shared_ptr<const Image>> decoded;     // by the PNG's address
+    std::unordered_map<Name, std::vector<Cell>, NameHash> cells;                // SetCells': parts painted over
+    std::unordered_map<Name, std::vector<u32>, NameHash> read_back_at;          // ReadBackOnlyAt's TBPs
+    std::unordered_map<Name, std::pair<std::int32_t, u32>, NameHash> tints;     // SetTint's: RGB, reference
     u64 next_id = 1ull << 40;           // past any pack file's id
 };
 Overrides& TheOverrides() {
@@ -579,14 +582,39 @@ Overrides& TheOverrides() {
 // Wanted's test: a bit per PSM | TW << 6 | TH << 10 an override has.
 std::atomic<u64> g_override_bits[(1u << 14) / 64];
 std::atomic<bool> g_any_override{false};
+// ReadBack's: a bit per class some override reads back at any TBP (cells, unpinned images); and a filter over
+// (class, TBP) for the pinned ones (P1 2026-12-11: God of War II's 3D Circle sign, a 64x64 T4 at TBP 3D0, mapped -
+// every 64x64 T4 of the world read back, -40 % pictures; a stray hit costs one read-back, no more).
+std::atomic<u64> g_read_back_any[(1u << 14) / 64];
+std::atomic<u64> g_read_back_at[1u << 12];          // 2^18 bits
+u32 ReadBackSlot(u32 bits, u32 tbp) {
+    const u32 h = ((bits & 0x3FFFu) * 0x9E3779B1u) ^ ((tbp & 0x3FFFu) * 0x85EBCA77u);
+    return (h ^ (h >> 15)) & ((1u << 18) - 1);
+}
 
 void IndexOverrides(Overrides& o) {
     for (auto& word : g_override_bits) word = 0;
-    for (const auto& [name, image] : o.images) {
+    for (auto& word : g_read_back_any) word = 0;
+    for (auto& word : g_read_back_at) word = 0;
+    const auto index = [&](const Name& name) {
         const u32 bits = name.bits & 0x3FFFu;
         g_override_bits[bits / 64] |= 1ull << (bits % 64);
+        const auto pinned = o.read_back_at.find(name);
+        if (pinned == o.read_back_at.end()) g_read_back_any[bits / 64] |= 1ull << (bits % 64);
+        else
+            for (const u32 tbp : pinned->second) {
+                const u32 slot = ReadBackSlot(bits, tbp);
+                g_read_back_at[slot / 64] |= 1ull << (slot % 64);
+            }
+    };
+    for (const auto& entry : o.images) index(entry.first);
+    for (const auto& entry : o.tints) index(entry.first);
+    for (const auto& [name, cells] : o.cells) {
+        const u32 bits = name.bits & 0x3FFFu;
+        g_override_bits[bits / 64] |= 1ull << (bits % 64);
+        g_read_back_any[bits / 64] |= 1ull << (bits % 64);
     }
-    g_any_override = !o.images.empty();
+    g_any_override = !o.images.empty() || !o.cells.empty() || !o.tints.empty();
     RefreshActive();
     ++g_generation;
 }
@@ -649,12 +677,85 @@ bool SetOverride(const std::string& text, std::shared_ptr<const Image> image) {
     return true;
 }
 
+bool ReadBackOnlyAt(const std::string& text, const std::vector<std::uint32_t>& tbps) {
+    Name name;
+    if (!ParseName(text, &name)) return false;
+    Overrides& o = TheOverrides();
+    std::lock_guard<std::mutex> hold(o.lock);
+    if (tbps.empty()) o.read_back_at.erase(name);
+    else o.read_back_at[name] = tbps;
+    IndexOverrides(o);
+    return true;
+}
+
 void ClearOverrides() {
     Overrides& o = TheOverrides();
     std::lock_guard<std::mutex> hold(o.lock);
-    if (o.images.empty()) return;
+    if (o.images.empty() && o.cells.empty() && o.tints.empty()) return;
     o.images.clear();
+    o.cells.clear();
+    o.tints.clear();
     IndexOverrides(o);
+}
+
+bool SetTint(const std::string& text, std::int32_t rgb, std::uint32_t reference) {
+    Name name;
+    if (!ParseName(text, &name)) return false;
+    Overrides& o = TheOverrides();
+    std::lock_guard<std::mutex> hold(o.lock);
+    if (rgb < 0) {
+        if (o.tints.erase(name)) IndexOverrides(o);
+        return true;
+    }
+    const std::pair<std::int32_t, u32> tint{rgb & 0xFFFFFF, std::max<u32>(1, reference)};
+    auto found = o.tints.find(name);
+    if (found != o.tints.end() && found->second == tint) return true;
+    o.tints[name] = tint;
+    IndexOverrides(o);
+    return true;
+}
+
+std::int32_t TintFor(const Name& name, std::uint32_t* reference) {
+    if (!g_any_override) return -1;
+    Overrides& o = TheOverrides();
+    std::lock_guard<std::mutex> hold(o.lock);
+    auto found = o.tints.find(name);
+    if (found == o.tints.end()) return -1;
+    if (reference) *reference = found->second.second;
+    return found->second.first;
+}
+
+bool SetCells(const std::string& text, std::vector<Cell> cells) {
+    Name name;
+    if (!ParseName(text, &name)) return false;
+    for (const Cell& cell : cells)
+        if (!cell.w || !cell.h || cell.rgba.size() != std::size_t(cell.w) * cell.h) return false;
+    Overrides& o = TheOverrides();
+    std::lock_guard<std::mutex> hold(o.lock);
+    if (cells.empty()) {
+        if (o.cells.erase(name)) IndexOverrides(o);
+        return true;
+    }
+    o.cells[name] = std::move(cells);
+    IndexOverrides(o);
+    return true;
+}
+
+bool CellsFor(const Name& name, std::vector<Cell>* out) {
+    if (!g_any_override) return false;
+    Overrides& o = TheOverrides();
+    std::lock_guard<std::mutex> hold(o.lock);
+    auto found = o.cells.find(name);
+    if (found == o.cells.end()) return false;
+    *out = found->second;
+    return true;
+}
+
+void PaintCells(const std::vector<Cell>& cells, std::vector<u32>* pixels, u32 width, u32 height) {
+    for (const Cell& cell : cells)
+        for (u32 y = 0; y < cell.h && cell.y + y < height; ++y)
+            for (u32 x = 0; x < cell.w && cell.x + x < width; ++x)
+                (*pixels)[std::size_t(cell.y + y) * width + cell.x + x] = cell.rgba[std::size_t(y) * cell.w + x];
 }
 
 
@@ -663,6 +764,21 @@ bool Wanted(u32 bits) {
     if (!g_any_override) return false;
     bits &= 0x3FFFu;
     return (g_override_bits[bits / 64] >> (bits % 64)) & 1;
+}
+
+bool OverrideWanted(u32 bits) {
+    if (!g_any_override) return false;
+    bits &= 0x3FFFu;
+    return (g_override_bits[bits / 64] >> (bits % 64)) & 1;
+}
+
+bool ReadBack(u32 bits, u32 tbp) {
+    if (!g_any_override) return false;
+    bits &= 0x3FFFu;
+    if (!((g_override_bits[bits / 64] >> (bits % 64)) & 1)) return false;
+    if ((g_read_back_any[bits / 64] >> (bits % 64)) & 1) return true;
+    const u32 slot = ReadBackSlot(bits, tbp);
+    return (g_read_back_at[slot / 64] >> (slot % 64)) & 1;
 }
 
 std::shared_ptr<const Image> Find(const Name& name, bool* pending) {

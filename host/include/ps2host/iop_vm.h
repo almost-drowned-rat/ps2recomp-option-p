@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ps2host {
@@ -74,6 +75,16 @@ void EnableSound();
 /* A host volume for a core's planar PCM input (0-200%, 100 is original).
    Burnout 3's processed player engine is core 1's PCM input. */
 void SetPcmInputVolume(std::uint32_t core, std::uint32_t percent);
+/* SPEECH (God of War II's voice slider, the maintainer 2026-12-10): the disc files that hold speech, by extension
+   ({"VAG", "VA1", ... "VP5"}; case and a dot ignored) - what a read of them puts in IOP memory and a voice transfer
+   takes on into SPU RAM is speech; SetSpeechVolume scales the voices playing it (0-400 %, 100 the original; past
+   ~75 % of full scale a soft knee, nothing clipped hard). Both at once, from any thread (a menu's). */
+void SetSpeechFiles(const std::vector<std::string>& extensions);
+/* The same by sectors - absolute [first, end) LSNs - for files inside a game's own archives, which the ISO's
+   tree does not list (God of War II's PART1/PART2.PAK, located by its GODOFWAR.TOC, P1 2026-12-10). With
+   SetSpeechFiles' or alone; set before the game's first read of them. */
+void SetSpeechSectors(const std::vector<std::pair<std::uint32_t, std::uint32_t>>& ranges);
+void SetSpeechVolume(std::uint32_t percent);
 
 /* For the report: one line per IOP thread. */
 std::string Report();

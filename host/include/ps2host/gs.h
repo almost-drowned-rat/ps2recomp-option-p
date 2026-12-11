@@ -131,6 +131,10 @@ public:
        (Finish, the GPU's drawing brought back). */
     void BeginRecord(std::FILE* out);
     void RecordBlank();
+    /* 'F': the game's frame ended here (the GS thread's frame handler) - --gs-replay ends the bridge's frame there
+       without a picture, so a capture's symbols and plates go frame by frame as in play (P1 2026-12-10: a capture of
+       three flips read as one frame hid his Colossus plates' flicker). Older replays stop at it (a bad record). */
+    void RecordFrameEnd();
     void EndRecord();
 
     /* Privileged registers (the 0x12000000 window): what is displayed. */

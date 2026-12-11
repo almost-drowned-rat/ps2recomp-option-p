@@ -410,6 +410,45 @@ void Fogged(ps2gpu::GsRenderer& renderer) {
           "fog F 0x80: (128 * C + 127 * FOGCOL) >> 8, as the software GS");
 }
 
+/* DrawTrianglesSame: a run of one state - its primitives' alpha tests folded each way (all passing, all failing with
+   FB_ONLY) and not at all, in turn - draws what the same run of DrawTriangles does, pixel for pixel. */
+void SameStateHint(ps2gpu::GsRenderer& renderer) {
+    auto run = [&](std::uint32_t fbp, bool hinted) {
+        ps2gpu::GsDrawState state = Target(fbp);
+        state.alpha_test = true;
+        state.atst = 5;                             // GEQUAL 0x80
+        state.aref = 0x80;
+        state.afail = 1;                            // FB_ONLY
+        state.blend = true;                         // (Cs - Cd) * As + Cd: the order shows
+        state.a = ps2gpu::BlendColour::Source;
+        state.b = ps2gpu::BlendColour::Dest;
+        state.c = ps2gpu::BlendAlpha::Source;
+        state.d = ps2gpu::BlendColour::Dest;
+        std::uint32_t seed = 12345;
+        auto next = [&] { return seed = seed * 1664525u + 1013904223u, seed >> 8; };
+        for (int i = 0; i < 300; ++i) {
+            const float x = float(next() % 56), y = float(next() % 56), s = float(4 + next() % 12);
+            const std::uint32_t kind = next() % 3;  // all pass, all fail, both
+            ps2gpu::GsVertex v[3] = {{x, y, 0, 0, 0, 0, 0, 0, 0, 1},
+                                     {x + s, y, 0, 0, 0, 0, 0, 1, 0, 1},
+                                     {x, y + s, 0, 0, 0, 0, 0, 0, 1, 1}};
+            for (int k = 0; k < 3; ++k) {
+                v[k].r = std::uint8_t(next()), v[k].g = std::uint8_t(next()), v[k].b = std::uint8_t(next());
+                v[k].a = std::uint8_t(kind == 0 ? 0x80 + next() % 0x40 : kind == 1 ? next() % 0x40
+                                                                                   : (k ? 0x20 : 0xA0));
+            }
+            if (hinted && i > 0) renderer.DrawTrianglesSame(state, v, 3);
+            else renderer.DrawTriangles(state, v, 3);
+        }
+        std::vector<std::uint32_t> pixels;
+        std::uint32_t w = 0, h = 0;
+        renderer.ReadTarget(fbp, 1, 0, &pixels, &w, &h);
+        return pixels;
+    };
+    const std::vector<std::uint32_t> plain = run(0xA0, false), hinted = run(0xA2, true);
+    Check(!plain.empty() && plain == hinted, "DrawTrianglesSame draws a run as DrawTriangles does");
+}
+
 }  // namespace
 
 int main() {
@@ -438,6 +477,7 @@ int main() {
     RenderToTexture(*renderer);
     TargetFromMemory(*renderer);
     PartlyMaskedChannels(*renderer);
+    SameStateHint(*renderer);
     if (g_failures) std::printf("gpu renderer tests: %d failed\n", g_failures);
     else std::printf("gpu renderer tests: all passed (%s)\n", gpu->Describe().c_str());
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
